@@ -362,6 +362,11 @@ impl MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("google/diffusiongemma-26B-A4B-it")],
             },
+            Self::Inkling2 => ArchMetadata {
+                families: &["Inkling 2"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("thinkingmachines/Inkling-2-Mini")],
+            },
         }
     }
 }
@@ -481,6 +486,7 @@ impl MultimodalLoaderType {
             Self::Gemma4 => "Gemma4ForConditionalGeneration",
             Self::MuseGlimmer => "MuseGlimmerForConditionalGeneration",
             Self::DiffusionGemma => "DiffusionGemmaForBlockDiffusion",
+            Self::Inkling2 => "Inkling2LoopForConditionalGeneration",
         }
     }
 }

@@ -40,6 +40,16 @@ pub(crate) struct Mxfp8Linear {
     native_mma: bool,
 }
 
+pub fn mxfp8_expert_linear(
+    weight: Tensor,
+    scales: Tensor,
+    dtype: DType,
+) -> Result<Arc<dyn QuantMethod>> {
+    Ok(Arc::new(Mxfp8Linear::from_parts(
+        weight, scales, None, dtype,
+    )?))
+}
+
 impl Mxfp8Linear {
     pub(crate) fn from_parts(
         weight: Tensor,

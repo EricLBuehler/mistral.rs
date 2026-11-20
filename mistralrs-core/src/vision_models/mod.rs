@@ -28,6 +28,7 @@ pub(crate) mod gemma3;
 pub(crate) mod gemma3n;
 pub(crate) mod gemma4;
 pub(crate) mod grid_processor;
+pub(crate) mod inkling2;
 pub(crate) mod lfm2_vl;
 pub(crate) mod lfm3_audio;
 pub(crate) mod lfm3_d1;

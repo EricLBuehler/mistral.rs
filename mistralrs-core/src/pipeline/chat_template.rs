@@ -484,6 +484,8 @@ fn normalize_minijinja_compatibility(template: &str) -> String {
 fn template_tool_call_format(template: &str) -> Option<ToolCallFormat> {
     if is_atem_tool_template(template) {
         Some(ToolCallFormat::Atem)
+    } else if template.contains(crate::tools::parsers::inkling::TOOL_CALL_START) {
+        Some(ToolCallFormat::Inkling)
     } else if crate::reasoning_parsers::harmony::is_harmony_template(template) {
         Some(ToolCallFormat::Harmony)
     } else if is_gemma4_tool_template(template) {

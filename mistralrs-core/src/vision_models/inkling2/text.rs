@@ -1,0 +1,1729 @@
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use candle_core::{DType, Device, Result, Tensor, D};
+use candle_nn::Linear;
+use mistralrs_quant::{
+    Nvfp4ActivationMode, Nvfp4Layer, Nvfp4LayerParts, QuantMethod, QuantMethodConfig,
+    ShardedVarBuilder, UnquantLinear,
+};
+
+use super::config::{LayerVisit, TextConfig};
+use crate::{
+    device_map::DeviceMapper,
+    kv_cache::{
+        HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, KvCache,
+        RecurrentLayerConfig, RecurrentStateSpec,
+    },
+    paged_attention::ModelConfigMetadata,
+    pipeline::{EitherCache, ModelForwardContext, NormalLoadingMetadata, RecurrentBatchKind},
+    utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
+};
+
+// HF builds the block residual norms with the default eps, not `rms_norm_eps`.
+const BLOCK_RESIDUAL_EPS: f64 = 1e-6;
+const L2_CLIP_EPS: f64 = 1e-6;
+const ROUTER_NORM_MIN: f32 = 1e-20;
+const NVFP4_VALUES_PER_BYTE: usize = 2;
+const NVFP4_GROUP: usize = 16;
+const MXFP8_GROUP: usize = 32;
+// Transient attention logits per query chunk, in f32 elements.
+const ATTENTION_CHUNK_ELEMS: usize = 1 << 28;
+// Queries per fused attention launch in windowed layers; larger chunks compute more masked keys.
+const SLIDING_QUERY_CHUNK: usize = 256;
+const CONVS_PER_VISIT: usize = 4;
+// `ones` is the unit weight of the fused kernel, one entry per normalized channel.
+fn unweighted_rms_norm(xs: &Tensor, ones: &Tensor, eps: f64) -> Result<Tensor> {
+    crate::ops::rms_norm(
+        &xs.to_dtype(DType::F32)?,
+        &ones.to_device(xs.device())?,
+        eps as f32,
+    )
+}
+
+fn unit_weight(size: usize, device: &Device) -> Result<Tensor> {
+    Tensor::ones(size, DType::F32, device)
+}
+
+struct Norm {
+    weight: Tensor,
+    eps: f64,
+}
+
+impl Norm {
+    fn new(size: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
+        let weight = vb.get_with_hints_dtype(size, "weight", Default::default(), DType::F32)?;
+        Ok(Self { weight, eps })
+    }
+
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        crate::ops::rms_norm(&xs.to_dtype(DType::F32)?, &self.weight, self.eps as f32)
+    }
+}
+
+fn add_raw_weight(uvb: &UnVarBuilder, name: &str, layer: &Arc<dyn QuantMethod>) {
+    if let Some((weight, _)) = layer.unquant_weight_bias() {
+        uvb.add_tensor(name, weight);
+    }
+}
+
+fn l2_clip(xs: &Tensor, threshold: f64) -> Result<Tensor> {
+    let norm = xs.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
+    let factor = ((norm + L2_CLIP_EPS)?.recip()? * threshold)?.minimum(1f32)?;
+    xs.broadcast_mul(&factor)
+}
+
+// Mixes a set of residual blocks into one state per learned query.
+struct BlockResidual {
+    // [num_queries, hidden]
+    query: Tensor,
+    ones: Tensor,
+}
+
+impl BlockResidual {
+    fn new(query: Tensor) -> Result<Self> {
+        let query = match query.rank() {
+            1 => query.unsqueeze(0)?,
+            _ => query,
+        };
+        Ok(Self {
+            ones: unit_weight(query.dim(D::Minus1)?, query.device())?,
+            query: query.to_dtype(DType::F32)?,
+        })
+    }
+
+    // `normed_blocks` are already RMS normalized; returns [batch, seq, num_queries, hidden] in f32.
+    fn forward(&self, normed_blocks: &[Tensor], partial: &Tensor) -> Result<Tensor> {
+        let partial = unweighted_rms_norm(partial, &self.ones, BLOCK_RESIDUAL_EPS)?;
+        let mut sources = Vec::with_capacity(normed_blocks.len() + 1);
+        for block in normed_blocks {
+            sources.push(block.to_device(partial.device())?);
+        }
+        sources.push(partial);
+        let stacked = Tensor::stack(&sources, 2)?;
+        let hidden = stacked.dim(D::Minus1)?;
+        let query = self.query.to_device(stacked.device())?;
+        let logits = (stacked.broadcast_matmul(&query.t()?)? * (hidden as f64).powf(-0.5))?;
+        let weights = candle_nn::ops::softmax(&logits, 2)?;
+        weights.transpose(2, 3)?.matmul(&stacked)
+    }
+
+    fn single(&self, normed_blocks: &[Tensor], partial: &Tensor) -> Result<Tensor> {
+        self.forward(normed_blocks, partial)?.squeeze(2)
+    }
+}
+
+struct MessageGate {
+    down: Arc<dyn QuantMethod>,
+    // [rank, 2 * hidden]: forget columns, then gain columns
+    forget_gain: Tensor,
+    hidden: usize,
+    dtype: DType,
+}
+
+impl MessageGate {
+    fn new(cfg: &TextConfig, rank: usize, vb: ShardedVarBuilder) -> Result<Self> {
+        let hidden = cfg.hidden_size;
+        let down = vb.get((rank, 2 * hidden), "down_weight")?;
+        let load = |name: &str| {
+            vb.get_with_hints_dtype((hidden, rank), name, Default::default(), DType::F32)?
+                .t()?
+                .contiguous()
+        };
+        Ok(Self {
+            down: Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
+                Linear::new(down, None),
+            ))?),
+            forget_gain: Tensor::cat(&[load("forget_weight")?, load("gain_weight")?], 1)?,
+            hidden,
+            dtype: vb.dtype(),
+        })
+    }
+
+    fn residual_tensors(&self) -> Result<Vec<(String, Tensor)>> {
+        let uvb = UnVarBuilder::new();
+        add_raw_weight(&uvb, "down_weight", &self.down);
+        for (index, name) in ["forget_weight", "gain_weight"].into_iter().enumerate() {
+            let weight = self
+                .forget_gain
+                .narrow(1, index * self.hidden, self.hidden)?;
+            uvb.add_tensor(name, weight.t()?.contiguous()?);
+        }
+        Ok(uvb.to_safetensors())
+    }
+
+    // `hidden` is f32; `normed` and `message.1` are the unweighted RMS norms of `hidden` and `message.0`.
+    fn forward(
+        &self,
+        hidden: &Tensor,
+        normed: &Tensor,
+        message: &(Tensor, Tensor),
+    ) -> Result<Tensor> {
+        let pair = Tensor::cat(&[normed, &message.1], D::Minus1)?;
+        let low_rank = self
+            .down
+            .forward(&pair.to_dtype(self.dtype)?)?
+            .to_dtype(DType::F32)?;
+        let gates = low_rank.broadcast_matmul(&self.forget_gain)?.tanh()?;
+        let forget = gates.narrow(D::Minus1, 0, self.hidden)?;
+        let gain = gates.narrow(D::Minus1, self.hidden, self.hidden)?;
+        (hidden - forget * hidden)? + gain * &message.0
+    }
+}
+
+// Messages of one loop layer, [batch, seq, 4, hidden] in f32, raw and RMS normalized.
+struct Messages {
+    raw: Tensor,
+    normed: Tensor,
+}
+
+impl Messages {
+    fn stream(&self, index: usize) -> Result<(Tensor, Tensor)> {
+        Ok((
+            self.raw.narrow(2, index, 1)?.squeeze(2)?,
+            self.normed.narrow(2, index, 1)?.squeeze(2)?,
+        ))
+    }
+}
+
+enum ShortConvKind {
+    // [kernel, channels], index 0 is the oldest tap
+    Static(Tensor),
+    Dynamic {
+        // [kernel, channels], index 0 is the current token
+        static_weight: Tensor,
+        weight_proj: Arc<dyn QuantMethod>,
+        heads: usize,
+    },
+}
+
+struct ShortConv {
+    kind: ShortConvKind,
+    // [kernel, channels] oldest tap first, with the residual and the output scale folded in
+    taps: Tensor,
+    // lags in oldest-first order
+    lag_order: Tensor,
+    scale: f64,
+    channels: usize,
+    kernel: usize,
+}
+
+// Folds `out = (x + sum(taps)) / scale` into the taps; the last row multiplies the current token.
+fn fold_taps(oldest_first: &Tensor, scale: f64) -> Result<Tensor> {
+    let (kernel, channels) = oldest_first.dims2()?;
+    let residual = Tensor::cat(
+        &[
+            Tensor::zeros((kernel - 1, channels), DType::F32, oldest_first.device())?,
+            Tensor::ones((1, channels), DType::F32, oldest_first.device())?,
+        ],
+        0,
+    )?;
+    (oldest_first + residual)? / scale
+}
+
+fn lag_order(kernel: usize, device: &Device) -> Result<Tensor> {
+    Tensor::from_vec((0..kernel as u32).rev().collect(), kernel, device)
+}
+
+impl ShortConv {
+    fn new_static(channels: usize, kernel: usize, vb: ShardedVarBuilder) -> Result<Self> {
+        let weight = vb
+            .get_with_hints_dtype(
+                (channels, 1, kernel),
+                "weight",
+                Default::default(),
+                DType::F32,
+            )?
+            .squeeze(1)?
+            .t()?
+            .contiguous()?;
+        let scale = ((kernel + 1) as f64).sqrt();
+        Ok(Self {
+            taps: fold_taps(&weight, scale)?,
+            lag_order: lag_order(kernel, vb.device())?,
+            kind: ShortConvKind::Static(weight),
+            scale,
+            channels,
+            kernel,
+        })
+    }
+
+    fn new_dynamic(
+        channels: usize,
+        input_size: usize,
+        heads: usize,
+        kernel: usize,
+        vb: ShardedVarBuilder,
+    ) -> Result<Self> {
+        let static_weight = vb.get_with_hints_dtype(
+            (kernel, channels),
+            "static_w",
+            Default::default(),
+            DType::F32,
+        )?;
+        let weight_proj = vb.get((heads * kernel, input_size), "weight_proj")?;
+        let scale = ((2 * kernel + 1) as f64).sqrt();
+        let lag_order = lag_order(kernel, vb.device())?;
+        Ok(Self {
+            taps: fold_taps(&static_weight.index_select(&lag_order, 0)?, scale)?,
+            lag_order,
+            scale,
+            kind: ShortConvKind::Dynamic {
+                static_weight,
+                weight_proj: Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
+                    Linear::new(weight_proj, None),
+                ))?),
+                heads,
+            },
+            channels,
+            kernel,
+        })
+    }
+
+    fn residual_tensors(&self) -> Result<Vec<(String, Tensor)>> {
+        let uvb = UnVarBuilder::new();
+        match &self.kind {
+            ShortConvKind::Static(weight) => {
+                uvb.add_tensor("weight", weight.t()?.unsqueeze(1)?.contiguous()?);
+            }
+            ShortConvKind::Dynamic {
+                static_weight,
+                weight_proj,
+                ..
+            } => {
+                uvb.add_tensor("static_w", static_weight.clone());
+                add_raw_weight(&uvb, "weight_proj", weight_proj);
+            }
+        }
+        Ok(uvb.to_safetensors())
+    }
+
+    // `state` holds the previous `kernel - 1` inputs as [batch, kernel - 1, channels] and is advanced in place.
+    fn forward(&self, xs: &Tensor, dynamic_input: &Tensor, state: &mut Tensor) -> Result<Tensor> {
+        let (batch, seq_len, _) = xs.dims3()?;
+        let context = Tensor::cat(&[&*state, &xs.to_dtype(DType::F32)?], 1)?;
+        *state = context.narrow(1, seq_len, self.kernel - 1)?;
+        let ShortConvKind::Dynamic {
+            weight_proj, heads, ..
+        } = &self.kind
+        else {
+            if seq_len == 1 {
+                return context.broadcast_mul(&self.taps)?.sum_keepdim(1);
+            }
+            let mut out = context
+                .narrow(1, 0, seq_len)?
+                .broadcast_mul(&self.taps.get(0)?)?;
+            for tap in 1..self.kernel {
+                let window = context.narrow(1, tap, seq_len)?;
+                out = (out + window.broadcast_mul(&self.taps.get(tap)?)?)?;
+            }
+            return Ok(out);
+        };
+        let head_channels = self.channels / heads;
+        // [batch, seq, heads, kernel], oldest tap first
+        let dynamic = (weight_proj
+            .forward(dynamic_input)?
+            .to_dtype(DType::F32)?
+            .reshape((batch, seq_len, *heads, self.kernel))?
+            .index_select(&self.lag_order, D::Minus1)?
+            / self.scale)?;
+        let taps = self.taps.reshape((self.kernel, *heads, head_channels))?;
+        if seq_len == 1 {
+            let weights = dynamic
+                .reshape((batch, *heads, self.kernel))?
+                .transpose(1, 2)?
+                .unsqueeze(D::Minus1)?
+                .broadcast_add(&taps)?;
+            return context
+                .reshape((batch, self.kernel, *heads, head_channels))?
+                .mul(&weights)?
+                .sum_keepdim(1)?
+                .reshape((batch, 1, self.channels));
+        }
+        let mut out: Option<Tensor> = None;
+        for tap in 0..self.kernel {
+            let weights = dynamic
+                .narrow(D::Minus1, tap, 1)?
+                .broadcast_add(&taps.get(tap)?)?;
+            let term = context
+                .narrow(1, tap, seq_len)?
+                .reshape((batch, seq_len, *heads, head_channels))?
+                .mul(&weights)?;
+            out = Some(match out {
+                Some(out) => (out + term)?,
+                None => term,
+            });
+        }
+        out.expect("kernel is non-empty")
+            .reshape((batch, seq_len, self.channels))
+    }
+}
+
+struct Experts {
+    gate_up: Arc<dyn QuantMethod>,
+    down: Arc<dyn QuantMethod>,
+    intermediate: usize,
+    gate_softcap: f32,
+    up_softcap: f32,
+    dtype: DType,
+}
+
+fn load_expert_projection(
+    vb: &ShardedVarBuilder,
+    name: &str,
+    experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<Arc<dyn QuantMethod>> {
+    let amax_name = format!("{name}_amax");
+    let scale_name = format!("{name}_scale");
+    if vb.contains_tensor(&amax_name) {
+        let weight = vb.get_with_hints_dtype(
+            (experts, out_dim, in_dim / NVFP4_VALUES_PER_BYTE),
+            name,
+            Default::default(),
+            DType::U8,
+        )?;
+        let scales = vb.get_with_hints_dtype(
+            (experts, out_dim, in_dim / NVFP4_GROUP),
+            &scale_name,
+            Default::default(),
+            DType::F8E4M3,
+        )?;
+        let amax = vb.get_with_hints_dtype(experts, &amax_name, Default::default(), DType::F32)?;
+        let denominator = vb.get_with_hints_dtype(
+            1,
+            &format!("{name}_outer_scale_denominator"),
+            Default::default(),
+            DType::F32,
+        )?;
+        let global_scales = amax
+            .broadcast_div(&denominator)?
+            .unsqueeze(1)?
+            .broadcast_as((experts, out_dim))?
+            .contiguous()?;
+        return Ok(Arc::new(Nvfp4Layer::from_parts(Nvfp4LayerParts {
+            weight,
+            scales,
+            global_scales,
+            input_scale: None,
+            activation: Nvfp4ActivationMode::None,
+            bias: None,
+            dtype: vb.dtype(),
+        })?));
+    }
+    let weight = vb.get_with_hints_dtype(
+        (experts, out_dim, in_dim),
+        name,
+        Default::default(),
+        DType::F8E4M3,
+    )?;
+    let scales = vb.get_with_hints_dtype(
+        (experts, out_dim, in_dim / MXFP8_GROUP),
+        &scale_name,
+        Default::default(),
+        DType::U8,
+    )?;
+    mistralrs_quant::mxfp8_expert_linear(weight, scales, vb.dtype())
+}
+
+impl Experts {
+    fn new(cfg: &TextConfig, vb: ShardedVarBuilder) -> Result<Self> {
+        let (experts, hidden, intermediate) =
+            (cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size);
+        Ok(Self {
+            gate_up: load_expert_projection(&vb, "w13_weight", experts, 2 * intermediate, hidden)?,
+            down: load_expert_projection(&vb, "w2_weight", experts, hidden, intermediate)?,
+            intermediate,
+            gate_softcap: cfg.mlp_gate_softcap as f32,
+            up_softcap: cfg.mlp_up_softcap as f32,
+            dtype: vb.dtype(),
+        })
+    }
+
+    // xs: [tokens, hidden]; returns the weighted expert sum in f32.
+    fn forward(&self, xs: &Tensor, weights: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        let gate_up = self.gate_up.gather_forward(&xs.unsqueeze(1)?, ids)?;
+        // w13 rows alternate gate, up
+        let activated = if gate_up.device().is_metal() {
+            let (tokens, top_k, _) = gate_up.dims3()?;
+            let gate_up =
+                gate_up
+                    .to_dtype(DType::F32)?
+                    .reshape((tokens, top_k, self.intermediate, 2))?;
+            let gate = gate_up.narrow(D::Minus1, 0, 1)?.squeeze(D::Minus1)?;
+            let up = gate_up.narrow(D::Minus1, 1, 1)?.squeeze(D::Minus1)?;
+            (mistralrs_quant::softcap(&gate, self.gate_softcap)?
+                * candle_nn::ops::sigmoid(&gate)?
+                * mistralrs_quant::softcap(&up, self.up_softcap)?)?
+            .to_dtype(self.dtype)?
+        } else {
+            mistralrs_quant::softcap_swiglu(&gate_up, self.gate_softcap, self.up_softcap)?
+        };
+        let out = self
+            .down
+            .gather_forward(&activated, ids)?
+            .to_dtype(DType::F32)?;
+        out.broadcast_mul(&weights.unsqueeze(D::Minus1)?)?.sum(1)
+    }
+}
+
+struct Moe {
+    router: Linear,
+    router_bias: Tensor,
+    experts: Experts,
+    router_config: crate::ops::MoeRouterTopKConfig,
+}
+
+impl Moe {
+    fn new(cfg: &TextConfig, vb: ShardedVarBuilder) -> Result<Self> {
+        let vb_gate = vb.pp("gate");
+        let router = vb_gate.get_with_hints_dtype(
+            (cfg.n_routed_experts, cfg.hidden_size),
+            "weight",
+            Default::default(),
+            DType::F32,
+        )?;
+        let router_bias = vb_gate.get_with_hints_dtype(
+            cfg.n_routed_experts,
+            "bias",
+            Default::default(),
+            DType::F32,
+        )?;
+        Ok(Self {
+            router: Linear::new(router, None),
+            router_bias,
+            experts: Experts::new(cfg, vb.pp("experts"))?,
+            router_config: crate::ops::MoeRouterTopKConfig {
+                top_k: cfg.num_experts_per_tok,
+                score_function: crate::ops::MoeRouterScoreFunction::Sigmoid,
+                selected_weight: crate::ops::MoeRouterSelectedWeight::Score,
+                renormalize: true,
+                norm_min: ROUTER_NORM_MIN,
+                output_scale: cfg.route_scale as f32,
+                logit_clip: None,
+            },
+        })
+    }
+
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let (batch, seq_len, hidden) = xs.dims3()?;
+        let flat = xs.reshape(((), hidden))?;
+        let logits = crate::layers::router_linear(&self.router, &flat.to_dtype(DType::F32)?)?;
+        let topk = crate::ops::moe_router_topk(
+            &logits,
+            self.router_config,
+            Some(&self.router_bias),
+            None,
+        )?;
+        self.experts
+            .forward(&flat, &topk.values.to_dtype(DType::F32)?, &topk.indices)?
+            .reshape((batch, seq_len, hidden))
+    }
+}
+
+// Per-forward additive bias layout for one query chunk: which keys it sees and their distances.
+struct ChunkGeometry {
+    query_start: usize,
+    query_len: usize,
+    key_start: usize,
+    key_len: usize,
+    // Number of trailing keys that can carry a relative bias or a causal mask.
+    tail_len: usize,
+    // [query_len, tail_len] u32 distances clamped into the bias table
+    distance: Tensor,
+    // [query_len, tail_len] f32, 1 where the bias applies
+    bias_valid: Tensor,
+    // [query_len, tail_len] f32, 0 where attention is allowed and -inf elsewhere
+    mask: Tensor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GeometryKey {
+    window: Option<usize>,
+    extent: usize,
+    heads: usize,
+    key_len: usize,
+    query_len: usize,
+    device: candle_core::DeviceLocation,
+}
+
+fn chunk_geometries(key: GeometryKey, device: &Device) -> Result<Vec<ChunkGeometry>> {
+    let GeometryKey {
+        window,
+        extent,
+        heads,
+        key_len,
+        query_len,
+        ..
+    } = key;
+    let past = key_len - query_len;
+    let reach = window.map_or(extent, |window| window.max(extent));
+    let mut chunks = Vec::new();
+    let mut query_start = 0;
+    while query_start < query_len {
+        let visible = window.map_or(past + query_start + 1, |window| {
+            (past + query_start + 1).min(window)
+        });
+        let budget = (ATTENTION_CHUNK_ELEMS / heads).max(1);
+        let mut chunk_len = (query_len - query_start).min(budget.div_ceil(visible).max(1));
+        while chunk_len > 1 && chunk_len * (visible + chunk_len - 1) > budget {
+            chunk_len = chunk_len.div_ceil(2);
+        }
+        let first_self = past + query_start;
+        let key_end = first_self + chunk_len;
+        let key_start = window.map_or(0, |window| (first_self + 1).saturating_sub(window));
+        let chunk_keys = key_end - key_start;
+        let tail_len = chunk_keys.min(reach - 1 + chunk_len);
+        let tail_start = key_end - tail_len;
+
+        let query_pos = Tensor::arange(first_self as f32, key_end as f32, device)?.unsqueeze(1)?;
+        let key_pos = Tensor::arange(tail_start as f32, key_end as f32, device)?.unsqueeze(0)?;
+        let distance = query_pos.broadcast_sub(&key_pos)?;
+        let causal = distance.ge(0f32)?;
+        let bias_valid = causal
+            .mul(&distance.lt(extent as f32)?)?
+            .to_dtype(DType::F32)?;
+        let allowed = match window {
+            Some(window) => causal.mul(&distance.lt(window as f32)?)?,
+            None => causal,
+        };
+        let mask = allowed.where_cond(
+            &Tensor::zeros(distance.shape(), DType::F32, device)?,
+            &Tensor::full(f32::NEG_INFINITY, distance.shape(), device)?,
+        )?;
+        chunks.push(ChunkGeometry {
+            query_start,
+            query_len: chunk_len,
+            key_start,
+            key_len: chunk_keys,
+            tail_len,
+            distance: distance
+                .clamp(0f32, (extent - 1) as f32)?
+                .to_dtype(DType::U32)?,
+            bias_valid,
+            mask,
+        });
+        query_start += chunk_len;
+    }
+    Ok(chunks)
+}
+
+#[derive(Default)]
+pub(super) struct ForwardScratch {
+    geometries: HashMap<GeometryKey, Arc<Vec<ChunkGeometry>>>,
+    // [batch, seq, 1, 1] query scale for the log-scaled layers, absent while every position is below the floor
+    log_scale: Option<Tensor>,
+}
+
+struct Attention {
+    q_proj: Arc<dyn QuantMethod>,
+    k_proj: Arc<dyn QuantMethod>,
+    v_proj: Arc<dyn QuantMethod>,
+    r_proj: Arc<dyn QuantMethod>,
+    o_proj: Arc<dyn QuantMethod>,
+    gate_proj: Arc<dyn QuantMethod>,
+    sink_proj: Arc<dyn QuantMethod>,
+    q_scale: Tensor,
+    rel_scale: Tensor,
+    // [d_rel, extent]
+    rel_table: Tensor,
+    // extent - 1 down to 0, turns per-distance bias into key order for one query
+    reversed_distances: Tensor,
+    k_conv: ShortConv,
+    v_conv: ShortConv,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    extent: usize,
+    window: Option<usize>,
+    log_scaling: bool,
+    qk_clip: f64,
+    rel_clip: f64,
+    value_eps: f64,
+    value_ones: Tensor,
+    dtype: DType,
+}
+
+struct AttentionInputs<'a> {
+    query: &'a Tensor,
+    key: &'a Tensor,
+    value: &'a Tensor,
+}
+
+impl Attention {
+    fn new(cfg: &TextConfig, layer_idx: usize, vb: ShardedVarBuilder) -> Result<Self> {
+        let hidden = cfg.hidden_size;
+        let sliding = cfg.is_sliding(layer_idx);
+        let heads = cfg.num_heads(layer_idx);
+        let kv_heads = cfg.num_kv_heads(layer_idx);
+        let head_dim = cfg.layer_head_dim(layer_idx);
+        let extent = if sliding {
+            cfg.sliding_window_size
+        } else {
+            cfg.rel_extent
+        };
+        let linear = |out_dim: usize, in_dim: usize, name: &str| {
+            mistralrs_quant::linear_no_bias(in_dim, out_dim, &None, vb.pp(name))
+        };
+        let f32_param = |shape: (usize, usize), path: ShardedVarBuilder, name: &str| {
+            path.get_with_hints_dtype(shape, name, Default::default(), DType::F32)
+        };
+        let kv_dim = kv_heads * head_dim;
+        let (k_conv, v_conv) = if sliding {
+            (
+                ShortConv::new_static(kv_dim, cfg.sconv_kernel_size, vb.pp("k_sconv"))?,
+                ShortConv::new_static(kv_dim, cfg.sconv_kernel_size, vb.pp("v_sconv"))?,
+            )
+        } else {
+            let dynamic = |name: &str| {
+                ShortConv::new_dynamic(kv_dim, hidden, kv_heads, cfg.sconv_kernel_size, vb.pp(name))
+            };
+            (dynamic("k_sconv")?, dynamic("v_sconv")?)
+        };
+        let reversed_distances = Tensor::from_vec(
+            (0..extent as u32).rev().collect::<Vec<_>>(),
+            extent,
+            vb.device(),
+        )?;
+        Ok(Self {
+            q_proj: linear(heads * head_dim, hidden, "wq_du")?,
+            k_proj: linear(kv_dim, hidden, "wk_dv")?,
+            v_proj: linear(kv_dim, hidden, "wv_dv")?,
+            r_proj: linear(heads * cfg.d_rel, hidden, "wr_du")?,
+            o_proj: linear(hidden, heads * head_dim, "wo_ud")?,
+            gate_proj: linear(heads * head_dim, hidden, "gate_attn")?,
+            sink_proj: linear(heads, hidden, "attn_sink_proj")?,
+            q_scale: f32_param((heads, head_dim), vb.pp("q_l2_clip"), "scale")?,
+            rel_scale: f32_param((heads, cfg.d_rel), vb.pp("rel_l2_clip"), "scale")?,
+            rel_table: f32_param((cfg.d_rel, extent), vb.pp("rel_logits_proj"), "proj")?,
+            reversed_distances,
+            k_conv,
+            v_conv,
+            heads,
+            kv_heads,
+            head_dim,
+            extent,
+            window: sliding.then_some(cfg.sliding_window_size),
+            log_scaling: !sliding,
+            qk_clip: cfg.qk_l2_clip_threshold,
+            rel_clip: cfg.rel_l2_clip_threshold,
+            value_eps: cfg.rms_norm_eps,
+            value_ones: unit_weight(head_dim, vb.device())?,
+            dtype: vb.dtype(),
+        })
+    }
+
+    fn kv_dim(&self) -> usize {
+        self.kv_heads * self.head_dim
+    }
+
+    fn residual_tensors(&self) -> Result<Vec<(String, Tensor)>> {
+        let uvb = UnVarBuilder::new();
+        for (name, proj) in [
+            ("wq_du", &self.q_proj),
+            ("wk_dv", &self.k_proj),
+            ("wv_dv", &self.v_proj),
+            ("wr_du", &self.r_proj),
+            ("wo_ud", &self.o_proj),
+            ("gate_attn", &self.gate_proj),
+            ("attn_sink_proj", &self.sink_proj),
+        ] {
+            uvb.pp(name).add(proj);
+        }
+        uvb.pp("q_l2_clip")
+            .add_tensor("scale", self.q_scale.clone());
+        uvb.pp("rel_l2_clip")
+            .add_tensor("scale", self.rel_scale.clone());
+        uvb.pp("rel_logits_proj")
+            .add_tensor("proj", self.rel_table.clone());
+        uvb.pp("k_sconv").extend(self.k_conv.residual_tensors()?);
+        uvb.pp("v_sconv").extend(self.v_conv.residual_tensors()?);
+        Ok(uvb.to_safetensors())
+    }
+
+    // Projects, scales and clips per-head states: [batch, seq, heads, dim] in f32.
+    fn scaled_clip(
+        &self,
+        projected: &Tensor,
+        scale: &Tensor,
+        threshold: f64,
+        scratch: &ForwardScratch,
+    ) -> Result<Tensor> {
+        let (batch, seq_len, _) = projected.dims3()?;
+        let states = projected
+            .to_dtype(DType::F32)?
+            .reshape((batch, seq_len, self.heads, ()))?
+            .broadcast_mul(scale)?;
+        let states = l2_clip(&states, threshold)?;
+        match (&scratch.log_scale, self.log_scaling) {
+            (Some(log_scale), true) => states.broadcast_mul(log_scale),
+            _ => Ok(states),
+        }
+    }
+
+    fn forward(
+        &self,
+        inputs: AttentionInputs<'_>,
+        kv_cache: &mut KvCache,
+        conv_states: &mut [Tensor],
+        scratch: &mut ForwardScratch,
+    ) -> Result<Tensor> {
+        let (batch, seq_len, _) = inputs.query.dims3()?;
+        let q = self
+            .scaled_clip(
+                &self.q_proj.forward(inputs.query)?,
+                &self.q_scale,
+                self.qk_clip,
+                scratch,
+            )?
+            .to_dtype(self.dtype)?
+            .transpose(1, 2)?;
+        let k = self.k_conv.forward(
+            &self.k_proj.forward(inputs.key)?,
+            inputs.key,
+            &mut conv_states[0],
+        )?;
+        let k = l2_clip(
+            &k.reshape((batch, seq_len, self.kv_heads, self.head_dim))?,
+            self.qk_clip,
+        )?
+        .to_dtype(self.dtype)?
+        .transpose(1, 2)?
+        .contiguous()?;
+        let v = self.v_conv.forward(
+            &self.v_proj.forward(inputs.value)?,
+            inputs.value,
+            &mut conv_states[1],
+        )?;
+        let v = unweighted_rms_norm(
+            &v.reshape((batch, seq_len, self.kv_heads, self.head_dim))?,
+            &self.value_ones,
+            self.value_eps,
+        )?
+        .to_dtype(self.dtype)?
+        .transpose(1, 2)?
+        .contiguous()?;
+        let (k, v) = kv_cache.append(&k, &v)?;
+
+        // [batch, heads, seq, extent], bias per backward distance
+        let rel = self
+            .scaled_clip(
+                &self.r_proj.forward(inputs.query)?,
+                &self.rel_scale,
+                self.rel_clip,
+                scratch,
+            )?
+            .broadcast_matmul(&self.rel_table)?
+            .transpose(1, 2)?;
+        let sinks = self
+            .sink_proj
+            .forward(inputs.query)?
+            .to_dtype(DType::F32)?
+            .transpose(1, 2)?
+            .unsqueeze(D::Minus1)?;
+
+        let key_len = k.dim(2)?;
+        let attended = if !q.device().is_metal() {
+            self.attend_fused(&q, &k, &v, &rel, &sinks)?
+        } else if seq_len == 1 && self.window.is_none_or(|window| key_len <= window) {
+            self.attend_single(&q, &k, &v, &rel, &sinks)?
+        } else {
+            let key = GeometryKey {
+                window: self.window,
+                extent: self.extent,
+                heads: self.heads,
+                key_len,
+                query_len: seq_len,
+                device: q.device().location(),
+            };
+            let geometries = match scratch.geometries.get(&key) {
+                Some(geometries) => geometries.clone(),
+                None => {
+                    let geometries = Arc::new(chunk_geometries(key, q.device())?);
+                    scratch.geometries.insert(key, geometries.clone());
+                    geometries
+                }
+            };
+            let mut outputs = Vec::with_capacity(geometries.len());
+            for geometry in geometries.iter() {
+                outputs.push(self.attend_chunk(&q, &k, &v, &rel, &sinks, geometry)?);
+            }
+            Tensor::cat(&outputs, 2)?
+        };
+        let attended =
+            attended
+                .transpose(1, 2)?
+                .reshape((batch, seq_len, self.heads * self.head_dim))?;
+        let gate =
+            candle_nn::ops::sigmoid(&self.gate_proj.forward(inputs.query)?.to_dtype(DType::F32)?)?;
+        self.o_proj
+            .forward(&(attended.to_dtype(DType::F32)? * gate)?.to_dtype(self.dtype)?)
+    }
+
+    // Bias, mask, sink and softmax run as one pass over the raw query-key products.
+    fn attend_fused(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        rel: &Tensor,
+        sinks: &Tensor,
+    ) -> Result<Tensor> {
+        let (batch, _, query_len, _) = q.dims4()?;
+        let key_len = k.dim(2)?;
+        let past = key_len - query_len;
+        let mut outputs = Vec::new();
+        let mut start = 0;
+        while start < query_len {
+            let first_self = past + start;
+            let remaining = query_len - start;
+            let (key_start, chunk) = match self.window {
+                Some(window) => (
+                    (first_self + 1).saturating_sub(window),
+                    remaining.min(SLIDING_QUERY_CHUNK),
+                ),
+                None => {
+                    let budget = (ATTENTION_CHUNK_ELEMS / self.heads).max(1);
+                    let mut chunk = remaining;
+                    while chunk > 1 && chunk * (first_self + chunk) > budget {
+                        chunk = chunk.div_ceil(2);
+                    }
+                    (0, chunk)
+                }
+            };
+            let keys = first_self + chunk - key_start;
+            let grouped = (batch, self.kv_heads, (), keys);
+            let raw = q
+                .narrow(2, start, chunk)?
+                .contiguous()?
+                .reshape((batch, self.kv_heads, (), self.head_dim))?
+                .matmul(&k.narrow(2, key_start, keys)?.transpose(2, 3)?)?
+                .reshape((batch, self.heads, chunk, keys))?;
+            let probs = mistralrs_quant::relative_sink_softmax(
+                &raw,
+                &rel.narrow(2, start, chunk)?,
+                &sinks.narrow(2, start, chunk)?,
+                mistralrs_quant::RelativeSinkSoftmax {
+                    scale: (self.head_dim as f32).powf(-0.5),
+                    first_distance: first_self - key_start,
+                    window: self.window,
+                },
+            )?;
+            outputs.push(
+                probs
+                    .reshape(grouped)?
+                    .matmul(&v.narrow(2, key_start, keys)?)?
+                    .reshape((batch, self.heads, chunk, self.head_dim))?,
+            );
+            start += chunk;
+        }
+        match outputs.len() {
+            1 => Ok(outputs.remove(0)),
+            _ => Tensor::cat(&outputs, 2),
+        }
+    }
+
+    // Grouped-query logits without repeating keys: [batch, heads, queries, keys] in f32.
+    fn logits(&self, q: &Tensor, k: &Tensor) -> Result<Tensor> {
+        let (batch, _, query_len, _) = q.dims4()?;
+        let key_len = k.dim(2)?;
+        let grouped = q.reshape((batch, self.kv_heads, (), self.head_dim))?;
+        let logits = grouped.matmul(&k.transpose(2, 3)?)?;
+        logits
+            .reshape((batch, self.heads, query_len, key_len))?
+            .to_dtype(DType::F32)?
+            * (self.head_dim as f64).powf(-0.5)
+    }
+
+    // Softmax with the per-query sink as an extra, value-less logit.
+    fn mix_values(&self, logits: &Tensor, sinks: &Tensor, v: &Tensor) -> Result<Tensor> {
+        let (batch, _, query_len, key_len) = logits.dims4()?;
+        let probs = candle_nn::ops::softmax_last_dim(
+            &Tensor::cat(&[logits, sinks], D::Minus1)?.contiguous()?,
+        )?
+        .narrow(D::Minus1, 0, key_len)?
+        .to_dtype(self.dtype)?
+        .reshape((batch, self.kv_heads, (), key_len))?;
+        probs
+            .matmul(v)?
+            .reshape((batch, self.heads, query_len, self.head_dim))
+    }
+
+    // One query whose keys all end at itself: the bias is the distance table read backwards.
+    fn attend_single(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        rel: &Tensor,
+        sinks: &Tensor,
+    ) -> Result<Tensor> {
+        let key_len = k.dim(2)?;
+        let biased = key_len.min(self.extent);
+        let bias = rel.index_select(
+            &self
+                .reversed_distances
+                .narrow(0, self.extent - biased, biased)?,
+            D::Minus1,
+        )?;
+        let logits = self.logits(q, k)?;
+        let logits = if biased == key_len {
+            (logits + bias)?
+        } else {
+            let unbiased = key_len - biased;
+            Tensor::cat(
+                &[
+                    logits.narrow(D::Minus1, 0, unbiased)?,
+                    (logits.narrow(D::Minus1, unbiased, biased)? + bias)?,
+                ],
+                D::Minus1,
+            )?
+        };
+        self.mix_values(&logits, sinks, v)
+    }
+
+    fn attend_chunk(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        rel: &Tensor,
+        sinks: &Tensor,
+        geometry: &ChunkGeometry,
+    ) -> Result<Tensor> {
+        let (batch, heads, _, _) = q.dims4()?;
+        let q = q.narrow(2, geometry.query_start, geometry.query_len)?;
+        let k = k.narrow(2, geometry.key_start, geometry.key_len)?;
+        let v = v.narrow(2, geometry.key_start, geometry.key_len)?;
+        let rel = rel.narrow(2, geometry.query_start, geometry.query_len)?;
+        let sinks = sinks.narrow(2, geometry.query_start, geometry.query_len)?;
+
+        let shape = (batch, heads, geometry.query_len, geometry.tail_len);
+        let bias = rel
+            .contiguous()?
+            .gather(
+                &geometry
+                    .distance
+                    .unsqueeze(0)?
+                    .unsqueeze(0)?
+                    .broadcast_as(shape)?
+                    .contiguous()?,
+                D::Minus1,
+            )?
+            .broadcast_mul(&geometry.bias_valid)?
+            .broadcast_add(&geometry.mask)?;
+        let logits = self.logits(&q.contiguous()?, &k.contiguous()?)?;
+        let unbiased = geometry.key_len - geometry.tail_len;
+        let logits = if unbiased == 0 {
+            (logits + bias)?
+        } else {
+            Tensor::cat(
+                &[
+                    logits.narrow(D::Minus1, 0, unbiased)?,
+                    (logits.narrow(D::Minus1, unbiased, geometry.tail_len)? + bias)?,
+                ],
+                D::Minus1,
+            )?
+        };
+        self.mix_values(&logits, &sinks, &v.contiguous()?)
+    }
+}
+
+enum InputNorms {
+    Shared(Norm),
+    PerStream { q: Norm, k: Norm, v: Norm },
+}
+
+struct LoopGates {
+    q: MessageGate,
+    k: MessageGate,
+    v: MessageGate,
+    mlp: MessageGate,
+    ones: Tensor,
+    eps: f64,
+}
+
+impl LoopGates {
+    fn normalize(&self, hidden: &Tensor) -> Result<Tensor> {
+        unweighted_rms_norm(hidden, &self.ones, self.eps)
+    }
+}
+
+struct DecoderLayer {
+    attention_input: Option<BlockResidual>,
+    mlp_input: BlockResidual,
+    input_norms: InputNorms,
+    attn: Attention,
+    mlp_norm: Norm,
+    mlp: Moe,
+    attn_conv: ShortConv,
+    mlp_conv: ShortConv,
+    gates: Option<LoopGates>,
+    is_block_boundary: bool,
+    ones: Tensor,
+    dtype: DType,
+}
+
+// Message streams in checkpoint order: query, key, value, mlp.
+const MESSAGE_QUERY: usize = 0;
+const MESSAGE_KEY: usize = 1;
+const MESSAGE_VALUE: usize = 2;
+const MESSAGE_MLP: usize = 3;
+
+struct LayerState<'a> {
+    normed_blocks: &'a [Tensor],
+    messages: Option<&'a Messages>,
+    kv_cache: &'a mut KvCache,
+    conv_states: &'a mut [Tensor],
+    scratch: &'a mut ForwardScratch,
+}
+
+impl DecoderLayer {
+    fn new(
+        cfg: &TextConfig,
+        layer_idx: usize,
+        vb: ShardedVarBuilder,
+        vb_queries: &ShardedVarBuilder,
+    ) -> Result<Self> {
+        let hidden = cfg.hidden_size;
+        let sliding = cfg.is_sliding(layer_idx);
+        let query = |group: &str, index: usize, count: usize| {
+            let vb = vb_queries.pp(group);
+            let name = index.to_string();
+            let query = if count == 1 {
+                vb.get_with_hints_dtype(hidden, &name, Default::default(), DType::F32)
+            } else {
+                vb.get_with_hints_dtype((count, hidden), &name, Default::default(), DType::F32)
+            }?;
+            BlockResidual::new(query)
+        };
+        // `attn_queries.{i}` belongs to layer `i + 1`: the first layer reads the embeddings directly.
+        let attention_input = (layer_idx > 0)
+            .then(|| query("attn_queries", layer_idx - 1, if sliding { 1 } else { 3 }))
+            .transpose()?;
+        let input_norms = if sliding {
+            InputNorms::Shared(Norm::new(hidden, cfg.rms_norm_eps, vb.pp("attn_norm"))?)
+        } else {
+            InputNorms::PerStream {
+                q: Norm::new(hidden, cfg.rms_norm_eps, vb.pp("q_input_norm"))?,
+                k: Norm::new(hidden, cfg.rms_norm_eps, vb.pp("k_input_norm"))?,
+                v: Norm::new(hidden, cfg.rms_norm_eps, vb.pp("v_input_norm"))?,
+            }
+        };
+        let gates = match (&cfg.loop_config, cfg.is_loop_layer(layer_idx)) {
+            (Some(loop_cfg), true) => {
+                let vb = vb.pp("controllers");
+                let gate = |name: &str| MessageGate::new(cfg, loop_cfg.gate_rank, vb.pp(name));
+                Some(LoopGates {
+                    q: gate("attn")?,
+                    k: gate("k")?,
+                    v: gate("v")?,
+                    mlp: gate("mlp")?,
+                    ones: unit_weight(hidden, vb.device())?,
+                    eps: cfg.rms_norm_eps,
+                })
+            }
+            _ => None,
+        };
+        Ok(Self {
+            attention_input,
+            mlp_input: query("mlp_queries", layer_idx, 1)?,
+            input_norms,
+            attn: Attention::new(cfg, layer_idx, vb.pp("attn"))?,
+            mlp_norm: Norm::new(hidden, cfg.rms_norm_eps, vb.pp("mlp_norm"))?,
+            mlp: Moe::new(cfg, vb.pp("mlp"))?,
+            attn_conv: ShortConv::new_static(hidden, cfg.sconv_kernel_size, vb.pp("attn_sconv"))?,
+            mlp_conv: ShortConv::new_static(hidden, cfg.sconv_kernel_size, vb.pp("mlp_sconv"))?,
+            gates,
+            is_block_boundary: layer_idx.is_multiple_of(cfg.n_layers_per_attn_res_block),
+            ones: unit_weight(hidden, vb.device())?,
+            dtype: vb.dtype(),
+        })
+    }
+
+    fn residual_tensors(&self) -> Result<Vec<(String, Tensor)>> {
+        let uvb = UnVarBuilder::new();
+        uvb.pp("attn").extend(self.attn.residual_tensors()?);
+        match &self.input_norms {
+            InputNorms::Shared(norm) => uvb
+                .pp("attn_norm")
+                .add_tensor("weight", norm.weight.clone()),
+            InputNorms::PerStream { q, k, v } => {
+                for (name, norm) in [
+                    ("q_input_norm", q),
+                    ("k_input_norm", k),
+                    ("v_input_norm", v),
+                ] {
+                    uvb.pp(name).add_tensor("weight", norm.weight.clone());
+                }
+            }
+        }
+        uvb.pp("mlp_norm")
+            .add_tensor("weight", self.mlp_norm.weight.clone());
+        let uvb_gate = uvb.pp("mlp").pp("gate");
+        uvb_gate.add_tensor("weight", self.mlp.router.weight().clone());
+        uvb_gate.add_tensor("bias", self.mlp.router_bias.clone());
+        uvb.pp("attn_sconv")
+            .extend(self.attn_conv.residual_tensors()?);
+        uvb.pp("mlp_sconv")
+            .extend(self.mlp_conv.residual_tensors()?);
+        if let Some(gates) = &self.gates {
+            let uvb = uvb.pp("controllers");
+            for (name, gate) in [
+                ("attn", &gates.q),
+                ("k", &gates.k),
+                ("v", &gates.v),
+                ("mlp", &gates.mlp),
+            ] {
+                uvb.pp(name).extend(gate.residual_tensors()?);
+            }
+        }
+        Ok(uvb.to_safetensors())
+    }
+
+    fn conv_channels(&self) -> [usize; CONVS_PER_VISIT] {
+        [
+            self.attn.kv_dim(),
+            self.attn.kv_dim(),
+            self.attn_conv.channels,
+            self.mlp_conv.channels,
+        ]
+    }
+
+    // Query, key and value inputs of the attention, normalized and in the model dtype.
+    fn attention_streams(
+        &self,
+        xs: &Tensor,
+        state: &LayerState<'_>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let gating = self.gates.as_ref().zip(state.messages);
+        let mixed = self
+            .attention_input
+            .as_ref()
+            .map(|input| input.forward(state.normed_blocks, xs))
+            .transpose()?;
+        let stream = |index: usize| match &mixed {
+            Some(mixed) => mixed.narrow(2, index, 1)?.squeeze(2),
+            None => xs.to_dtype(DType::F32),
+        };
+        let (q, k, v) = match (&self.input_norms, gating) {
+            (InputNorms::Shared(norm), None) => {
+                let normed = norm.forward(&stream(0)?)?.to_dtype(self.dtype)?;
+                return Ok((normed.clone(), normed.clone(), normed));
+            }
+            (InputNorms::Shared(norm), Some((gates, messages))) => {
+                let hidden = stream(0)?;
+                let normed = gates.normalize(&hidden)?;
+                let gated = |gate: &MessageGate, index: usize| {
+                    norm.forward(&gate.forward(&hidden, &normed, &messages.stream(index)?)?)
+                };
+                (
+                    gated(&gates.q, MESSAGE_QUERY)?,
+                    gated(&gates.k, MESSAGE_KEY)?,
+                    gated(&gates.v, MESSAGE_VALUE)?,
+                )
+            }
+            (InputNorms::PerStream { q, k, v }, None) => (
+                q.forward(&stream(MESSAGE_QUERY)?)?,
+                k.forward(&stream(MESSAGE_KEY)?)?,
+                v.forward(&stream(MESSAGE_VALUE)?)?,
+            ),
+            (InputNorms::PerStream { q, k, v }, Some((gates, messages))) => {
+                let gated = |norm: &Norm, gate: &MessageGate, index: usize| {
+                    let hidden = stream(index)?;
+                    let normed = gates.normalize(&hidden)?;
+                    norm.forward(&gate.forward(&hidden, &normed, &messages.stream(index)?)?)
+                };
+                (
+                    gated(q, &gates.q, MESSAGE_QUERY)?,
+                    gated(k, &gates.k, MESSAGE_KEY)?,
+                    gated(v, &gates.v, MESSAGE_VALUE)?,
+                )
+            }
+        };
+        Ok((
+            q.to_dtype(self.dtype)?,
+            k.to_dtype(self.dtype)?,
+            v.to_dtype(self.dtype)?,
+        ))
+    }
+
+    fn forward(&self, xs: &Tensor, state: LayerState<'_>) -> Result<Tensor> {
+        let (q, k, v) = self.attention_streams(xs, &state)?;
+        let attended = self.attn.forward(
+            AttentionInputs {
+                query: &q,
+                key: &k,
+                value: &v,
+            },
+            state.kv_cache,
+            &mut state.conv_states[..2],
+            state.scratch,
+        )?;
+        let attended = self
+            .attn_conv
+            .forward(&attended, &attended, &mut state.conv_states[2])?;
+
+        // A block boundary starts a new residual block: the layer input becomes a block source instead.
+        let boundary_block;
+        let (residual, normed_blocks) = if self.is_block_boundary {
+            boundary_block = [
+                state.normed_blocks,
+                &[unweighted_rms_norm(xs, &self.ones, BLOCK_RESIDUAL_EPS)?],
+            ]
+            .concat();
+            (attended, boundary_block.as_slice())
+        } else {
+            ((xs.to_dtype(DType::F32)? + attended)?, state.normed_blocks)
+        };
+
+        let hidden = {
+            let mut hidden = self.mlp_input.single(normed_blocks, &residual)?;
+            if let (Some(gates), Some(messages)) = (&self.gates, state.messages) {
+                let normed = gates.normalize(&hidden)?;
+                hidden = gates
+                    .mlp
+                    .forward(&hidden, &normed, &messages.stream(MESSAGE_MLP)?)?;
+            }
+            self.mlp_norm.forward(&hidden)?.to_dtype(self.dtype)?
+        };
+        let mlp_out = self.mlp.forward(&hidden)?;
+        let mlp_out = self
+            .mlp_conv
+            .forward(&mlp_out, &mlp_out, &mut state.conv_states[3])?;
+        (residual + mlp_out)?.to_dtype(self.dtype)
+    }
+}
+
+pub struct TextModel {
+    embed: Tensor,
+    embed_norm: Norm,
+    layers: Vec<DecoderLayer>,
+    visits: Vec<LayerVisit>,
+    // [loop layers, 4, hidden]
+    message_queries: Option<Tensor>,
+    ones: Tensor,
+    rms_norm_eps: f64,
+    final_input: BlockResidual,
+    norm: Norm,
+    lm_head: Arc<dyn QuantMethod>,
+    logit_softcap: f32,
+    loop_range: std::ops::Range<usize>,
+    log_scaling_alpha: f64,
+    log_scaling_n_floor: usize,
+    kernel: usize,
+    cache: EitherCache,
+    device: Device,
+    mapper: Box<dyn DeviceMapper + Send + Sync>,
+    cfg: ModelConfigMetadata,
+    max_seq_len: usize,
+    dtype: DType,
+}
+
+fn kv_cache_index(cache_slot: usize) -> usize {
+    2 * cache_slot
+}
+
+fn conv_cache_index(cache_slot: usize) -> usize {
+    2 * cache_slot + 1
+}
+
+impl TextModel {
+    pub fn new(
+        cfg: &TextConfig,
+        vb: ShardedVarBuilder,
+        normal_loading_metadata: NormalLoadingMetadata,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        let mapper = normal_loading_metadata.mapper;
+        let dtype = vb.dtype();
+        let hidden = cfg.hidden_size;
+
+        let vb_nm = mapper.set_nm_device(vb.clone(), false);
+        let embed = vb_nm.pp("embed").get((cfg.vocab_size, hidden), "weight")?;
+        let embed_norm = Norm::new(hidden, cfg.rms_norm_eps, vb_nm.pp("embed_norm"))?;
+        let norm = Norm::new(hidden, cfg.rms_norm_eps, vb_nm.pp("norm"))?;
+        // The unembedding is stored padded to `vocab_size`.
+        let unembed = vb_nm
+            .pp("unembed")
+            .get((cfg.vocab_size, hidden), "weight")?
+            .narrow(0, 0, cfg.unpadded_vocab_size)?
+            .contiguous()?;
+        let lm_head: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
+            QuantMethodConfig::Unquantized(Linear::new(unembed, None)),
+        )?);
+        let final_input = BlockResidual::new(vb_nm.pp("attn_res").get_with_hints_dtype(
+            hidden,
+            "output_query",
+            Default::default(),
+            DType::F32,
+        )?)?;
+
+        let core = cfg.loop_range();
+        let message_queries = if core.is_empty() || cfg.num_passes() == 1 {
+            None
+        } else {
+            let load = |name: &str| {
+                vb_nm
+                    .get_with_hints_dtype(
+                        (2 * core.len(), hidden),
+                        name,
+                        Default::default(),
+                        DType::F32,
+                    )?
+                    .reshape((core.len(), 2, hidden))
+            };
+            // Stored as [query, mlp] and [key, value] pairs per loop layer.
+            let query_mlp = load("middle_cycle_cross_pass_queries")?;
+            let key_value = load("middle_cycle_cross_pass_kv_queries")?;
+            Some(Tensor::cat(
+                &[
+                    query_mlp.narrow(1, 0, 1)?,
+                    key_value,
+                    query_mlp.narrow(1, 1, 1)?,
+                ],
+                1,
+            )?)
+        };
+
+        let vb_layers = vb.pp("layers");
+        let vb_queries = vb.pp("attn_res");
+        let layers = NiceProgressBar::<_, 'b'>(
+            0..cfg.num_hidden_layers,
+            "Loading repeating layers",
+            &normal_loading_metadata.multi_progress,
+        )
+        .par_iter_if_isq(|layer_idx| {
+            DecoderLayer::new(
+                cfg,
+                layer_idx,
+                mapper.set_device(layer_idx, vb_layers.pp(layer_idx), false),
+                &mapper.set_device(layer_idx, vb_queries.clone(), false),
+            )
+        })?;
+
+        let visits = cfg.visits();
+        let mut slot_layers = vec![0; visits.len()];
+        for visit in &visits {
+            slot_layers[visit.cache_slot] = visit.layer;
+        }
+        let mut layer_types = Vec::with_capacity(2 * visits.len());
+        let mut layer_devices = Vec::with_capacity(2 * visits.len());
+        for &layer in &slot_layers {
+            let device = mapper
+                .device_for(layer, false)
+                .unwrap_or(&normal_loading_metadata.real_device)
+                .clone();
+            layer_types.extend([HybridLayerType::Attention, HybridLayerType::Recurrent]);
+            layer_devices.extend([device.clone(), device]);
+        }
+        let conv_dim = layers[0].conv_channels().iter().sum();
+        if layers
+            .iter()
+            .any(|layer| layer.conv_channels().iter().sum::<usize>() != conv_dim)
+        {
+            candle_core::bail!("Inkling2 layers must share one short convolution state layout");
+        }
+        let mut cache = HybridCache::new(
+            HybridCacheConfig {
+                layer_types,
+                max_seq_len: cfg.max_position_embeddings,
+                recurrent: RecurrentLayerConfig {
+                    conv_dim,
+                    conv_width: cfg.sconv_kernel_size - 1,
+                    state: RecurrentStateSpec::Opaque { dims: Vec::new() },
+                    recurrent_dtype: None,
+                },
+            },
+            DType::F32,
+            &layer_devices,
+        )?;
+        for (slot, &layer) in slot_layers.iter().enumerate() {
+            if cfg.is_sliding(layer) {
+                cache.caches[kv_cache_index(slot)] = HybridLayerCache::Attention(
+                    KvCache::new_rotating(2, cfg.sliding_window_size, HybridCache::CACHE_GROW_SIZE),
+                );
+            }
+        }
+
+        Ok(Self {
+            embed,
+            embed_norm,
+            layers,
+            visits,
+            message_queries,
+            ones: unit_weight(hidden, &normal_loading_metadata.real_device)?,
+            rms_norm_eps: cfg.rms_norm_eps,
+            final_input,
+            norm,
+            lm_head,
+            logit_softcap: cfg.final_logit_softcapping as f32,
+            loop_range: core,
+            log_scaling_alpha: cfg.log_scaling_alpha,
+            log_scaling_n_floor: cfg.log_scaling_n_floor,
+            kernel: cfg.sconv_kernel_size,
+            cache: EitherCache::Hybrid(Arc::new(Mutex::new(cache))),
+            device: normal_loading_metadata.real_device,
+            cfg: ModelConfigMetadata {
+                max_seq_len: cfg.max_position_embeddings,
+                num_layers: cfg.num_hidden_layers,
+                hidden_size: hidden,
+                num_kv_heads: cfg.num_key_value_heads,
+                num_attn_heads: cfg.num_attention_heads,
+                sliding_window: None,
+                k_head_dim: cfg.head_dim,
+                v_head_dim: cfg.head_dim,
+                kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+            },
+            mapper,
+            max_seq_len: cfg.max_position_embeddings,
+            dtype,
+        })
+    }
+
+    fn try_residual_tensors(&self) -> Result<Vec<(String, Tensor)>> {
+        let uvb = UnVarBuilder::new();
+        uvb.pp("embed").add_tensor("weight", self.embed.clone());
+        uvb.pp("embed_norm")
+            .add_tensor("weight", self.embed_norm.weight.clone());
+        uvb.pp("norm")
+            .add_tensor("weight", self.norm.weight.clone());
+        if let Some((unembed, _)) = self.lm_head.unquant_weight_bias() {
+            // Restore the rows that were dropped on load.
+            let (rows, hidden) = unembed.dims2()?;
+            let padding = Tensor::zeros(
+                (self.embed.dim(0)? - rows, hidden),
+                unembed.dtype(),
+                unembed.device(),
+            )?;
+            uvb.pp("unembed")
+                .add_tensor("weight", Tensor::cat(&[unembed, padding], 0)?);
+        }
+        let uvb_queries = uvb.pp("attn_res");
+        uvb_queries.add_tensor("output_query", self.final_input.query.squeeze(0)?);
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if let Some(input) = &layer.attention_input {
+                let query = match input.query.dim(0)? {
+                    1 => input.query.squeeze(0)?,
+                    _ => input.query.clone(),
+                };
+                uvb_queries.pp("attn_queries").add_tensor(idx - 1, query);
+            }
+            uvb_queries
+                .pp("mlp_queries")
+                .add_tensor(idx, layer.mlp_input.query.squeeze(0)?);
+            uvb.pp("layers").pp(idx).extend(layer.residual_tensors()?);
+        }
+        if let Some(queries) = &self.message_queries {
+            let pair = |first: usize, second: usize| {
+                Tensor::cat(
+                    &[queries.narrow(1, first, 1)?, queries.narrow(1, second, 1)?],
+                    1,
+                )?
+                .flatten(0, 1)
+            };
+            uvb.add_tensor(
+                "middle_cycle_cross_pass_queries",
+                pair(MESSAGE_QUERY, MESSAGE_MLP)?,
+            );
+            uvb.add_tensor(
+                "middle_cycle_cross_pass_kv_queries",
+                pair(MESSAGE_KEY, MESSAGE_VALUE)?,
+            );
+        }
+        Ok(uvb.to_safetensors())
+    }
+
+    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        self.try_residual_tensors()
+            .expect("Inkling2 residual tensors are plain host-visible weights")
+    }
+
+    pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
+        let (batch, seq_len) = input_ids.dims2()?;
+        let embeds = self
+            .embed
+            .index_select(&input_ids.flatten_all()?, 0)?
+            .reshape((batch, seq_len, ()))?;
+        self.embed_norm.forward(&embeds)?.to_dtype(self.dtype)
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub fn cache(&self) -> &EitherCache {
+        &self.cache
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    pub fn config(&self) -> &ModelConfigMetadata {
+        &self.cfg
+    }
+
+    fn log_scale(
+        &self,
+        ctx: &mut ModelForwardContext<'_>,
+        batch: usize,
+        seq_len: usize,
+        device: &Device,
+    ) -> Result<Option<Tensor>> {
+        let last = ctx.seqlen_offsets().iter().max().copied().unwrap_or(0) + seq_len;
+        if last <= self.log_scaling_n_floor {
+            return Ok(None);
+        }
+        let positions = ctx
+            .text_positions(device, seq_len)?
+            .ok_or_else(|| candle_core::Error::msg("Inkling2 requires token positions"))?
+            .to_dtype(DType::F32)?
+            .reshape((batch, seq_len, 1, 1))?;
+        let ratio = ((positions + 1.0)? / self.log_scaling_n_floor as f64)?.maximum(1f32)?;
+        Ok(Some(ratio.log()?.affine(self.log_scaling_alpha, 1.0)?))
+    }
+
+    // Messages for one loop layer, read from the previous pass: [batch, seq, 4, hidden].
+    fn messages(
+        &self,
+        loop_layer: usize,
+        normed_blocks: &[Tensor],
+        previous_hidden: &Tensor,
+    ) -> Result<Option<Messages>> {
+        let Some(queries) = &self.message_queries else {
+            return Ok(None);
+        };
+        let residual = BlockResidual {
+            query: queries
+                .get(loop_layer)?
+                .to_device(previous_hidden.device())?,
+            ones: self.ones.clone(),
+        };
+        let raw = residual.forward(normed_blocks, previous_hidden)?;
+        let normed = unweighted_rms_norm(&raw, &self.ones, self.rms_norm_eps)?;
+        Ok(Some(Messages { raw, normed }))
+    }
+
+    pub fn forward_embeds(
+        &self,
+        input_embeds: Tensor,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
+        let (batch, seq_len, _) = input_embeds.dims3()?;
+        let recurrent_metadata = ctx
+            .recurrent_metadata()
+            .cloned()
+            .ok_or_else(|| candle_core::Error::msg("Inkling2 requires recurrent state metadata"))?;
+        let decode = recurrent_metadata.batch_kind() != RecurrentBatchKind::Prefill;
+        let mut scratch = ForwardScratch {
+            geometries: HashMap::new(),
+            log_scale: self.log_scale(ctx, batch, seq_len, input_embeds.device())?,
+        };
+        let mut hybrid_cache = self.cache.hybrid();
+
+        let mut xs = input_embeds;
+        // Normalized block sources; passes after the first rewind to the pre-loop prefix.
+        let mut normed_blocks: Vec<Tensor> = Vec::new();
+        let mut pre_loop: Option<(Tensor, usize)> = None;
+        // Sources the next pass reads its messages from.
+        let mut previous_pass: Option<(Vec<Tensor>, Tensor)> = None;
+
+        for visit in &self.visits {
+            let layer = &self.layers[visit.layer];
+            if visit.layer == self.loop_range.start {
+                match &pre_loop {
+                    None => pre_loop = Some((xs.clone(), normed_blocks.len())),
+                    Some((hidden, blocks)) => {
+                        // Skip the block the previous pass opened with: it is the shared pre-loop state.
+                        previous_pass = Some((normed_blocks[blocks + 1..].to_vec(), xs.clone()));
+                        xs = hidden.clone();
+                        normed_blocks.truncate(*blocks);
+                    }
+                }
+            }
+            xs = self.mapper.map(xs, visit.layer)?;
+            let messages = match (&previous_pass, visit.pass) {
+                (Some((blocks, hidden)), pass) if pass > 0 => {
+                    self.messages(visit.layer - self.loop_range.start, blocks, hidden)?
+                }
+                _ => None,
+            };
+
+            let conv_index = conv_cache_index(visit.cache_slot);
+            let indices = hybrid_cache
+                .state_indices_for_layer(conv_index)?
+                .ok_or_else(|| {
+                    candle_core::Error::msg("Inkling2 is missing recurrent state indices")
+                })?;
+            let fresh = !decode
+                && hybrid_cache
+                    .get(kv_cache_index(visit.cache_slot))
+                    .and_then(HybridLayerCache::as_kv_cache)
+                    .is_none_or(|kv| kv.current_seq_len() == 0);
+            let channels = layer.conv_channels();
+            let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(conv_index) else {
+                candle_core::bail!("Inkling2 cache slot {conv_index} is not a conv state pool");
+            };
+            // The pool stores [batch, channels, kernel - 1]; convolutions read [batch, kernel - 1, channels].
+            let packed = if fresh {
+                Tensor::zeros(
+                    (batch, self.kernel - 1, channels.iter().sum::<usize>()),
+                    DType::F32,
+                    xs.device(),
+                )?
+            } else {
+                pool.gather_conv_state(&indices)?.transpose(1, 2)?
+            };
+            let mut conv_states = Vec::with_capacity(CONVS_PER_VISIT);
+            let mut offset = 0;
+            for width in channels {
+                conv_states.push(packed.narrow(2, offset, width)?);
+                offset += width;
+            }
+
+            let Some(HybridLayerCache::Attention(kv_cache)) =
+                hybrid_cache.get_mut(kv_cache_index(visit.cache_slot))
+            else {
+                candle_core::bail!("Inkling2 cache slot {} is not attention", visit.cache_slot);
+            };
+            let out = layer.forward(
+                &xs,
+                LayerState {
+                    normed_blocks: &normed_blocks,
+                    messages: messages.as_ref(),
+                    kv_cache,
+                    conv_states: &mut conv_states,
+                    scratch: &mut scratch,
+                },
+            )?;
+
+            let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(conv_index) else {
+                candle_core::bail!("Inkling2 cache slot {conv_index} is not a conv state pool");
+            };
+            pool.scatter_conv_state_with_host_indices(
+                &indices,
+                recurrent_metadata.state_indices_host(),
+                &Tensor::cat(&conv_states, 2)?
+                    .transpose(1, 2)?
+                    .contiguous()?,
+            )?;
+
+            if layer.is_block_boundary {
+                normed_blocks.push(unweighted_rms_norm(&xs, &self.ones, BLOCK_RESIDUAL_EPS)?);
+            }
+            xs = out;
+        }
+
+        let xs = xs.to_device(&self.device)?;
+        let xs = self.final_input.single(&normed_blocks, &xs)?;
+        let xs = self.norm.forward(&xs)?.to_dtype(self.dtype)?;
+        let xs = ctx.logits(&xs)?;
+        mistralrs_quant::softcap(&ctx.lm_head(&*self.lm_head, &xs)?, self.logit_softcap)
+    }
+}

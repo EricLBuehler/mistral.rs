@@ -608,7 +608,7 @@ impl Engine {
         };
         let uses_channel_tool_call_strategy = matches!(
             preferred_tool_call_format,
-            Some(ToolCallFormat::Harmony | ToolCallFormat::Atem)
+            Some(ToolCallFormat::Harmony | ToolCallFormat::Atem | ToolCallFormat::Inkling)
         );
         let validates_forced_tool_choice = request
             .tool_choice

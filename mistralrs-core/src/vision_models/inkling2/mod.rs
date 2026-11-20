@@ -1,0 +1,147 @@
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+
+mod config;
+mod inputs_processor;
+mod text;
+mod vision;
+
+use candle_core::{DType, Device, Result, Tensor, D};
+use mistralrs_quant::{NonZeroOp, ShardedVarBuilder};
+use text::TextModel;
+use vision::VisionModel;
+
+use crate::{
+    amoe::AnyMoeBaseModelMixin,
+    paged_attention::ModelConfigMetadata,
+    pipeline::{
+        EitherCache, IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata,
+    },
+    utils::unvarbuilder::UnVarBuilder,
+};
+
+pub(crate) use config::Config;
+pub(crate) use inputs_processor::Inkling2Processor;
+
+pub struct Inkling2Model {
+    text: TextModel,
+    vision: VisionModel,
+    image_token_id: usize,
+}
+
+pub struct Inkling2SpecificArgs {
+    // (rows, cols) per image in language model tokens, matching `pixel_values`.
+    pub grids: Vec<(usize, usize)>,
+}
+
+impl Inkling2Model {
+    pub fn new(
+        config: &Config,
+        vb: ShardedVarBuilder,
+        normal_loading_metadata: NormalLoadingMetadata,
+    ) -> Result<Self> {
+        let vb = vb.pp("model");
+        let vision = VisionModel::new(
+            &config.vision_config,
+            config.text_config.hidden_size,
+            vb.pp("visual")
+                .without_lora_registry()
+                .set_device(normal_loading_metadata.real_device.clone()),
+        )?;
+        let text = TextModel::new(&config.text_config, vb.pp("llm"), normal_loading_metadata)?;
+        Ok(Self {
+            text,
+            vision,
+            image_token_id: config.image_token_id,
+        })
+    }
+
+    fn merge_image_features(
+        &self,
+        input_ids: &Tensor,
+        input_embeds: Tensor,
+        image_features: &Tensor,
+    ) -> Result<Tensor> {
+        let hidden = input_embeds.dim(D::Minus1)?;
+        let positions = input_ids
+            .eq(self.image_token_id as f64)?
+            .flatten_all()?
+            .to_dtype(DType::U32)?
+            .nonzero()?
+            .squeeze(1)?;
+        if positions.dim(0)? != image_features.dim(0)? {
+            candle_core::bail!(
+                "Inkling2 image features and image tokens do not match, tokens: {}, features: {}",
+                positions.dim(0)?,
+                image_features.dim(0)?
+            );
+        }
+        let shape = input_embeds.shape().clone();
+        let flat = input_embeds.reshape(((), hidden))?;
+        let delta = (image_features - flat.index_select(&positions, 0)?)?;
+        flat.index_add(&positions, &delta, 0)?.reshape(shape)
+    }
+}
+
+impl IsqModel for Inkling2Model {
+    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        let uvb = UnVarBuilder::new();
+        let uvb_model = uvb.pp("model");
+        uvb_model.pp("llm").extend(self.text.residual_tensors());
+        uvb_model
+            .pp("visual")
+            .extend(self.vision.residual_tensors());
+        uvb.to_safetensors()
+    }
+}
+
+impl crate::speculative::SpeculativeTargetMixin for Inkling2Model {}
+impl crate::block_diffusion::BlockDiffusionMixin for Inkling2Model {}
+impl AnyMoeBaseModelMixin for Inkling2Model {}
+
+impl MultimodalModel for Inkling2Model {
+    fn forward(
+        &self,
+        input_ids: &Tensor,
+        pixel_values: Option<Tensor>,
+        model_specific_args: Box<dyn std::any::Any>,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
+        let Inkling2SpecificArgs { grids } = *model_specific_args
+            .downcast()
+            .expect("Cannot downcast into `Inkling2SpecificArgs`");
+        let mut input_embeds = self.text.embed(input_ids)?;
+        if let Some(pixel_values) = pixel_values {
+            let image_features = self
+                .vision
+                .forward(&pixel_values, &grids)?
+                .to_device(input_embeds.device())?
+                .to_dtype(input_embeds.dtype())?;
+            input_embeds = self.merge_image_features(input_ids, input_embeds, &image_features)?;
+        }
+        self.text.forward_embeds(input_embeds, ctx)
+    }
+
+    fn device(&self) -> &Device {
+        self.text.device()
+    }
+
+    fn cache(&self) -> &EitherCache {
+        self.text.cache()
+    }
+
+    fn max_seq_len(&self) -> usize {
+        self.text.max_seq_len()
+    }
+
+    fn config(&self) -> &ModelConfigMetadata {
+        self.text.config()
+    }
+
+    fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn std::any::Any> {
+        Box::new(Inkling2SpecificArgs { grids: Vec::new() })
+    }
+
+    fn supports_mixed_media_batches(&self) -> bool {
+        true
+    }
+}
