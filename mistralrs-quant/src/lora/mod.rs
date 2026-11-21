@@ -406,15 +406,14 @@ impl LoraConfig {
         if self.rank == 0 {
             candle_core::bail!("LoRA rank must be nonzero");
         }
+        let targets_parameters = self
+            .target_parameters
+            .as_ref()
+            .is_some_and(|parameters| !parameters.is_empty());
         if let Some(target_modules) = &self.target_modules {
-            target_modules.validate("target_modules", true)?;
+            target_modules.validate("target_modules", !targets_parameters)?;
         }
-        if self.target_modules.is_none()
-            && self
-                .target_parameters
-                .as_ref()
-                .is_none_or(|parameters| parameters.is_empty())
-        {
+        if self.target_modules.is_none() && !targets_parameters {
             candle_core::bail!("LoRA target_modules or target_parameters must not be empty");
         }
         if let Some(exclude_modules) = &self.exclude_modules {
@@ -701,6 +700,19 @@ mod tests {
         assert!(config.targets_parameter("model.layers.2.mlp.experts.gate_up_proj"));
         assert!(config.targets_parameter("model.layers.2.mlp.experts.down_proj"));
         assert!(!config.targets_parameter("model.layers.2.mlp.experts.up_proj"));
+
+        let parameters_only = |target_parameters: serde_json::Value| {
+            serde_json::from_value::<LoraConfig>(serde_json::json!({
+                "r": 8,
+                "lora_alpha": 16,
+                "target_modules": [],
+                "target_parameters": target_parameters
+            }))
+            .unwrap()
+            .validate_dynamic()
+        };
+        parameters_only(serde_json::json!(["mlp.experts.down_proj"]))?;
+        assert!(parameters_only(serde_json::json!([])).is_err());
         Ok(())
     }
 
