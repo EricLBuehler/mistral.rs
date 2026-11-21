@@ -1263,7 +1263,7 @@ pub struct ChatCompletionRequest {
     pub reasoning_max_tokens: Option<usize>,
     /// Reasoning effort level for models and templates that support it.
     /// Valid values are "off", "low", "medium", "high", and "xhigh".
-    /// "none" is accepted as an alias for "off".
+    /// "none" is accepted as an alias for "off". "minimal" is accepted only by Inkling templates.
     #[schema(value_type = Option<ReasoningEffort>)]
     #[schema(example = json!(Option::None::<String>))]
     pub reasoning_effort: Option<String>,

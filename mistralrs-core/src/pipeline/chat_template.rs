@@ -20,7 +20,7 @@ const SUPPORTED_ALTERNATE_EOS: &[&str] = &[
     "<|eot_id|>",      // Llama 3
 ];
 
-// Inkling templates only read `reasoning_effort`, and spell disabled thinking as "none".
+// Inkling templates only read `reasoning_effort`, spell disabled thinking as "none", and define "minimal".
 const INKLING_REASONING_OFF: &str = "none";
 
 const HARMONY_ALTERNATE_EOS: &[&str] = &[
@@ -834,6 +834,13 @@ pub fn apply_chat_template_to(
 
     let reasoning_controls = resolve_reasoning_controls(enable_thinking, reasoning_effort)?;
     let is_inkling = template_tool_call_format(&resolved_template) == Some(ToolCallFormat::Inkling);
+    if !is_inkling && reasoning_effort == Some(ReasoningEffort::Minimal) {
+        return Err(ChatTemplateRequestError(format!(
+            "reasoning effort `{}` is not supported by this model's chat template",
+            ReasoningEffort::Minimal
+        ))
+        .into());
+    }
     let reasoning_effort_value = if is_inkling && !reasoning_controls.enable_thinking {
         Value::from(INKLING_REASONING_OFF)
     } else {
@@ -1275,6 +1282,39 @@ mod tests {
         assert_eq!(
             render(None, Some(ReasoningEffort::Low)),
             "Thinking effort level: 0.2"
+        );
+    }
+
+    #[test]
+    fn minimal_reasoning_effort_is_inkling_only() {
+        let render = |template: &str| {
+            apply_chat_template_to(
+                vec![user_text_message("hello")],
+                true,
+                None,
+                Some(ReasoningEffort::Minimal),
+                &ChatTemplateValue(Either::Left(template.to_string())),
+                None,
+                None,
+                None,
+                vec![],
+            )
+        };
+
+        assert_eq!(
+            render(concat!(
+                r#"{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2} -%}"#,
+                r#"{{- "Thinking effort level: " ~ effort_map[reasoning_effort] -}}"#,
+                r#"{#- <|content_invoke_tool_json|> -#}"#,
+            ))
+            .unwrap(),
+            "Thinking effort level: 0.1"
+        );
+        let error = render("{{ reasoning_effort }}").unwrap_err();
+        assert!(super::is_chat_template_request_error(&error));
+        assert_eq!(
+            error.to_string(),
+            "reasoning effort `minimal` is not supported by this model's chat template"
         );
     }
 

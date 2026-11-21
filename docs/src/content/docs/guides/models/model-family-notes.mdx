@@ -15,6 +15,7 @@ Reasoning models accept a `reasoning_effort` setting:
 | --- | --- |
 | `off` (or `none`) | Turns thinking off. |
 | `low`, `medium`, `high`, `xhigh` | Turns thinking on and passes the tier to the model's chat template. |
+| `minimal` | The tier below `low`. Only Inkling 2 templates define it; other models reject the request. |
 | Not set | Thinking is on, with no tier, except in requests that ask for speech output, where it's off. |
 
 Set it per request with `"reasoning_effort": "low"`, or for a `mistralrs run` session with `--reasoning-effort low`. The older `enable_thinking` boolean still works. If you send both and they disagree, such as `enable_thinking: true` with `reasoning_effort: "off"`, the request fails.

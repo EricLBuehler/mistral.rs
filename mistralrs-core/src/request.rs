@@ -146,6 +146,8 @@ impl ChatAudioRequest {
 pub enum ReasoningEffort {
     /// Disable reasoning.
     Off,
+    /// Lowest reasoning effort, for chat templates that define a tier below `low`.
+    Minimal,
     /// Low reasoning effort.
     Low,
     /// Medium reasoning effort.
@@ -161,6 +163,7 @@ impl ReasoningEffort {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
@@ -186,10 +189,12 @@ impl utoipa::PartialSchema for ReasoningEffort {
                     "Reasoning effort. `none` aliases `off`; `max` aliases `xhigh`.",
                 ))
                 .enum_values(Some(
-                    ["off", "none", "low", "medium", "high", "xhigh", "max"]
-                        .into_iter()
-                        .map(|value| Value::String(value.to_string()))
-                        .collect::<Vec<_>>(),
+                    [
+                        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+                    ]
+                    .into_iter()
+                    .map(|value| Value::String(value.to_string()))
+                    .collect::<Vec<_>>(),
                 ))
                 .build(),
         ))
@@ -207,7 +212,7 @@ impl std::fmt::Display for ReasoningEffort {
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "invalid reasoning effort `{value}`; expected one of: off, none, low, medium, high, xhigh, max"
+    "invalid reasoning effort `{value}`; expected one of: off, none, minimal, low, medium, high, xhigh, max"
 )]
 /// Error returned when a reasoning effort string is invalid.
 pub struct ReasoningEffortParseError {
@@ -220,6 +225,7 @@ impl std::str::FromStr for ReasoningEffort {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" | "none" => Ok(Self::Off),
+            "minimal" => Ok(Self::Minimal),
             "low" => Ok(Self::Low),
             "medium" => Ok(Self::Medium),
             "high" => Ok(Self::High),
@@ -803,6 +809,7 @@ mod tests {
         let cases = [
             ("off", ReasoningEffort::Off),
             (" none ", ReasoningEffort::Off),
+            ("Minimal", ReasoningEffort::Minimal),
             ("LOW", ReasoningEffort::Low),
             ("Medium", ReasoningEffort::Medium),
             ("high", ReasoningEffort::High),
@@ -818,7 +825,7 @@ mod tests {
                 .parse::<ReasoningEffort>()
                 .unwrap_err()
                 .to_string(),
-            "invalid reasoning effort `extreme`; expected one of: off, none, low, medium, high, xhigh, max"
+            "invalid reasoning effort `extreme`; expected one of: off, none, minimal, low, medium, high, xhigh, max"
         );
         assert_eq!(
             serde_json::from_str::<ReasoningEffort>(r#"" NoNe ""#).unwrap(),

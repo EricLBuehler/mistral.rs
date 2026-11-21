@@ -36,7 +36,8 @@ Sampling fields left as `None` use the model's `generation_config.json` values w
 Reasoning controls:
 
 - `reasoning_effort` accepts `off`, `low`, `medium`, `high`, and `xhigh`. `none` means `off` and
-  `max` means `xhigh`. Case and surrounding spaces are ignored.
+  `max` means `xhigh`. Inkling 2 models also take `minimal`. Case and surrounding spaces are
+  ignored.
 - If you set neither control, thinking is on for text output and off for speech output.
 - Contradictory values, such as `enable_thinking=False` with `reasoning_effort="high"`, raise `ValueError`.
 - `reasoning_max_tokens` caps reasoning before the engine closes the reasoning section and continues with the answer.
@@ -86,7 +87,7 @@ For the agent fields, see [agent permissions](/guides/agents/permissions-and-app
 | `web_search_options` | `WebSearchOptions \| None` | `None` | Turns on web search for this request. |
 | `enable_thinking` | `bool \| None` | `None` | Turn the model's thinking on or off. See the reasoning controls above. |
 | `truncate_sequence` | `bool` | `False` | If the prompt is too long for the model, drop tokens from its start instead of failing. |
-| `reasoning_effort` | `Literal['off', 'none', 'low', 'medium', 'high', 'xhigh', 'max'] \| None` | `None` | How much a reasoning model thinks. See the reasoning controls above. |
+| `reasoning_effort` | `Literal['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] \| None` | `None` | How much a reasoning model thinks. See the reasoning controls above. |
 | `max_tool_rounds` | `int \| None` | `None` | Most tool-call rounds the server runs by itself. Setting it turns on the agent loop. Defaults to 256. |
 | `tool_dispatch_url` | `str \| None` | `None` | URL that receives, as a POST, any tool call that no built-in tool or `tool_callbacks` entry handles. |
 | `enable_code_execution` | `bool` | `False` | Let the model run Python. The `Runner` needs a `code_execution_config`. |

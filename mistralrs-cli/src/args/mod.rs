@@ -116,7 +116,7 @@ pub enum Command {
         thinking: Option<bool>,
 
         /// Set reasoning effort without changing the model's sampling parameters.
-        /// Values are off, low, medium, high, or xhigh. "none" is an alias for off.
+        /// Values are off, low, medium, high, or xhigh. "none" is an alias for off. "minimal" is accepted only by Inkling 2 models.
         #[arg(long)]
         reasoning_effort: Option<ReasoningEffort>,
 

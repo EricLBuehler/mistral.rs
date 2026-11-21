@@ -2323,6 +2323,10 @@ impl Sequence {
         self.reasoning_budget = Some(ReasoningBudget::new_harmony(self.get_initial_prompt()));
     }
 
+    pub(crate) fn enable_inkling_reasoning_budget(&mut self) {
+        self.reasoning_budget = Some(ReasoningBudget::new_inkling(self.get_initial_prompt()));
+    }
+
     pub(crate) fn set_reasoning_budget(
         &mut self,
         limit: usize,

@@ -307,7 +307,7 @@ export interface StreamOptions {
   abortSignal?: AbortSignal;
 }
 
-export type ReasoningEffort = "off" | "low" | "medium" | "high" | "xhigh";
+export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
 export interface RequestedFile {
   name: string;
