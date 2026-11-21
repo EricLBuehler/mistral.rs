@@ -132,3 +132,180 @@ extern "C" int launch_relative_sink_softmax(const void *logits,
   }
   return (int)cudaGetLastError();
 }
+
+struct PagedRelativeDecodeParams {
+  int heads;
+  int kv_heads;
+  int head_dim;
+  int block_size;
+  // key elements packed per cache chunk
+  int x;
+  int max_blocks;
+  int extent;
+  // 0 means unbounded
+  int window;
+  // key tiles per query row
+  int tiles;
+  float scale;
+};
+
+// One block per (sequence, head, key tile): unnormalized partial attention for a single query at
+// the end of its paged context. Writes [max logit, weight sum, weighted values] per tile.
+template <typename T>
+__global__ void paged_relative_sink_tile_kernel(
+    const T *__restrict__ query, const T *__restrict__ key_cache,
+    const T *__restrict__ value_cache, const uint32_t *__restrict__ block_tables,
+    const uint32_t *__restrict__ context_lens, const float *__restrict__ rel,
+    float *__restrict__ partials, const PagedRelativeDecodeParams p) {
+  __shared__ float shared[RELATIVE_ATTENTION_THREADS];
+  __shared__ float weights[RELATIVE_ATTENTION_THREADS];
+  __shared__ float q[RELATIVE_ATTENTION_THREADS];
+  const int64_t row = blockIdx.x;
+  const int tile = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int64_t seq = row / p.heads;
+  const int64_t kv_head = (row % p.heads) / (p.heads / p.kv_heads);
+  const int context = (int)context_lens[seq];
+  const int lo = (p.window > 0 ? max(0, context - p.window) : 0) +
+                 tile * RELATIVE_ATTENTION_THREADS;
+  const int keys = min(RELATIVE_ATTENTION_THREADS, context - lo);
+  float *partial = partials + (row * p.tiles + tile) * (p.head_dim + 2);
+  if (keys <= 0) {
+    if (tid == 0) {
+      partial[0] = -FLT_MAX;
+      partial[1] = 0.0f;
+    }
+    return;
+  }
+  const uint32_t *table = block_tables + seq * p.max_blocks;
+  const int chunks = p.head_dim / p.x;
+  const int64_t key_block = (int64_t)p.kv_heads * chunks * p.block_size * p.x;
+  const int64_t value_block = (int64_t)p.kv_heads * p.head_dim * p.block_size;
+
+  if (tid < p.head_dim) {
+    q[tid] = load(query[row * p.head_dim + tid]) * p.scale;
+  }
+  __syncthreads();
+
+  float value = -FLT_MAX;
+  if (tid < keys) {
+    const int key = lo + tid;
+    const T *base = key_cache + table[key / p.block_size] * key_block +
+                    kv_head * chunks * p.block_size * p.x +
+                    (key % p.block_size) * p.x;
+    value = 0.0f;
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+      const T *src = base + (int64_t)chunk * p.block_size * p.x;
+      for (int j = 0; j < p.x; ++j) {
+        value += q[chunk * p.x + j] * load(src[j]);
+      }
+    }
+    const int distance = context - 1 - key;
+    if (distance < p.extent) {
+      value += rel[row * p.extent + distance];
+    }
+  }
+  const float maximum = block_reduce(
+      shared, value, [](float a, float b) { return fmaxf(a, b); });
+  const float weight = tid < keys ? __expf(value - maximum) : 0.0f;
+  weights[tid] = weight;
+  const float total =
+      block_reduce(shared, weight, [](float a, float b) { return a + b; });
+  if (tid == 0) {
+    partial[0] = maximum;
+    partial[1] = total;
+  }
+
+  // each output dim is summed by `parts` threads over interleaved keys
+  const int parts = RELATIVE_ATTENTION_THREADS / p.head_dim;
+  const int dim = tid % p.head_dim;
+  float acc = 0.0f;
+  if (tid < parts * p.head_dim) {
+    for (int i = tid / p.head_dim; i < keys; i += parts) {
+      const int key = lo + i;
+      acc += weights[i] *
+             load(value_cache[table[key / p.block_size] * value_block +
+                              (kv_head * p.head_dim + dim) * p.block_size +
+                              key % p.block_size]);
+    }
+  }
+  shared[tid] = acc;
+  __syncthreads();
+  if (tid < p.head_dim) {
+    float sum = 0.0f;
+    for (int part = 0; part < parts; ++part) {
+      sum += shared[part * p.head_dim + tid];
+    }
+    partial[2 + tid] = sum;
+  }
+}
+
+// One block per (sequence, head): folds the tile partials and the sink into the final output.
+template <typename T>
+__global__ void paged_relative_sink_combine_kernel(
+    const float *__restrict__ partials, const float *__restrict__ sinks,
+    T *__restrict__ out, const PagedRelativeDecodeParams p) {
+  const int64_t row = blockIdx.x;
+  const int stride = p.head_dim + 2;
+  const float *partial = partials + row * p.tiles * stride;
+  const float sink = sinks[row];
+  float maximum = sink;
+  for (int tile = 0; tile < p.tiles; ++tile) {
+    maximum = fmaxf(maximum, partial[tile * stride]);
+  }
+  float total = __expf(sink - maximum);
+  for (int tile = 0; tile < p.tiles; ++tile) {
+    total += partial[tile * stride + 1] *
+             __expf(partial[tile * stride] - maximum);
+  }
+  for (int dim = threadIdx.x; dim < p.head_dim; dim += blockDim.x) {
+    float sum = 0.0f;
+    for (int tile = 0; tile < p.tiles; ++tile) {
+      const float *src = partial + tile * stride;
+      if (src[1] > 0.0f) {
+        sum += src[2 + dim] * __expf(src[0] - maximum);
+      }
+    }
+    out[row * p.head_dim + dim] = T(sum / total);
+  }
+}
+
+template <typename T>
+static void launch_paged_decode(const void *query, const void *key_cache,
+                                const void *value_cache,
+                                const uint32_t *block_tables,
+                                const uint32_t *context_lens, const float *rel,
+                                const float *sinks, float *partials, void *out,
+                                int64_t rows, PagedRelativeDecodeParams p,
+                                cudaStream_t stream) {
+  const dim3 grid((unsigned int)rows, (unsigned int)p.tiles);
+  paged_relative_sink_tile_kernel<<<grid, RELATIVE_ATTENTION_THREADS, 0,
+                                    stream>>>(
+      (const T *)query, (const T *)key_cache, (const T *)value_cache,
+      block_tables, context_lens, rel, partials, p);
+  paged_relative_sink_combine_kernel<<<(unsigned int)rows, p.head_dim, 0,
+                                       stream>>>(partials, sinks, (T *)out, p);
+}
+
+// dtype: 0 = f32, 1 = f16, 2 = bf16
+extern "C" int launch_paged_relative_sink_decode(
+    const void *query, const void *key_cache, const void *value_cache,
+    const uint32_t *block_tables, const uint32_t *context_lens,
+    const float *rel, const float *sinks, float *partials, void *out,
+    int64_t rows, PagedRelativeDecodeParams p, int dtype,
+    cudaStream_t stream) {
+  if (dtype == 0) {
+    launch_paged_decode<float>(query, key_cache, value_cache, block_tables,
+                               context_lens, rel, sinks, partials, out, rows, p,
+                               stream);
+  } else if (dtype == 1) {
+    launch_paged_decode<__half>(query, key_cache, value_cache, block_tables,
+                                context_lens, rel, sinks, partials, out, rows,
+                                p, stream);
+  } else {
+    launch_paged_decode<__nv_bfloat16>(query, key_cache, value_cache,
+                                       block_tables, context_lens, rel, sinks,
+                                       partials, out, rows, p, stream);
+  }
+  return (int)cudaGetLastError();
+}

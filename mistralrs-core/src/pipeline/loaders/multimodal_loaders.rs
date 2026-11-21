@@ -56,7 +56,10 @@ use crate::vision_models::idefics2::{Config as Idefics2Config, Idefics2};
 use crate::vision_models::idefics2_input_processor::Idefics2Processor;
 use crate::vision_models::idefics3::{Idefics3Config, Idefics3Model, Idefics3Processor};
 use crate::vision_models::image_processor::ImagePreProcessor;
-use crate::vision_models::inkling2::{Config as Inkling2Config, Inkling2Model, Inkling2Processor};
+use crate::vision_models::inkling2::{
+    Config as Inkling2Config, Inkling2Model, Inkling2Processor,
+    PagedKvConfig as Inkling2PagedKvConfig,
+};
 use crate::vision_models::inputs_processor::Phi4MMProcessor;
 use crate::vision_models::lfm2_vl::{Config as Lfm2VlConfig, Lfm2VlModel, Lfm2VlProcessor};
 use crate::vision_models::llama4::{
@@ -10551,8 +10554,10 @@ impl MultimodalPromptPrefixer for Inkling2Prefixer {}
 
 impl Inkling2Loader {
     fn image_tokens(cfg: &Inkling2Config, max_image_shape: (usize, usize)) -> usize {
-        let side = cfg.vision_config.token_patch_size();
-        max_image_shape.0.div_ceil(side) * max_image_shape.1.div_ceil(side)
+        cfg.vision_config.as_ref().map_or(0, |vision| {
+            let side = vision.token_patch_size();
+            max_image_shape.0.div_ceil(side) * max_image_shape.1.div_ceil(side)
+        })
     }
 }
 
@@ -10562,13 +10567,14 @@ impl MultimodalModelLoader for Inkling2Loader {
         config: &str,
         vb: ShardedVarBuilder,
         normal_loading_metadata: NormalLoadingMetadata,
-        _attention_mechanism: AttentionImplementation,
+        attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
         let cfg: Inkling2Config = serde_json::from_str(config)?;
         Ok(Box::new(Inkling2Model::new(
             &cfg,
             vb,
             normal_loading_metadata,
+            attention_mechanism,
         )?))
     }
 
@@ -10593,18 +10599,26 @@ impl MultimodalModelLoader for Inkling2Loader {
         Arc::new(Inkling2Processor::new(&cfg))
     }
 
-    // The relative position bias and per-token sinks have no paged kernel.
     fn supports_paged_attention(&self, _config: &str) -> bool {
-        false
+        true
+    }
+
+    fn supports_encoder_cache(&self, _config: &str) -> bool {
+        true
     }
 
     fn supports_prefix_cacher(&self, _config: &str) -> bool {
         true
     }
 
-    fn modalities(&self, _config: &str) -> Result<Modalities> {
+    fn modalities(&self, config: &str) -> Result<Modalities> {
+        let cfg: Inkling2Config = serde_json::from_str(config)?;
+        let mut input = vec![SupportedModality::Text];
+        if cfg.vision_config.is_some() {
+            input.push(SupportedModality::Vision);
+        }
         Ok(Modalities {
-            input: vec![SupportedModality::Text, SupportedModality::Vision],
+            input,
             output: vec![SupportedModality::Text],
         })
     }
@@ -10654,6 +10668,9 @@ impl IsqModelLoader for Inkling2Loader {
         Ok(vec![
             Regex::new(
                 r"model\.llm\.layers\.(\d+)\.attn\.(wq_du|wk_dv|wv_dv|wr_du|wo_ud|gate_attn)\.weight$",
+            )?,
+            Regex::new(
+                r"model\.llm\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)\.weight$",
             )?,
             Regex::new(r"model\.visual\.proj_(in|out)\.weight$")?,
         ])
@@ -10711,7 +10728,9 @@ impl DeviceMappedModelLoader for Inkling2Loader {
             anyhow::bail!("Expected multimodal AutoDeviceMapParams for this model!")
         };
         let cfg: Inkling2Config = serde_json::from_str(config)?;
-        let vc = &cfg.vision_config;
+        let Some(vc) = &cfg.vision_config else {
+            return Ok(0);
+        };
         // Each image attends over its own patches plus a class token.
         let patches = Self::image_tokens(&cfg, *max_image_shape) * vc.adapter_merge_size.pow(2) + 1;
         let attn = vc.num_attention_heads * patches * patches;
@@ -10729,9 +10748,8 @@ impl DeviceMappedModelLoader for Inkling2Loader {
     ) -> Result<usize> {
         let cfg: Inkling2Config = serde_json::from_str(config)?;
         let tc = &cfg.text_config;
-        let vc = &cfg.vision_config;
-        let text = tc.hidden_size * (tc.vocab_size + tc.unpadded_vocab_size) + 3 * tc.hidden_size;
-        let vision = {
+        let text = 2 * tc.hidden_size * tc.vocab_size + 3 * tc.hidden_size;
+        let vision = cfg.vision_config.as_ref().map_or(0, |vc| {
             let dim = vc.hidden_size;
             let embeddings = dim
                 * (vc.num_channels * vc.native_patch_size.pow(2) + vc.posemb_grid_size.pow(2) + 4);
@@ -10742,7 +10760,7 @@ impl DeviceMappedModelLoader for Inkling2Loader {
             let projector =
                 vc.projection_hidden_dim * (dim * vc.adapter_merge_size.pow(2) + tc.hidden_size);
             embeddings + vc.num_hidden_layers * layer + projector
-        };
+        });
         Ok((text + vision) * dtype.size_in_bytes())
     }
 
@@ -10786,18 +10804,7 @@ impl DeviceMappedModelLoader for Inkling2Loader {
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg: Inkling2Config = serde_json::from_str(config)?;
-        let tc = cfg.text_config;
-        Ok(Box::new(ModelConfigMetadata {
-            max_seq_len: tc.max_position_embeddings,
-            num_layers: tc.num_hidden_layers,
-            hidden_size: tc.hidden_size,
-            num_kv_heads: tc.num_key_value_heads,
-            num_attn_heads: tc.num_attention_heads,
-            sliding_window: None,
-            k_head_dim: tc.head_dim,
-            v_head_dim: tc.head_dim,
-            kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
-        }))
+        Ok(Box::new(Inkling2PagedKvConfig::new(&cfg.text_config)))
     }
 }
 

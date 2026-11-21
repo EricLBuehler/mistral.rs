@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::paged_attention::{
+    AttentionBackendKind, ModelConfigLike, PrefixPrefillAttentionFeatures,
+};
 use crate::serde_default_fn;
 
 serde_default_fn!(usize, default_vocab_size, 201024);
@@ -107,6 +110,9 @@ pub struct TextConfig {
     #[serde(default = "default_route_scale", alias = "routed_scaling_factor")]
     pub route_scale: f64,
     pub loop_config: Option<LoopConfig>,
+    // GGUF stores each expert's gate rows before its up rows instead of alternating them.
+    #[serde(default, rename = "_mistralrs_expert_gate_up_split")]
+    pub expert_gate_up_split: bool,
 }
 
 // One entry per layer application, in execution order.
@@ -277,11 +283,98 @@ impl VisionConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
     pub text_config: TextConfig,
-    pub vision_config: VisionConfig,
+    pub vision_config: Option<VisionConfig>,
     #[serde(default = "default_image_token_id")]
     pub image_token_id: usize,
     #[serde(default = "default_eos_token_id")]
     pub eos_token_id: usize,
+}
+
+const PREFILL_ATTENTION_PATH: &str = "fused relative attention (sinks)";
+const DECODE_ATTENTION_PATH: &str = "paged relative attention kernel";
+
+// One paged KV cache per cache slot: looped layers keep a separate cache for every pass.
+#[derive(Debug, Clone)]
+pub struct PagedKvConfig {
+    text: TextConfig,
+    slot_layers: Vec<usize>,
+}
+
+impl PagedKvConfig {
+    pub fn new(text: &TextConfig) -> Self {
+        let mut slot_layers = vec![0; text.num_visits()];
+        for visit in text.visits() {
+            slot_layers[visit.cache_slot] = visit.layer;
+        }
+        Self {
+            text: text.clone(),
+            slot_layers,
+        }
+    }
+}
+
+impl ModelConfigLike for PagedKvConfig {
+    fn max_seq_len(&self) -> usize {
+        self.text.max_position_embeddings
+    }
+    fn num_layers(&self) -> usize {
+        self.slot_layers.len()
+    }
+    fn hidden_size(&self) -> usize {
+        self.text.hidden_size
+    }
+    fn num_kv_heads(&self) -> usize {
+        self.text.num_key_value_heads
+    }
+    fn num_attn_heads(&self) -> usize {
+        self.text.num_attention_heads
+    }
+    fn k_head_dim(&self) -> usize {
+        self.text.head_dim
+    }
+    fn v_head_dim(&self) -> usize {
+        self.text.head_dim
+    }
+    fn num_attn_heads_for_layer(&self, slot: usize) -> usize {
+        self.text.num_heads(self.slot_layers[slot])
+    }
+    fn num_kv_heads_for_layer(&self, slot: usize) -> usize {
+        self.text.num_kv_heads(self.slot_layers[slot])
+    }
+    fn k_head_dim_for_layer(&self, slot: usize) -> usize {
+        self.text.layer_head_dim(self.slot_layers[slot])
+    }
+    fn v_head_dim_for_layer(&self, slot: usize) -> usize {
+        self.text.layer_head_dim(self.slot_layers[slot])
+    }
+    fn sliding_window_for_layer(&self, slot: usize) -> Option<usize> {
+        self.text
+            .is_sliding(self.slot_layers[slot])
+            .then_some(self.text.sliding_window_size)
+    }
+    fn layer_kv_cache_elements_per_token(&self, slot: usize) -> Option<usize> {
+        Some(2 * self.num_kv_heads_for_layer(slot) * self.k_head_dim_for_layer(slot))
+    }
+    // The model reads the cache itself, so no stock decode kernel has to fit the layout.
+    fn attention_backend_kind(&self) -> AttentionBackendKind {
+        AttentionBackendKind::Standard
+    }
+    fn attention_backend_kind_for_layer(&self, _slot: usize) -> AttentionBackendKind {
+        AttentionBackendKind::Standard
+    }
+    fn custom_attention_paths(&self, _slot: usize) -> Option<(&'static str, &'static str)> {
+        Some((PREFILL_ATTENTION_PATH, DECODE_ATTENTION_PATH))
+    }
+    fn prefix_prefill_attention_features(
+        &self,
+        slot: usize,
+    ) -> Option<PrefixPrefillAttentionFeatures> {
+        Some(PrefixPrefillAttentionFeatures {
+            has_sinks: true,
+            has_sliding_window: self.text.is_sliding(self.slot_layers[slot]),
+            ..Default::default()
+        })
+    }
 }
 
 #[cfg(test)]
@@ -298,6 +391,22 @@ mod tests {
             "loop_config": loop_config,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn paged_cache_has_one_slot_per_visit() {
+        let cfg = text_config(Some(LoopConfig {
+            core_start: 6,
+            core_end: 18,
+            num_passes: 3,
+            gate_rank: 64,
+        }));
+        let paged = PagedKvConfig::new(&cfg);
+        assert_eq!(paged.num_layers(), 48);
+        // slot 24 replays layer 6 (sliding), slot 29 replays layer 11 (full attention)
+        assert_eq!(paged.sliding_window_for_layer(24), Some(1024));
+        assert_eq!(paged.sliding_window_for_layer(29), None);
+        assert_eq!(paged.total_kv_cache_elements_per_token(), 48 * 2 * 8 * 128);
     }
 
     #[test]

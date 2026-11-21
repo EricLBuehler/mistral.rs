@@ -9,6 +9,7 @@ use crate::MultimodalLoaderType;
 use super::{
     gemma3_bindings::synthesize_gemma3_text,
     gemma3_config::ensure_gemma3_vision_config,
+    inkling2::{self, synthesize_inkling2},
     lfm3_vl_config::synthesize_lfm3_multimodal,
     multimodal_bindings::build_gemma4_bindings,
     multimodal_vision_registry::{resolve_native_multimodal_gguf, NativeMultimodalGguf},
@@ -142,6 +143,9 @@ static ARCH_SPECS: &[GgufArchSpec] = &[
     GgufArchSpec::new(&[qwen4exp::ARCHITECTURE])
         .text(GgufTextRoute::Synthesized(synthesize_qwen4exp))
         .multimodal(GgufMultimodalRoute::Synthesized(synthesize_qwen4exp)),
+    GgufArchSpec::new(&[inkling2::ARCHITECTURE, inkling2::LOOP_ARCHITECTURE])
+        .text(GgufTextRoute::Synthesized(synthesize_inkling2))
+        .multimodal(GgufMultimodalRoute::Synthesized(synthesize_inkling2)),
     GgufArchSpec::new(&["gemma3"])
         .text(GgufTextRoute::Synthesized(synthesize_gemma3_text))
         .validate_multimodal_config(ensure_gemma3_vision_config),

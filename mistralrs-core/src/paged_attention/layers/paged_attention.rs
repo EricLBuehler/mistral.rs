@@ -2816,8 +2816,30 @@ impl PagedAttention {
         self.run_decode(&ctx, tensors, &mut key_cache, &mut value_cache, write_cache)
     }
 
+    /// Packed `[sum(kv_lens), kv_heads, head_size]` keys and values holding the first `kv_lens[i]`
+    /// tokens of block-table row `i`.
+    pub fn gather_kv(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        block_tables: &Tensor,
+        kv_lens: &[usize],
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let num_tokens = checked_sequence_token_count(kv_lens)?;
+        let cu_kv = cumulative_seqlens_from_lengths(kv_lens, key_cache.device())?;
+        gather_kv_cache_for_layout(
+            key_cache,
+            value_cache,
+            self.cache_scales(key_cache),
+            block_tables,
+            &cu_kv,
+            num_tokens,
+            dtype,
+        )
+    }
+
     /// Write key/value into the paged cache without running attention.
-    #[cfg(feature = "cuda")]
     pub fn write_cache(
         &self,
         key: &Tensor,

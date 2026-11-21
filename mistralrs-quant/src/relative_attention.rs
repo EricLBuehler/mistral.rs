@@ -14,6 +14,9 @@ const CUDA_DTYPE_F32: i32 = 0;
 const CUDA_DTYPE_F16: i32 = 1;
 #[cfg(feature = "cuda")]
 const CUDA_DTYPE_BF16: i32 = 2;
+// Matches RELATIVE_ATTENTION_THREADS: keys per tile and the most head dims one block covers.
+#[cfg(feature = "cuda")]
+const PAGED_DECODE_THREADS: usize = 256;
 
 #[cfg(feature = "cuda")]
 extern "C" {
@@ -32,6 +35,194 @@ extern "C" {
         dtype: i32,
         stream: candle_core::cuda::cudarc::driver::sys::CUstream,
     ) -> i32;
+}
+
+#[cfg(feature = "cuda")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PagedDecodeParams {
+    heads: i32,
+    kv_heads: i32,
+    head_dim: i32,
+    block_size: i32,
+    x: i32,
+    max_blocks: i32,
+    extent: i32,
+    window: i32,
+    tiles: i32,
+    scale: f32,
+}
+
+#[cfg(feature = "cuda")]
+extern "C" {
+    fn launch_paged_relative_sink_decode(
+        query: *const std::ffi::c_void,
+        key_cache: *const std::ffi::c_void,
+        value_cache: *const std::ffi::c_void,
+        block_tables: *const u32,
+        context_lens: *const u32,
+        rel: *const f32,
+        sinks: *const f32,
+        partials: *mut f32,
+        out: *mut std::ffi::c_void,
+        rows: i64,
+        params: PagedDecodeParams,
+        dtype: i32,
+        stream: candle_core::cuda::cudarc::driver::sys::CUstream,
+    ) -> i32;
+}
+
+/// One decode query per sequence attending over a paged KV cache.
+pub struct PagedRelativeSinkDecode<'a> {
+    /// `[batch, heads, head_dim]`
+    pub query: &'a Tensor,
+    /// `[blocks, kv_heads, head_dim / x, block_size, x]`
+    pub key_cache: &'a Tensor,
+    /// `[blocks, kv_heads, head_dim, block_size]`
+    pub value_cache: &'a Tensor,
+    /// `[batch, max_blocks]` u32
+    pub block_tables: &'a Tensor,
+    /// `[batch]` u32, the query included
+    pub context_lens: &'a Tensor,
+    /// `[batch, heads, extent]` f32 biases by backward distance
+    pub rel: &'a Tensor,
+    /// `[batch, heads]` f32
+    pub sinks: &'a Tensor,
+    pub scale: f32,
+    pub window: Option<usize>,
+    /// Longest context in the batch.
+    pub max_context: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl PagedRelativeSinkDecode<'_> {
+    /// Whether the fused kernel covers these tensors; otherwise gather the cache and attend densely.
+    pub fn supported(&self) -> bool {
+        let dtype = self.query.dtype();
+        self.query.device().is_cuda()
+            && matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+            && self.key_cache.dtype() == dtype
+            && self.value_cache.dtype() == dtype
+            && self.key_cache.device().same_device(self.query.device())
+            && self.key_cache.rank() == 5
+            && self
+                .query
+                .dim(2)
+                .is_ok_and(|head_dim| head_dim <= PAGED_DECODE_THREADS)
+    }
+
+    /// Attention output `[batch, heads, head_dim]`.
+    pub fn forward(&self) -> Result<Tensor> {
+        use candle_core::Storage;
+        let (batch, heads, head_dim) = self.query.dims3()?;
+        let (_, kv_heads, _, block_size, x) = self.key_cache.dims5()?;
+        let (_, max_blocks) = self.block_tables.dims2()?;
+        let extent = self.rel.dim(candle_core::D::Minus1)?;
+        let span = self
+            .window
+            .map_or(self.max_context, |w| w.min(self.max_context));
+        let tiles = span.div_ceil(PAGED_DECODE_THREADS);
+        let rows = batch * heads;
+        let query = self.query.contiguous()?;
+        let rel = self.rel.contiguous()?;
+        let sinks = self.sinks.contiguous()?;
+        let tables = self.block_tables.contiguous()?;
+        let lens = self.context_lens.contiguous()?;
+        let dev = query.device().as_cuda_device()?.clone();
+        let stream = dev.cuda_stream();
+        let params = PagedDecodeParams {
+            heads: heads as i32,
+            kv_heads: kv_heads as i32,
+            head_dim: head_dim as i32,
+            block_size: block_size as i32,
+            x: x as i32,
+            max_blocks: max_blocks as i32,
+            extent: extent as i32,
+            window: self.window.unwrap_or(0) as i32,
+            tiles: tiles as i32,
+            scale: self.scale,
+        };
+        // Binds a device pointer and keeps its storage lock and stream guard alive.
+        macro_rules! bind {
+            ($ptr:ident, $tensor:expr, $ty:ty) => {
+                let (storage, layout) = $tensor.storage_and_layout();
+                let Storage::Cuda(storage) = &*storage else {
+                    candle_core::bail!("paged_relative_sink_decode: tensors must live on CUDA");
+                };
+                let ($ptr, _guard) = slice_ptr_on_stream(
+                    storage.as_cuda_slice::<$ty>()?,
+                    layout.start_offset(),
+                    &stream,
+                );
+            };
+        }
+        bind!(tables_ptr, tables, u32);
+        bind!(lens_ptr, lens, u32);
+        bind!(rel_ptr, rel, f32);
+        bind!(sinks_ptr, sinks, f32);
+        // Both buffers are fully written before they are read.
+        let mut scratch = unsafe { dev.alloc::<f32>(rows * tiles * (head_dim + 2))? };
+        macro_rules! launch {
+            ($ty:ty, $dtype:expr) => {{
+                bind!(query_ptr, query, $ty);
+                bind!(key_ptr, self.key_cache, $ty);
+                bind!(value_ptr, self.value_cache, $ty);
+                let mut output = unsafe { dev.alloc::<$ty>(rows * head_dim)? };
+                {
+                    let (scratch_ptr, _scratch_guard) =
+                        slice_ptr_mut_on_stream(&mut scratch, 0, &stream);
+                    let (output_ptr, _output_guard) =
+                        slice_ptr_mut_on_stream(&mut output, 0, &stream);
+                    let status = unsafe {
+                        launch_paged_relative_sink_decode(
+                            query_ptr as *const std::ffi::c_void,
+                            key_ptr as *const std::ffi::c_void,
+                            value_ptr as *const std::ffi::c_void,
+                            tables_ptr as *const u32,
+                            lens_ptr as *const u32,
+                            rel_ptr as *const f32,
+                            sinks_ptr as *const f32,
+                            scratch_ptr as *mut f32,
+                            output_ptr as *mut std::ffi::c_void,
+                            rows as i64,
+                            params,
+                            $dtype,
+                            stream.cu_stream(),
+                        )
+                    };
+                    if status != 0 {
+                        candle_core::bail!(
+                            "paged_relative_sink_decode launch failed with CUDA error {status}"
+                        );
+                    }
+                }
+                Storage::Cuda(CudaStorage::wrap_cuda_slice(output, dev.clone()))
+            }};
+        }
+        let output = match query.dtype() {
+            DType::F32 => launch!(f32, CUDA_DTYPE_F32),
+            DType::F16 => launch!(half::f16, CUDA_DTYPE_F16),
+            DType::BF16 => launch!(half::bf16, CUDA_DTYPE_BF16),
+            dtype => candle_core::bail!("paged_relative_sink_decode: unsupported dtype {dtype:?}"),
+        };
+        Ok(Tensor::from_storage(
+            output,
+            (batch, heads, head_dim),
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+impl PagedRelativeSinkDecode<'_> {
+    pub fn supported(&self) -> bool {
+        false
+    }
+
+    pub fn forward(&self) -> Result<Tensor> {
+        candle_core::bail!("paged_relative_sink_decode requires CUDA")
+    }
 }
 
 /// Geometry of one attention block whose keys end at or after its queries.
@@ -308,6 +499,98 @@ mod tests {
     fn cpu_matches_masked_softmax() -> Result<()> {
         check(&Device::Cpu, None)?;
         check(&Device::Cpu, Some(3))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn to_vec4(tensor: &Tensor) -> Result<Vec<Vec<Vec<Vec<f32>>>>> {
+        (0..tensor.dim(0)?)
+            .map(|i| tensor.get(i)?.to_vec3::<f32>())
+            .collect()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn check_paged_decode(window: Option<usize>) -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let (heads, kv_heads, head_dim, block_size, x, extent) = (4, 2, 32, 16, 4, 6);
+        let (blocks, max_blocks) = (64u32, 38u32);
+        // long enough to span several key tiles
+        let contexts = [600usize, 300];
+        let tables: Vec<Vec<u32>> = [(7, 3), (5, 1)]
+            .iter()
+            .map(|(step, first)| {
+                (0..max_blocks)
+                    .map(|i| (i * step + first) % blocks)
+                    .collect()
+            })
+            .collect();
+        let blocks = blocks as usize;
+        let batch = contexts.len();
+        let keys = Tensor::randn(0f32, 1.0, (blocks, kv_heads, head_dim, block_size), &device)?;
+        let values = Tensor::randn(0f32, 1.0, (blocks, kv_heads, head_dim, block_size), &device)?;
+        let key_cache = keys
+            .reshape((blocks, kv_heads, head_dim / x, x, block_size))?
+            .transpose(3, 4)?
+            .contiguous()?;
+        let query = Tensor::randn(0f32, 1.0, (batch, heads, head_dim), &device)?;
+        let rel = Tensor::randn(0f32, 1.0, (batch, heads, extent), &device)?;
+        let sinks = Tensor::randn(0f32, 1.0, (batch, heads), &device)?;
+        let scale = 0.25;
+        let got = PagedRelativeSinkDecode {
+            query: &query,
+            key_cache: &key_cache,
+            value_cache: &values,
+            block_tables: &Tensor::new(tables.clone(), &device)?,
+            context_lens: &Tensor::new(&[600u32, 300], &device)?,
+            rel: &rel,
+            sinks: &sinks,
+            scale,
+            window,
+            max_context: 600,
+        }
+        .forward()?
+        .to_vec3::<f32>()?;
+        let keys = to_vec4(&keys)?;
+        let values = to_vec4(&values)?;
+        let query = query.to_vec3::<f32>()?;
+        let rel = rel.to_vec3::<f32>()?;
+        let sinks = sinks.to_vec2::<f32>()?;
+        for (seq, &context) in contexts.iter().enumerate() {
+            for head in 0..heads {
+                let kv_head = head / (heads / kv_heads);
+                let lo = window.map_or(0, |w| context.saturating_sub(w));
+                let cell = |cache: &Vec<Vec<Vec<Vec<f32>>>>, key: usize, dim: usize| {
+                    cache[tables[seq][key / block_size] as usize][kv_head][dim][key % block_size]
+                };
+                let logits: Vec<f32> = (lo..context)
+                    .map(|key| {
+                        let dot: f32 = (0..head_dim)
+                            .map(|dim| query[seq][head][dim] * cell(&keys, key, dim))
+                            .sum();
+                        let distance = context - 1 - key;
+                        dot * scale + rel[seq][head].get(distance).copied().unwrap_or(0.0)
+                    })
+                    .collect();
+                let total: f32 =
+                    logits.iter().map(|v| v.exp()).sum::<f32>() + sinks[seq][head].exp();
+                for dim in 0..head_dim {
+                    let want: f32 = logits
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| v.exp() / total * cell(&values, lo + i, dim))
+                        .sum();
+                    let got = got[seq][head][dim];
+                    assert!((got - want).abs() < 1e-4, "{got} != {want}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_paged_decode_matches_dense_attention() -> Result<()> {
+        check_paged_decode(None)?;
+        check_paged_decode(Some(300))
     }
 
     #[cfg(feature = "cuda")]

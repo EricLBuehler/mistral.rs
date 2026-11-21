@@ -24,7 +24,10 @@ use crate::{
     },
 };
 
-use super::{config::Config, Inkling2SpecificArgs};
+use super::{
+    config::{Config, VisionConfig},
+    Inkling2SpecificArgs,
+};
 
 // Transparent pixels are composited onto a checkerboard so the model can tell them from a solid fill.
 const CHECKER_CELL: u32 = 8;
@@ -36,7 +39,8 @@ const CHANNELS: usize = 3;
 
 #[derive(Clone)]
 pub struct Inkling2ImageProcessor {
-    token_patch_size: usize,
+    // None without a vision tower
+    token_patch_size: Option<usize>,
     image_token_id: u32,
 }
 
@@ -51,7 +55,10 @@ impl Inkling2Processor {
     pub fn new(config: &Config) -> Self {
         Self {
             inner: Inkling2ImageProcessor {
-                token_patch_size: config.vision_config.token_patch_size(),
+                token_patch_size: config
+                    .vision_config
+                    .as_ref()
+                    .map(VisionConfig::token_patch_size),
                 image_token_id: config.image_token_id as u32,
             },
         }
@@ -327,6 +334,7 @@ impl InputsProcessor for Inkling2ImageProcessor {
 
         let mut pixel_values_accum = Vec::new();
         let mut grids = Vec::new();
+        let mut image_hashes = Vec::new();
         if is_prompt {
             for seq in input_seqs.iter_mut().filter(|seq| seq.has_images()) {
                 let processed = self.cached_or_preprocess(seq, config, device)?;
@@ -348,10 +356,16 @@ impl InputsProcessor for Inkling2ImageProcessor {
                     seq.count_prefix_cached_mm_items_by_kind(MultimodalKind::Image)..image_count
                 };
                 if let Some((pixel_values, selected)) =
-                    Self::select_images(&processed, image_range)?
+                    Self::select_images(&processed, image_range.clone())?
                 {
                     pixel_values_accum.push(pixel_values);
                     grids.extend(selected);
+                    image_hashes.extend(
+                        seq.image_hashes()
+                            .and_then(|hashes| hashes.get(image_range))
+                            .into_iter()
+                            .flatten(),
+                    );
                 }
             }
         }
@@ -410,7 +424,10 @@ impl InputsProcessor for Inkling2ImageProcessor {
                 context_lens,
                 position_ids,
                 pixel_values,
-                model_specific_args: Box::new(Inkling2SpecificArgs { grids }),
+                model_specific_args: Box::new(Inkling2SpecificArgs {
+                    grids,
+                    image_hashes,
+                }),
                 paged_attn_meta,
                 flash_meta,
                 recurrent_batch_kind: if is_prompt {
@@ -441,7 +458,9 @@ impl ImagePreProcessor for Inkling2ImageProcessor {
         if images.is_empty() {
             candle_core::bail!("Inkling2 preprocessing received no images");
         }
-        let side = self.token_patch_size;
+        let Some(side) = self.token_patch_size else {
+            candle_core::bail!("This Inkling2 model was loaded without a vision tower");
+        };
         let rescale = if config.do_rescale.unwrap_or(true) {
             config.rescale_factor.unwrap_or(1.0 / 255.0) as f32
         } else {
@@ -517,7 +536,7 @@ mod tests {
 
     fn processor() -> Inkling2ImageProcessor {
         Inkling2ImageProcessor {
-            token_patch_size: 4,
+            token_patch_size: Some(4),
             image_token_id: IMAGE_ID,
         }
     }

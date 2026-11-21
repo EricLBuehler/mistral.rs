@@ -8,8 +8,8 @@ use std::{
 use candle_core::{DType, Device, Result, Tensor, D};
 use candle_nn::Linear;
 use mistralrs_quant::{
-    Nvfp4ActivationMode, Nvfp4Layer, Nvfp4LayerParts, QuantMethod, QuantMethodConfig,
-    ShardedVarBuilder, UnquantLinear,
+    routed_moe::RoutedPackedExperts, GateUpLayout, Nvfp4ActivationMode, Nvfp4Layer,
+    Nvfp4LayerParts, QuantMethod, QuantMethodConfig, Shard, ShardedVarBuilder, UnquantLinear,
 };
 
 use super::config::{LayerVisit, TextConfig};
@@ -19,8 +19,11 @@ use crate::{
         HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, KvCache,
         RecurrentLayerConfig, RecurrentStateSpec,
     },
-    paged_attention::ModelConfigMetadata,
-    pipeline::{EitherCache, ModelForwardContext, NormalLoadingMetadata, RecurrentBatchKind},
+    paged_attention::{load_fp8_attention_scales, ModelConfigMetadata, PagedAttention},
+    pipeline::{
+        text_models_inputs_processor::PagedAttentionInputMetadata, EitherCache,
+        ModelForwardContext, NormalLoadingMetadata, RecurrentBatchKind,
+    },
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
@@ -367,18 +370,48 @@ struct Experts {
     gate_up: Arc<dyn QuantMethod>,
     down: Arc<dyn QuantMethod>,
     intermediate: usize,
+    num_experts: usize,
+    layout: GateUpLayout,
     gate_softcap: f32,
     up_softcap: f32,
     dtype: DType,
 }
 
-fn load_expert_projection(
-    vb: &ShardedVarBuilder,
-    name: &str,
-    experts: usize,
+// One stacked expert projection: its packed checkpoint tensor and its name as a plain linear.
+#[derive(Clone, Copy)]
+struct ExpertProjection {
+    packed: &'static str,
+    linear: &'static str,
     out_dim: usize,
     in_dim: usize,
+}
+
+fn load_expert_projection(
+    vb: &ShardedVarBuilder,
+    proj: ExpertProjection,
+    experts: usize,
 ) -> Result<Arc<dyn QuantMethod>> {
+    let ExpertProjection {
+        packed: name,
+        linear,
+        out_dim,
+        in_dim,
+    } = proj;
+    let key = format!("{}.{linear}", vb.prefix());
+    let isq = |layer: Arc<dyn QuantMethod>| {
+        mistralrs_quant::apply_immediate_isq_with_key(
+            layer,
+            vb.pp(linear),
+            Some(key.clone()),
+            Some(Shard::default()),
+        )
+    };
+    if let Some(source) = vb.weight_source() {
+        let device = mistralrs_quant::weight_source_load_device(vb);
+        if let Some(layer) = source.load_linear(&key, &device, Shard::default())? {
+            return isq(layer);
+        }
+    }
     let amax_name = format!("{name}_amax");
     let scale_name = format!("{name}_scale");
     if vb.contains_tensor(&amax_name) {
@@ -406,7 +439,7 @@ fn load_expert_projection(
             .unsqueeze(1)?
             .broadcast_as((experts, out_dim))?
             .contiguous()?;
-        return Ok(Arc::new(Nvfp4Layer::from_parts(Nvfp4LayerParts {
+        return isq(Arc::new(Nvfp4Layer::from_parts(Nvfp4LayerParts {
             weight,
             scales,
             global_scales,
@@ -416,19 +449,29 @@ fn load_expert_projection(
             dtype: vb.dtype(),
         })?));
     }
-    let weight = vb.get_with_hints_dtype(
-        (experts, out_dim, in_dim),
-        name,
-        Default::default(),
-        DType::F8E4M3,
-    )?;
-    let scales = vb.get_with_hints_dtype(
-        (experts, out_dim, in_dim / MXFP8_GROUP),
-        &scale_name,
-        Default::default(),
-        DType::U8,
-    )?;
-    mistralrs_quant::mxfp8_expert_linear(weight, scales, vb.dtype())
+    if vb.contains_tensor(&scale_name) {
+        let weight = vb.get_with_hints_dtype(
+            (experts, out_dim, in_dim),
+            name,
+            Default::default(),
+            DType::F8E4M3,
+        )?;
+        let scales = vb.get_with_hints_dtype(
+            (experts, out_dim, in_dim / MXFP8_GROUP),
+            &scale_name,
+            Default::default(),
+            DType::U8,
+        )?;
+        return isq(mistralrs_quant::mxfp8_expert_linear(
+            weight,
+            scales,
+            vb.dtype(),
+        )?);
+    }
+    let weight = vb.get((experts, out_dim, in_dim), name)?;
+    isq(Arc::new(UnquantLinear::new(
+        QuantMethodConfig::Unquantized(Linear::new(weight, None)),
+    )?))
 }
 
 impl Experts {
@@ -436,38 +479,80 @@ impl Experts {
         let (experts, hidden, intermediate) =
             (cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size);
         Ok(Self {
-            gate_up: load_expert_projection(&vb, "w13_weight", experts, 2 * intermediate, hidden)?,
-            down: load_expert_projection(&vb, "w2_weight", experts, hidden, intermediate)?,
+            gate_up: load_expert_projection(
+                &vb,
+                ExpertProjection {
+                    packed: "w13_weight",
+                    linear: "gate_up_proj",
+                    out_dim: 2 * intermediate,
+                    in_dim: hidden,
+                },
+                experts,
+            )?,
+            down: load_expert_projection(
+                &vb,
+                ExpertProjection {
+                    packed: "w2_weight",
+                    linear: "down_proj",
+                    out_dim: hidden,
+                    in_dim: intermediate,
+                },
+                experts,
+            )?,
+            layout: if cfg.expert_gate_up_split {
+                GateUpLayout::Split
+            } else {
+                GateUpLayout::Interleaved
+            },
             intermediate,
+            num_experts: experts,
             gate_softcap: cfg.mlp_gate_softcap as f32,
             up_softcap: cfg.mlp_up_softcap as f32,
             dtype: vb.dtype(),
         })
     }
 
+    fn activate(&self, gate_up: &Tensor) -> Result<Tensor> {
+        if !gate_up.device().is_metal() {
+            return mistralrs_quant::softcap_swiglu(
+                gate_up,
+                self.gate_softcap,
+                self.up_softcap,
+                self.layout,
+            );
+        }
+        let gate_up = gate_up.to_dtype(DType::F32)?;
+        let (gate, up) = match self.layout {
+            GateUpLayout::Interleaved => {
+                let mut dims = gate_up.dims().to_vec();
+                *dims.last_mut().expect("gate/up values have a feature axis") = self.intermediate;
+                dims.push(2);
+                let pairs = gate_up.reshape(dims)?;
+                (
+                    pairs.narrow(D::Minus1, 0, 1)?.squeeze(D::Minus1)?,
+                    pairs.narrow(D::Minus1, 1, 1)?.squeeze(D::Minus1)?,
+                )
+            }
+            GateUpLayout::Split => (
+                gate_up.narrow(D::Minus1, 0, self.intermediate)?,
+                gate_up.narrow(D::Minus1, self.intermediate, self.intermediate)?,
+            ),
+        };
+        (mistralrs_quant::softcap(&gate, self.gate_softcap)?
+            * candle_nn::ops::sigmoid(&gate)?
+            * mistralrs_quant::softcap(&up, self.up_softcap)?)?
+        .to_dtype(self.dtype)
+    }
+
     // xs: [tokens, hidden]; returns the weighted expert sum in f32.
     fn forward(&self, xs: &Tensor, weights: &Tensor, ids: &Tensor) -> Result<Tensor> {
-        let gate_up = self.gate_up.gather_forward(&xs.unsqueeze(1)?, ids)?;
-        // w13 rows alternate gate, up
-        let activated = if gate_up.device().is_metal() {
-            let (tokens, top_k, _) = gate_up.dims3()?;
-            let gate_up =
-                gate_up
-                    .to_dtype(DType::F32)?
-                    .reshape((tokens, top_k, self.intermediate, 2))?;
-            let gate = gate_up.narrow(D::Minus1, 0, 1)?.squeeze(D::Minus1)?;
-            let up = gate_up.narrow(D::Minus1, 1, 1)?.squeeze(D::Minus1)?;
-            (mistralrs_quant::softcap(&gate, self.gate_softcap)?
-                * candle_nn::ops::sigmoid(&gate)?
-                * mistralrs_quant::softcap(&up, self.up_softcap)?)?
-            .to_dtype(self.dtype)?
-        } else {
-            mistralrs_quant::softcap_swiglu(&gate_up, self.gate_softcap, self.up_softcap)?
-        };
-        let out = self
-            .down
-            .gather_forward(&activated, ids)?
-            .to_dtype(DType::F32)?;
+        let out = RoutedPackedExperts {
+            gate_up: self.gate_up.as_ref(),
+            down: self.down.as_ref(),
+            num_experts: self.num_experts,
+        }
+        .forward(xs, ids, &|gate_up| self.activate(gate_up))?
+        .to_dtype(DType::F32)?;
         out.broadcast_mul(&weights.unsqueeze(D::Minus1)?)?.sum(1)
     }
 }
@@ -647,6 +732,28 @@ struct Attention {
     value_eps: f64,
     value_ones: Tensor,
     dtype: DType,
+    paged_attn: Option<PagedAttention>,
+}
+
+enum KvStore<'a> {
+    Eager(&'a mut KvCache),
+    Paged(PagedKv<'a>),
+}
+
+struct PagedKv<'a> {
+    key_cache: Tensor,
+    value_cache: Tensor,
+    metadata: &'a PagedAttentionInputMetadata,
+    // keys per sequence once this forward is written
+    kv_lens: &'a [usize],
+}
+
+struct AttentionTensors<'a> {
+    q: &'a Tensor,
+    k: &'a Tensor,
+    v: &'a Tensor,
+    rel: &'a Tensor,
+    sinks: &'a Tensor,
 }
 
 struct AttentionInputs<'a> {
@@ -656,7 +763,7 @@ struct AttentionInputs<'a> {
 }
 
 impl Attention {
-    fn new(cfg: &TextConfig, layer_idx: usize, vb: ShardedVarBuilder) -> Result<Self> {
+    fn new(cfg: &TextConfig, layer_idx: usize, vb: ShardedVarBuilder, paged: bool) -> Result<Self> {
         let hidden = cfg.hidden_size;
         let sliding = cfg.is_sliding(layer_idx);
         let heads = cfg.num_heads(layer_idx);
@@ -715,6 +822,16 @@ impl Attention {
             value_eps: cfg.rms_norm_eps,
             value_ones: unit_weight(head_dim, vb.device())?,
             dtype: vb.dtype(),
+            paged_attn: paged
+                .then(|| {
+                    PagedAttention::new_with_fp8_attention_scales(
+                        head_dim,
+                        vb.device(),
+                        None,
+                        load_fp8_attention_scales(&vb)?,
+                    )
+                })
+                .transpose()?,
         })
     }
 
@@ -769,7 +886,7 @@ impl Attention {
     fn forward(
         &self,
         inputs: AttentionInputs<'_>,
-        kv_cache: &mut KvCache,
+        kv: KvStore<'_>,
         conv_states: &mut [Tensor],
         scratch: &mut ForwardScratch,
     ) -> Result<Tensor> {
@@ -808,8 +925,6 @@ impl Attention {
         .to_dtype(self.dtype)?
         .transpose(1, 2)?
         .contiguous()?;
-        let (k, v) = kv_cache.append(&k, &v)?;
-
         // [batch, heads, seq, extent], bias per backward distance
         let rel = self
             .scaled_clip(
@@ -827,11 +942,49 @@ impl Attention {
             .transpose(1, 2)?
             .unsqueeze(D::Minus1)?;
 
+        let attended = match kv {
+            KvStore::Eager(kv_cache) => {
+                let (k, v) = kv_cache.append(&k, &v)?;
+                self.attend(&q, &k, &v, &rel, &sinks, scratch)?
+            }
+            KvStore::Paged(paged) => self.attend_paged(
+                AttentionTensors {
+                    q: &q,
+                    k: &k,
+                    v: &v,
+                    rel: &rel,
+                    sinks: &sinks,
+                },
+                paged,
+                scratch,
+            )?,
+        };
+        let attended =
+            attended
+                .transpose(1, 2)?
+                .reshape((batch, seq_len, self.heads * self.head_dim))?;
+        let gate =
+            candle_nn::ops::sigmoid(&self.gate_proj.forward(inputs.query)?.to_dtype(DType::F32)?)?;
+        self.o_proj
+            .forward(&(attended.to_dtype(DType::F32)? * gate)?.to_dtype(self.dtype)?)
+    }
+
+    // q: [batch, heads, queries, dim]; k and v hold every key the last query may attend to.
+    fn attend(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        rel: &Tensor,
+        sinks: &Tensor,
+        scratch: &mut ForwardScratch,
+    ) -> Result<Tensor> {
+        let (_, _, seq_len, _) = q.dims4()?;
         let key_len = k.dim(2)?;
-        let attended = if !q.device().is_metal() {
-            self.attend_fused(&q, &k, &v, &rel, &sinks)?
+        if !q.device().is_metal() {
+            self.attend_fused(q, k, v, rel, sinks)
         } else if seq_len == 1 && self.window.is_none_or(|window| key_len <= window) {
-            self.attend_single(&q, &k, &v, &rel, &sinks)?
+            self.attend_single(q, k, v, rel, sinks)
         } else {
             let key = GeometryKey {
                 window: self.window,
@@ -851,18 +1004,114 @@ impl Attention {
             };
             let mut outputs = Vec::with_capacity(geometries.len());
             for geometry in geometries.iter() {
-                outputs.push(self.attend_chunk(&q, &k, &v, &rel, &sinks, geometry)?);
+                outputs.push(self.attend_chunk(q, k, v, rel, sinks, geometry)?);
             }
-            Tensor::cat(&outputs, 2)?
+            Tensor::cat(&outputs, 2)
+        }
+    }
+
+    // Keys and values of the sequences behind `rows`, read back from the paged cache.
+    fn attend_paged<'a>(
+        &self,
+        tensors: AttentionTensors<'_>,
+        paged: PagedKv<'a>,
+        scratch: &mut ForwardScratch,
+    ) -> Result<Tensor> {
+        let AttentionTensors {
+            q,
+            k,
+            v,
+            rel,
+            sinks,
+        } = tensors;
+        let Some(paged_attn) = &self.paged_attn else {
+            candle_core::bail!("Inkling2 was loaded without paged attention");
         };
-        let attended =
-            attended
-                .transpose(1, 2)?
-                .reshape((batch, seq_len, self.heads * self.head_dim))?;
-        let gate =
-            candle_nn::ops::sigmoid(&self.gate_proj.forward(inputs.query)?.to_dtype(DType::F32)?)?;
-        self.o_proj
-            .forward(&(attended.to_dtype(DType::F32)? * gate)?.to_dtype(self.dtype)?)
+        let (batch, _, seq_len, _) = q.dims4()?;
+        let (mut key_cache, mut value_cache) = (paged.key_cache, paged.value_cache);
+        let cache_device = key_cache.device().clone();
+        paged_attn.write_cache(
+            &k.transpose(1, 2)?.contiguous()?.to_device(&cache_device)?,
+            &v.transpose(1, 2)?.contiguous()?.to_device(&cache_device)?,
+            &mut key_cache,
+            &mut value_cache,
+            paged.metadata,
+        )?;
+        if paged.kv_lens.iter().all(|&len| len == seq_len) {
+            return self.attend(q, k, v, rel, sinks, scratch);
+        }
+        let location = cache_device.location();
+        let metadata = paged.metadata;
+        let on_cache_device = |maps: &'a Option<HashMap<candle_core::DeviceLocation, Tensor>>| {
+            maps.as_ref()?.get(&location)
+        };
+        let tables = on_cache_device(&metadata.full_block_tables)
+            .or_else(|| on_cache_device(&metadata.block_tables))
+            .ok_or_else(|| {
+                candle_core::Error::msg("Inkling2 paged attention has no block tables")
+            })?;
+        let context_lens = on_cache_device(&metadata.full_context_lens)
+            .or_else(|| on_cache_device(&metadata.context_lens));
+        if let (1, Some(context_lens)) = (seq_len, context_lens) {
+            let decode = mistralrs_quant::PagedRelativeSinkDecode {
+                query: &q.squeeze(2)?,
+                key_cache: &key_cache,
+                value_cache: &value_cache,
+                block_tables: tables,
+                context_lens,
+                rel: &rel.squeeze(2)?,
+                sinks: &sinks.reshape((batch, self.heads))?,
+                scale: (self.head_dim as f32).powf(-0.5),
+                window: self.window,
+                max_context: paged.kv_lens.iter().copied().max().unwrap_or(1),
+            };
+            if decode.supported() {
+                return decode.forward()?.unsqueeze(2);
+            }
+        }
+        let rows_per_sequence = tables.dim(0)? / batch;
+        let Some(block_size) = paged.metadata.block_size else {
+            candle_core::bail!("Inkling2 paged attention has no block size");
+        };
+        let mut outputs = Vec::with_capacity(batch);
+        for (row, &kv_len) in paged.kv_lens.iter().enumerate() {
+            let past = kv_len - seq_len;
+            // sliding layers only read the blocks their window reaches
+            let first_block = self
+                .window
+                .map_or(0, |window| past.saturating_sub(window - 1) / block_size);
+            let cached = past - first_block * block_size;
+            let (mut k, mut v) = (k.narrow(0, row, 1)?, v.narrow(0, row, 1)?);
+            if cached > 0 {
+                let table = tables
+                    .narrow(0, row * rows_per_sequence, 1)?
+                    .narrow(1, first_block, cached.div_ceil(block_size))?
+                    .contiguous()?;
+                let (past_k, past_v) = paged_attn.gather_kv(
+                    &key_cache,
+                    &value_cache,
+                    &table,
+                    &[cached],
+                    self.dtype,
+                )?;
+                let unpack =
+                    |packed: Tensor| packed.transpose(0, 1)?.unsqueeze(0)?.to_device(q.device());
+                k = Tensor::cat(&[unpack(past_k)?, k], 2)?;
+                v = Tensor::cat(&[unpack(past_v)?, v], 2)?;
+            }
+            outputs.push(self.attend(
+                &q.narrow(0, row, 1)?,
+                &k,
+                &v,
+                &rel.narrow(0, row, 1)?,
+                &sinks.narrow(0, row, 1)?,
+                scratch,
+            )?);
+        }
+        match outputs.len() {
+            1 => Ok(outputs.remove(0)),
+            _ => Tensor::cat(&outputs, 0),
+        }
     }
 
     // Bias, mask, sink and softmax run as one pass over the raw query-key products.
@@ -902,7 +1151,11 @@ impl Attention {
                 .narrow(2, start, chunk)?
                 .contiguous()?
                 .reshape((batch, self.kv_heads, (), self.head_dim))?
-                .matmul(&k.narrow(2, key_start, keys)?.transpose(2, 3)?)?
+                .matmul(
+                    &k.narrow(2, key_start, keys)?
+                        .contiguous()?
+                        .transpose(2, 3)?,
+                )?
                 .reshape((batch, self.heads, chunk, keys))?;
             let probs = mistralrs_quant::relative_sink_softmax(
                 &raw,
@@ -917,7 +1170,7 @@ impl Attention {
             outputs.push(
                 probs
                     .reshape(grouped)?
-                    .matmul(&v.narrow(2, key_start, keys)?)?
+                    .matmul(&v.narrow(2, key_start, keys)?.contiguous()?)?
                     .reshape((batch, self.heads, chunk, self.head_dim))?,
             );
             start += chunk;
@@ -1078,7 +1331,7 @@ const MESSAGE_MLP: usize = 3;
 struct LayerState<'a> {
     normed_blocks: &'a [Tensor],
     messages: Option<&'a Messages>,
-    kv_cache: &'a mut KvCache,
+    kv: KvStore<'a>,
     conv_states: &'a mut [Tensor],
     scratch: &'a mut ForwardScratch,
 }
@@ -1089,6 +1342,7 @@ impl DecoderLayer {
         layer_idx: usize,
         vb: ShardedVarBuilder,
         vb_queries: &ShardedVarBuilder,
+        paged: bool,
     ) -> Result<Self> {
         let hidden = cfg.hidden_size;
         let sliding = cfg.is_sliding(layer_idx);
@@ -1134,7 +1388,7 @@ impl DecoderLayer {
             attention_input,
             mlp_input: query("mlp_queries", layer_idx, 1)?,
             input_norms,
-            attn: Attention::new(cfg, layer_idx, vb.pp("attn"))?,
+            attn: Attention::new(cfg, layer_idx, vb.pp("attn"), paged)?,
             mlp_norm: Norm::new(hidden, cfg.rms_norm_eps, vb.pp("mlp_norm"))?,
             mlp: Moe::new(cfg, vb.pp("mlp"))?,
             attn_conv: ShortConv::new_static(hidden, cfg.sconv_kernel_size, vb.pp("attn_sconv"))?,
@@ -1261,7 +1515,7 @@ impl DecoderLayer {
                 key: &k,
                 value: &v,
             },
-            state.kv_cache,
+            state.kv,
             &mut state.conv_states[..2],
             state.scratch,
         )?;
@@ -1313,6 +1567,7 @@ pub struct TextModel {
     norm: Norm,
     lm_head: Arc<dyn QuantMethod>,
     logit_softcap: f32,
+    unpadded_vocab_size: usize,
     loop_range: std::ops::Range<usize>,
     log_scaling_alpha: f64,
     log_scaling_n_floor: usize,
@@ -1338,6 +1593,7 @@ impl TextModel {
         cfg: &TextConfig,
         vb: ShardedVarBuilder,
         normal_loading_metadata: NormalLoadingMetadata,
+        paged: bool,
     ) -> Result<Self> {
         cfg.validate()?;
         let mapper = normal_loading_metadata.mapper;
@@ -1348,15 +1604,8 @@ impl TextModel {
         let embed = vb_nm.pp("embed").get((cfg.vocab_size, hidden), "weight")?;
         let embed_norm = Norm::new(hidden, cfg.rms_norm_eps, vb_nm.pp("embed_norm"))?;
         let norm = Norm::new(hidden, cfg.rms_norm_eps, vb_nm.pp("norm"))?;
-        // The unembedding is stored padded to `vocab_size`.
-        let unembed = vb_nm
-            .pp("unembed")
-            .get((cfg.vocab_size, hidden), "weight")?
-            .narrow(0, 0, cfg.unpadded_vocab_size)?
-            .contiguous()?;
-        let lm_head: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(unembed, None)),
-        )?);
+        let lm_head =
+            mistralrs_quant::linear_no_bias(hidden, cfg.vocab_size, &None, vb_nm.pp("unembed"))?;
         let final_input = BlockResidual::new(vb_nm.pp("attn_res").get_with_hints_dtype(
             hidden,
             "output_query",
@@ -1404,6 +1653,7 @@ impl TextModel {
                 layer_idx,
                 mapper.set_device(layer_idx, vb_layers.pp(layer_idx), false),
                 &mapper.set_device(layer_idx, vb_queries.clone(), false),
+                paged,
             )
         })?;
 
@@ -1463,6 +1713,7 @@ impl TextModel {
             norm,
             lm_head,
             logit_softcap: cfg.final_logit_softcapping as f32,
+            unpadded_vocab_size: cfg.unpadded_vocab_size,
             loop_range: core,
             log_scaling_alpha: cfg.log_scaling_alpha,
             log_scaling_n_floor: cfg.log_scaling_n_floor,
@@ -1494,15 +1745,7 @@ impl TextModel {
         uvb.pp("norm")
             .add_tensor("weight", self.norm.weight.clone());
         if let Some((unembed, _)) = self.lm_head.unquant_weight_bias() {
-            // Restore the rows that were dropped on load.
-            let (rows, hidden) = unembed.dims2()?;
-            let padding = Tensor::zeros(
-                (self.embed.dim(0)? - rows, hidden),
-                unembed.dtype(),
-                unembed.device(),
-            )?;
-            uvb.pp("unembed")
-                .add_tensor("weight", Tensor::cat(&[unembed, padding], 0)?);
+            uvb.pp("unembed").add_tensor("weight", unembed);
         }
         let uvb_queries = uvb.pp("attn_res");
         uvb_queries.add_tensor("output_query", self.final_input.query.squeeze(0)?);
@@ -1621,6 +1864,15 @@ impl TextModel {
             .cloned()
             .ok_or_else(|| candle_core::Error::msg("Inkling2 requires recurrent state metadata"))?;
         let decode = recurrent_metadata.batch_kind() != RecurrentBatchKind::Prefill;
+        let kv_lens = match ctx
+            .paged_input_metadata()
+            .and_then(|metadata| metadata.full_paged_context_lens_cpu.clone())
+        {
+            Some(lens) if lens.len() == batch => lens,
+            _ => (0..batch)
+                .map(|row| ctx.seqlen_offsets().get(row).copied().unwrap_or(0) + seq_len)
+                .collect(),
+        };
         let mut scratch = ForwardScratch {
             geometries: HashMap::new(),
             log_scale: self.log_scale(ctx, batch, seq_len, input_embeds.device())?,
@@ -1661,11 +1913,15 @@ impl TextModel {
                 .ok_or_else(|| {
                     candle_core::Error::msg("Inkling2 is missing recurrent state indices")
                 })?;
+            let paged = ctx.paged_layer(visit.cache_slot);
             let fresh = !decode
-                && hybrid_cache
-                    .get(kv_cache_index(visit.cache_slot))
-                    .and_then(HybridLayerCache::as_kv_cache)
-                    .is_none_or(|kv| kv.current_seq_len() == 0);
+                && match &paged {
+                    Some(_) => kv_lens.iter().all(|&len| len == seq_len),
+                    None => hybrid_cache
+                        .get(kv_cache_index(visit.cache_slot))
+                        .and_then(HybridLayerCache::as_kv_cache)
+                        .is_none_or(|kv| kv.current_seq_len() == 0),
+                };
             let channels = layer.conv_channels();
             let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(conv_index) else {
                 candle_core::bail!("Inkling2 cache slot {conv_index} is not a conv state pool");
@@ -1687,17 +1943,31 @@ impl TextModel {
                 offset += width;
             }
 
-            let Some(HybridLayerCache::Attention(kv_cache)) =
-                hybrid_cache.get_mut(kv_cache_index(visit.cache_slot))
-            else {
-                candle_core::bail!("Inkling2 cache slot {} is not attention", visit.cache_slot);
+            let kv = match paged {
+                Some(((key_cache, value_cache), metadata)) => KvStore::Paged(PagedKv {
+                    key_cache,
+                    value_cache,
+                    metadata,
+                    kv_lens: &kv_lens,
+                }),
+                None => {
+                    let Some(HybridLayerCache::Attention(kv_cache)) =
+                        hybrid_cache.get_mut(kv_cache_index(visit.cache_slot))
+                    else {
+                        candle_core::bail!(
+                            "Inkling2 cache slot {} is not attention",
+                            visit.cache_slot
+                        );
+                    };
+                    KvStore::Eager(kv_cache)
+                }
             };
             let out = layer.forward(
                 &xs,
                 LayerState {
                     normed_blocks: &normed_blocks,
                     messages: messages.as_ref(),
-                    kv_cache,
+                    kv,
                     conv_states: &mut conv_states,
                     scratch: &mut scratch,
                 },
@@ -1724,6 +1994,13 @@ impl TextModel {
         let xs = self.final_input.single(&normed_blocks, &xs)?;
         let xs = self.norm.forward(&xs)?.to_dtype(self.dtype)?;
         let xs = ctx.logits(&xs)?;
-        mistralrs_quant::softcap(&ctx.lm_head(&*self.lm_head, &xs)?, self.logit_softcap)
+        let logits = ctx.lm_head(&*self.lm_head, &xs)?;
+        // The unembedding is stored padded to `vocab_size`.
+        let logits = if ctx.needs_logits() {
+            logits.narrow(D::Minus1, 0, self.unpadded_vocab_size)?
+        } else {
+            logits
+        };
+        mistralrs_quant::softcap(&logits, self.logit_softcap)
     }
 }

@@ -21,6 +21,7 @@ extern "C" {
         gate_up: *const std::ffi::c_void,
         out: *mut std::ffi::c_void,
         n: i64,
+        width: i64,
         gate_cap: f32,
         up_cap: f32,
         dtype: i32,
@@ -28,9 +29,19 @@ extern "C" {
     ) -> i32;
 }
 
+/// How gate and up values share the last dim of the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateUpLayout {
+    /// gate, up, gate, up, ...
+    Interleaved,
+    /// all gates, then all ups
+    Split,
+}
+
 struct SoftcapSwiglu {
     gate_cap: f32,
     up_cap: f32,
+    layout: GateUpLayout,
 }
 
 impl SoftcapSwiglu {
@@ -39,14 +50,37 @@ impl SoftcapSwiglu {
         silu * (up / self.up_cap).tanh() * self.up_cap
     }
 
-    fn cpu<T: WithDType + Copy + Send + Sync>(&self, gate_up: &[T]) -> Vec<T> {
-        gate_up
-            .par_chunks_exact(2)
-            .map(|pair| {
-                T::from_f64(self.apply(pair[0].to_f64() as f32, pair[1].to_f64() as f32) as f64)
-            })
-            .collect()
+    fn cpu<T: WithDType + Copy + Send + Sync>(&self, gate_up: &[T], width: usize) -> Vec<T> {
+        let value = |gate: T, up: T| {
+            T::from_f64(self.apply(gate.to_f64() as f32, up.to_f64() as f32) as f64)
+        };
+        match self.layout {
+            GateUpLayout::Interleaved => gate_up
+                .par_chunks_exact(2)
+                .map(|pair| value(pair[0], pair[1]))
+                .collect(),
+            GateUpLayout::Split => gate_up
+                .par_chunks_exact(2 * width)
+                .flat_map_iter(|row| {
+                    let (gates, ups) = row.split_at(width);
+                    gates.iter().zip(ups).map(|(gate, up)| value(*gate, *up))
+                })
+                .collect(),
+        }
     }
+
+    // Kernel row width: 0 selects the interleaved layout.
+    #[cfg(feature = "cuda")]
+    fn kernel_width(&self, layout: &Layout) -> usize {
+        match self.layout {
+            GateUpLayout::Interleaved => 0,
+            GateUpLayout::Split => half_width(layout),
+        }
+    }
+}
+
+fn half_width(layout: &Layout) -> usize {
+    layout.dims()[layout.dims().len() - 1] / 2
 }
 
 fn output_shape(layout: &Layout) -> Shape {
@@ -74,9 +108,10 @@ impl CustomOp1 for SoftcapSwiglu {
         let len = layout.shape().elem_count();
         macro_rules! run {
             ($ty:ty) => {
-                <$ty>::to_cpu_storage_owned(
-                    self.cpu(&storage.as_slice::<$ty>()?[start..start + len]),
-                )
+                <$ty>::to_cpu_storage_owned(self.cpu(
+                    &storage.as_slice::<$ty>()?[start..start + len],
+                    half_width(layout),
+                ))
             };
         }
         let out = match storage.dtype() {
@@ -108,6 +143,7 @@ impl CustomOp1 for SoftcapSwiglu {
                             input_ptr as *const std::ffi::c_void,
                             output_ptr as *mut std::ffi::c_void,
                             elems as i64,
+                            self.kernel_width(layout) as i64,
                             self.gate_cap,
                             self.up_cap,
                             $dtype,
@@ -131,12 +167,19 @@ impl CustomOp1 for SoftcapSwiglu {
     }
 }
 
-/// SwiGLU with tanh soft caps over a last dim that alternates gate, up:
+/// SwiGLU with tanh soft caps over a last dim holding gate and up values:
 /// `softcap(gate) * sigmoid(gate) * softcap(up)`, halving the last dim.
-pub fn softcap_swiglu(gate_up: &Tensor, gate_cap: f32, up_cap: f32) -> Result<Tensor> {
-    gate_up
-        .contiguous()?
-        .apply_op1_no_bwd(&SoftcapSwiglu { gate_cap, up_cap })
+pub fn softcap_swiglu(
+    gate_up: &Tensor,
+    gate_cap: f32,
+    up_cap: f32,
+    layout: GateUpLayout,
+) -> Result<Tensor> {
+    gate_up.contiguous()?.apply_op1_no_bwd(&SoftcapSwiglu {
+        gate_cap,
+        up_cap,
+        layout,
+    })
 }
 
 #[cfg(test)]
@@ -144,14 +187,21 @@ mod tests {
     use super::*;
     use candle_core::Device;
 
-    fn check(device: &Device) -> Result<()> {
+    fn check(device: &Device, layout: GateUpLayout) -> Result<()> {
         let (gate_cap, up_cap) = (3.0f32, 5.0f32);
         let input = Tensor::randn(0f32, 4.0, (3, 2, 14), device)?;
-        let got = softcap_swiglu(&input, gate_cap, up_cap)?;
+        let got = softcap_swiglu(&input, gate_cap, up_cap, layout)?;
         assert_eq!(got.dims(), &[3, 2, 7]);
-        let pairs = input.reshape((3, 2, 7, 2))?;
-        let gate = pairs.narrow(3, 0, 1)?.squeeze(3)?;
-        let up = pairs.narrow(3, 1, 1)?.squeeze(3)?;
+        let (gate, up) = match layout {
+            GateUpLayout::Interleaved => {
+                let pairs = input.reshape((3, 2, 7, 2))?;
+                (
+                    pairs.narrow(3, 0, 1)?.squeeze(3)?,
+                    pairs.narrow(3, 1, 1)?.squeeze(3)?,
+                )
+            }
+            GateUpLayout::Split => (input.narrow(2, 0, 7)?, input.narrow(2, 7, 7)?),
+        };
         let cap = |xs: &Tensor, cap: f32| (xs / cap as f64)?.tanh()? * cap as f64;
         let want = (cap(&gate, gate_cap)? * candle_nn::ops::sigmoid(&gate)? * cap(&up, up_cap)?)?;
         let diff = (got - want)?
@@ -165,12 +215,15 @@ mod tests {
 
     #[test]
     fn cpu_matches_composed_ops() -> Result<()> {
-        check(&Device::Cpu)
+        check(&Device::Cpu, GateUpLayout::Interleaved)?;
+        check(&Device::Cpu, GateUpLayout::Split)
     }
 
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_matches_composed_ops() -> Result<()> {
-        check(&Device::new_cuda(0)?)
+        let device = Device::new_cuda(0)?;
+        check(&device, GateUpLayout::Interleaved)?;
+        check(&device, GateUpLayout::Split)
     }
 }

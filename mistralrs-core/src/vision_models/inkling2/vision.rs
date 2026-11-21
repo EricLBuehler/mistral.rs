@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use candle_core::{DType, Device, Result, Tensor};
-use candle_nn::{LayerNorm, Module};
+use candle_nn::{LayerNorm, Linear, Module};
 use mistralrs_quant::{QuantMethod, ShardedVarBuilder};
 
 use super::config::VisionConfig;
@@ -257,7 +257,8 @@ impl EncoderLayer {
 }
 
 pub struct VisionModel {
-    patch_embedding: Arc<dyn QuantMethod>,
+    // Its input width is no multiple of a quantization block, so it stays a plain weight.
+    patch_embedding: Linear,
     position_embedding: Tensor,
     class_embedding: Tensor,
     cls_position_embedding: Tensor,
@@ -295,12 +296,12 @@ impl VisionModel {
             .map(|i| 1.0 / cfg.rope_theta.powf(i as f64 / spatial_dim as f64) as f32)
             .collect();
         Ok(Self {
-            patch_embedding: mistralrs_quant::linear_no_bias(
-                patch_dim,
-                dim,
-                &None,
-                vb_embed.pp("patch_embedding"),
-            )?,
+            patch_embedding: Linear::new(
+                vb_embed
+                    .pp("patch_embedding")
+                    .get((dim, patch_dim), "weight")?,
+                None,
+            ),
             position_embedding: vb_embed
                 .get((cfg.posemb_grid_size.pow(2), dim), "position_embedding")?,
             class_embedding: vb_embed.get(dim, "class_embedding")?,

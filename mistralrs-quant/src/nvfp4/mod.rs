@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use std::sync::{atomic::AtomicUsize, Arc};
 
 use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
@@ -863,18 +864,21 @@ impl Nvfp4Layer {
         let scales = self
             .parts
             .scales
-            .to_dtype(DType::F32)?
             .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        let mut values = Vec::with_capacity(packed.len() * VALUES_PER_BYTE);
-        for byte in packed {
-            for nibble in [byte & 15, byte >> 4] {
-                let value_index = values.len();
-                let scale = scales[value_index / NVFP4_BLOCK_SIZE];
-                values.push(unpack_fp4(nibble) * scale);
-            }
-        }
+        let mut values = vec![0f32; packed.len() * VALUES_PER_BYTE];
+        values
+            .par_chunks_mut(NVFP4_BLOCK_SIZE)
+            .zip(packed.par_chunks(NVFP4_BLOCK_SIZE / VALUES_PER_BYTE))
+            .zip(scales.par_iter())
+            .for_each(|((values, packed), scale)| {
+                for (pair, byte) in values.chunks_mut(VALUES_PER_BYTE).zip(packed) {
+                    pair[0] = unpack_fp4(byte & 15) * scale;
+                    pair[1] = unpack_fp4(byte >> 4) * scale;
+                }
+            });
         Tensor::from_vec(values, shape, self.parts.weight.device())
     }
 }

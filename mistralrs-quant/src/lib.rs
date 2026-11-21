@@ -288,11 +288,11 @@ pub use mxfp8::mxfp8_expert_linear;
 pub use nvfp4::{Nvfp4Layer, Nvfp4LayerParts};
 pub use pending_layer::{pending_isq_channel, PendingIsqLayer};
 pub use pertensor_fp8::{fp8_w8a16_linear, fp8_w8a8_linear, Fp8W8A8LinearArgs, PerTensorFP8Linear};
-pub use relative_attention::{relative_sink_softmax, RelativeSinkSoftmax};
+pub use relative_attention::{relative_sink_softmax, PagedRelativeSinkDecode, RelativeSinkSoftmax};
 pub use routed_gemv::{
     try_routed_ffn, try_routed_gather, try_routed_glu, RoutedCodec, RoutedWeights,
 };
-pub use softcap_swiglu::softcap_swiglu;
+pub use softcap_swiglu::{softcap_swiglu, GateUpLayout};
 pub use unquantized::UnquantLinear;
 pub use utils::flash_attn_sinks_metal;
 pub use utils::flash_attn_sinks_varlen_metal;

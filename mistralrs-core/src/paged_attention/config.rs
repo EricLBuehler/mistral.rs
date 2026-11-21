@@ -218,6 +218,10 @@ pub trait ModelConfigLike {
     ) -> Option<PrefixPrefillAttentionFeatures> {
         None
     }
+    /// `(prefill, decode)` names for a layer that reads the paged cache with its own kernels.
+    fn custom_attention_paths(&self, _layer_idx: usize) -> Option<(&'static str, &'static str)> {
+        None
+    }
     /// Most keys any prompt query attends through the dense prefix path; longer contexts take a
     /// sparse path that needs no prefix workspace.
     fn prefix_prefill_kv_len_cap(&self) -> Option<usize> {

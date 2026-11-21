@@ -204,6 +204,33 @@ impl RoutedExperts<'_> {
     }
 }
 
+/// Routed experts whose gate and up rows share one `[experts, 2 * mid, hidden]` projection.
+pub struct RoutedPackedExperts<'a> {
+    pub gate_up: &'a dyn QuantMethod,
+    pub down: &'a dyn QuantMethod,
+    pub num_experts: usize,
+}
+
+impl RoutedPackedExperts<'_> {
+    /// Per-route outputs `[tokens, topk, hidden]` for `xs` `[tokens, hidden]`; `activate` maps
+    /// `[.., 2 * mid]` gate/up values to `[.., mid]`.
+    pub fn forward(
+        &self,
+        xs: &Tensor,
+        indices: &Tensor,
+        activate: &dyn Fn(&Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if crate::group_allowed(xs, &[self.gate_up, self.down]) {
+            if let Some(output) = self.forward_grouped(xs, indices, activate)? {
+                return Ok(output);
+            }
+        }
+        let gate_up = self.gate_up.gather_forward(&xs.unsqueeze(1)?, indices)?;
+        self.down.gather_forward(&activate(&gate_up)?, indices)
+    }
+}
+
 fn topk_weight_reduce(ys: &Tensor, topk_weights: &Tensor, dtype: DType) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     if ys.device().is_cuda()
