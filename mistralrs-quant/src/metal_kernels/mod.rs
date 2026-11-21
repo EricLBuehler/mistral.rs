@@ -5224,3 +5224,212 @@ pub fn call_kv_append_dual(
     encoder.dispatch_thread_groups(grid, group);
     Ok(())
 }
+
+// Matches RELATIVE_ATTENTION_THREADS in relative_attention.metal.
+const RELATIVE_ATTENTION_THREADS: usize = 256;
+const COMBINE_MAX_THREADS: usize = 256;
+
+fn float_kernel_name(base: &str, ty: DType) -> Result<String, MetalKernelError> {
+    let suffix = match ty {
+        DType::F32 => "float",
+        DType::F16 => "half",
+        DType::BF16 => "bfloat",
+        other => {
+            return Err(MetalKernelError::DTypeMismatch {
+                expected: vec![DType::F32, DType::F16, DType::BF16],
+                got: other,
+            })
+        }
+    };
+    Ok(format!("{base}_{suffix}"))
+}
+
+fn row_groups(rows: usize, tiles: usize, threads: usize) -> (MTLSize, MTLSize) {
+    (
+        MTLSize {
+            width: rows,
+            height: tiles,
+            depth: 1,
+        },
+        MTLSize {
+            width: threads,
+            height: 1,
+            depth: 1,
+        },
+    )
+}
+
+pub struct RelativeSinkSoftmaxCall<'a> {
+    pub ty: DType,
+    pub logits: (&'a Buffer, usize),
+    pub rel: (&'a Buffer, usize),
+    pub sinks: (&'a Buffer, usize),
+    pub output: &'a Buffer,
+    pub rows: usize,
+    pub queries: u32,
+    pub keys: u32,
+    pub extent: u32,
+    pub window: u32,
+    pub first_distance: u32,
+    pub scale: f32,
+}
+
+pub fn call_relative_sink_softmax(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    call: RelativeSinkSoftmaxCall<'_>,
+) -> Result<(), MetalKernelError> {
+    let pipeline =
+        kernels.load_pipeline(device, float_kernel_name("relative_sink_softmax", call.ty)?)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder
+        .set_threadgroup_memory_length(0, RELATIVE_ATTENTION_THREADS * std::mem::size_of::<f32>());
+    set_params!(
+        encoder,
+        (
+            call.logits,
+            call.rel,
+            call.sinks,
+            Output::new(call.output),
+            call.queries,
+            call.keys,
+            call.extent,
+            call.window,
+            call.first_distance,
+            call.scale
+        )
+    );
+    let (groups, group_size) = row_groups(call.rows, 1, RELATIVE_ATTENTION_THREADS);
+    encoder.dispatch_thread_groups(groups, group_size);
+    Ok(())
+}
+
+pub struct PagedRelativeSinkDecodeCall<'a> {
+    pub ty: DType,
+    pub query: (&'a Buffer, usize),
+    pub key_cache: (&'a Buffer, usize),
+    pub value_cache: (&'a Buffer, usize),
+    pub block_tables: (&'a Buffer, usize),
+    pub context_lens: (&'a Buffer, usize),
+    pub rel: (&'a Buffer, usize),
+    pub sinks: (&'a Buffer, usize),
+    pub partials: &'a Buffer,
+    pub output: &'a Buffer,
+    pub rows: usize,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub block_size: u32,
+    pub max_blocks: u32,
+    pub extent: u32,
+    pub window: u32,
+    pub tiles: u32,
+    pub scale: f32,
+}
+
+pub fn call_paged_relative_sink_decode(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    call: PagedRelativeSinkDecodeCall<'_>,
+) -> Result<(), MetalKernelError> {
+    let tile = kernels.load_pipeline(
+        device,
+        float_kernel_name("paged_relative_sink_tile", call.ty)?,
+    )?;
+    let combine = kernels.load_pipeline(
+        device,
+        float_kernel_name("paged_relative_sink_combine", call.ty)?,
+    )?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+
+    encoder.set_compute_pipeline_state(&tile);
+    for index in 0..3 {
+        encoder.set_threadgroup_memory_length(
+            index,
+            RELATIVE_ATTENTION_THREADS * std::mem::size_of::<f32>(),
+        );
+    }
+    set_params!(
+        encoder,
+        (
+            call.query,
+            call.key_cache,
+            call.value_cache,
+            call.block_tables,
+            call.context_lens,
+            call.rel,
+            Output::new(call.partials),
+            call.heads,
+            call.kv_heads,
+            call.head_dim,
+            call.block_size,
+            call.max_blocks,
+            call.extent,
+            call.window,
+            call.tiles,
+            call.scale
+        )
+    );
+    let (groups, group_size) =
+        row_groups(call.rows, call.tiles as usize, RELATIVE_ATTENTION_THREADS);
+    encoder.dispatch_thread_groups(groups, group_size);
+
+    encoder.set_compute_pipeline_state(&combine);
+    set_params!(
+        encoder,
+        (
+            (call.partials, 0usize),
+            call.sinks,
+            Output::new(call.output),
+            call.head_dim,
+            call.tiles
+        )
+    );
+    let threads = (call.head_dim as usize)
+        .min(COMBINE_MAX_THREADS)
+        .min(combine.max_total_threads_per_threadgroup());
+    let (groups, group_size) = row_groups(call.rows, 1, threads);
+    encoder.dispatch_thread_groups(groups, group_size);
+    Ok(())
+}
+
+pub struct SoftcapSwigluCall<'a> {
+    pub ty: DType,
+    pub gate_up: (&'a Buffer, usize),
+    pub output: &'a Buffer,
+    pub elems: usize,
+    pub width: u32,
+    pub gate_cap: f32,
+    pub up_cap: f32,
+}
+
+pub fn call_softcap_swiglu(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    call: SoftcapSwigluCall<'_>,
+) -> Result<(), MetalKernelError> {
+    let pipeline = kernels.load_pipeline(device, float_kernel_name("softcap_swiglu", call.ty)?)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    set_params!(
+        encoder,
+        (
+            call.gate_up,
+            Output::new(call.output),
+            call.elems as u32,
+            call.width,
+            call.gate_cap,
+            call.up_cap
+        )
+    );
+    let (groups, group_size) = linear_split(&pipeline, call.elems);
+    encoder.dispatch_thread_groups(groups, group_size);
+    Ok(())
+}

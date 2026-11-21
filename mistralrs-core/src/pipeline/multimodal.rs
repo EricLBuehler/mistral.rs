@@ -259,6 +259,7 @@ pub(super) fn supports_dynamic_lora_loader(loader: &MultimodalLoaderType) -> boo
             | MultimodalLoaderType::Lfm3Vl
             | MultimodalLoaderType::Gemma4
             | MultimodalLoaderType::MuseGlimmer
+            | MultimodalLoaderType::Inkling2
     )
 }
 

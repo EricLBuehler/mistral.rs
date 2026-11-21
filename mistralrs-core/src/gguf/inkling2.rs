@@ -21,9 +21,8 @@ const PROJECTOR: &str = "inkling2v";
 const PATCH_EMBEDDING: &str = "v.patch_embd.weight";
 const PROJECTOR_INPUT: &str = "mm.1.weight";
 const EXPERT_GATE_UP_SPLIT_KEY: &str = "_mistralrs_expert_gate_up_split";
-// Converters older than the upstream llama.cpp port unroll the loop into extra blocks.
-const UNROLLED_LOOP_TENSOR: &str = "loop_res_query.weight";
 const MESSAGE_STREAMS: usize = 4;
+const NVFP4_DTYPE: u32 = 40;
 
 const LAYER_TENSORS: &[(&str, &str)] = &[
     ("attn.wq_du.weight", "attn_q.weight"),
@@ -44,8 +43,25 @@ const LAYER_TENSORS: &[(&str, &str)] = &[
     ("mlp_norm.weight", "ffn_norm.weight"),
     ("mlp.gate.weight", "ffn_gate_inp.weight"),
     ("mlp.gate.bias", "exp_probs_b.bias"),
-    ("mlp.experts.gate_up_proj.weight", "ffn_gate_up_exps.weight"),
-    ("mlp.experts.down_proj.weight", "ffn_down_exps.weight"),
+];
+
+struct ExpertTensor {
+    linear: &'static str,
+    packed: &'static str,
+    source: &'static str,
+}
+
+const EXPERT_TENSORS: &[ExpertTensor] = &[
+    ExpertTensor {
+        linear: "gate_up_proj",
+        packed: "w13_weight",
+        source: "ffn_gate_up_exps",
+    },
+    ExpertTensor {
+        linear: "down_proj",
+        packed: "w2_weight",
+        source: "ffn_down_exps",
+    },
 ];
 
 const CONTROLLERS: &[(&str, &str)] = &[("attn", "q"), ("k", "k"), ("v", "v"), ("mlp", "ffn")];
@@ -72,12 +88,6 @@ fn has_projector(archive: &GgufArchive) -> bool {
 
 pub(crate) fn synthesize_inkling2(inputs: &GgufSynthesisInputs<'_>) -> Result<SynthesizedGguf> {
     let archive = inputs.archive;
-    if archive.contains_tensor(UNROLLED_LOOP_TENSOR) {
-        bail!(
-            "this Inkling 2 GGUF unrolls its loop, a layout llama.cpp dropped; \
-             use a `{LOOP_ARCHITECTURE}` GGUF from a current converter"
-        );
-    }
     let config = prepare_config(inputs.external_config, archive)?;
     let bindings = build_bindings(archive)?;
     let preprocessor_config = match inputs.preprocessor_config {
@@ -126,13 +136,31 @@ fn synthesize_config(archive: &GgufArchive) -> Result<JsonValue> {
     let key = |suffix: &str| format!("{architecture}.{suffix}");
     let usize_at = |suffix: &str| metadata_usize(archive, &key(suffix));
     let f64_at = |suffix: &str| metadata_f64(archive, &key(suffix));
-    let layers = usize_at("block_count")?;
+    let blocks = usize_at("block_count")?;
     let sliding = bool_array(archive, &key("attention.sliding_window_pattern"))?;
     let heads = usize_array(archive, &key("attention.head_count"))?;
     let kv_heads = usize_array(archive, &key("attention.head_count_kv"))?;
-    if sliding.len() != layers || heads.len() != layers || kv_heads.len() != layers {
-        bail!("Inkling 2 GGUF per-layer attention metadata does not cover {layers} layers");
+    if sliding.len() != blocks || heads.len() != blocks || kv_heads.len() != blocks {
+        bail!("Inkling 2 GGUF per-block attention metadata does not cover {blocks} blocks");
     }
+    let looped = loop_layout(archive, architecture)?;
+    let repeats = looped.as_ref().map_or(0, LoopLayout::repeated_blocks);
+    let layers = blocks
+        .checked_sub(repeats)
+        .context("Inkling 2 GGUF loop repeats more blocks than it has")?;
+    let first_visit = |layer: usize| match &looped {
+        Some(looped) if layer >= looped.end => layer + repeats,
+        _ => layer,
+    };
+    let per_layer = |blocks: &[usize]| {
+        (0..layers)
+            .map(|layer| blocks[first_visit(layer)])
+            .collect::<Vec<_>>()
+    };
+    let (heads, kv_heads) = (per_layer(&heads), per_layer(&kv_heads));
+    let sliding = (0..layers)
+        .map(|layer| sliding[first_visit(layer)])
+        .collect::<Vec<_>>();
     let full = sliding
         .iter()
         .position(|sliding| !sliding)
@@ -231,19 +259,13 @@ fn synthesize_config(archive: &GgufArchive) -> Result<JsonValue> {
             ),
         ]);
     }
-    if archive.metadata_value(&key("loop.count")).is_some() {
-        if matches!(
-            archive.metadata_value(&key("loop.varying")),
-            Some(Value::Bool(true))
-        ) {
-            bail!("Inkling 2 GGUFs with a variable loop count are not supported");
-        }
+    if let Some(looped) = &looped {
         text.insert(
             "loop_config".into(),
             json!({
-                "core_start": usize_at("loop.start")?,
-                "core_end": usize_at("loop.end")?,
-                "num_passes": usize_at("loop.count")?,
+                "core_start": looped.start,
+                "core_end": looped.end,
+                "num_passes": looped.passes,
                 "gate_rank": usize_at("loop.gate_rank")?,
             }),
         );
@@ -251,6 +273,52 @@ fn synthesize_config(archive: &GgufArchive) -> Result<JsonValue> {
     Ok(json!({
         "text_config": text,
         "eos_token_id": metadata_usize(archive, "tokenizer.ggml.eos_token_id")?,
+    }))
+}
+
+struct LoopLayout {
+    start: usize,
+    end: usize,
+    passes: usize,
+    unrolled: bool,
+}
+
+impl LoopLayout {
+    // Unrolled files count one block per layer visit, so later passes repeat the core blocks.
+    fn repeated_blocks(&self) -> usize {
+        if self.unrolled {
+            self.passes.saturating_sub(1) * self.end.saturating_sub(self.start)
+        } else {
+            0
+        }
+    }
+}
+
+fn loop_layout(archive: &GgufArchive, architecture: &str) -> Result<Option<LoopLayout>> {
+    let key = |suffix: &str| format!("{architecture}.{suffix}");
+    let usize_at = |suffix: &str| metadata_usize(archive, &key(suffix));
+    if archive.metadata_value(&key("loop.count")).is_some() {
+        if matches!(
+            archive.metadata_value(&key("loop.varying")),
+            Some(Value::Bool(true))
+        ) {
+            bail!("Inkling 2 GGUFs with a variable loop count are not supported");
+        }
+        return Ok(Some(LoopLayout {
+            start: usize_at("loop.start")?,
+            end: usize_at("loop.end")?,
+            passes: usize_at("loop.count")?,
+            unrolled: false,
+        }));
+    }
+    if archive.metadata_value(&key("num_loops")).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(LoopLayout {
+        start: usize_at("loop.core_start")?,
+        end: usize_at("loop.core_end")?,
+        passes: usize_at("num_loops")?,
+        unrolled: true,
     }))
 }
 
@@ -296,6 +364,11 @@ fn build_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
         ("norm.weight", "output_norm.weight"),
         ("unembed.weight", "output.weight"),
         ("attn_res.output_query", "output_res_query.weight"),
+        ("middle_cycle_cross_pass_queries", "loop_res_query.weight"),
+        (
+            "middle_cycle_cross_pass_kv_queries",
+            "loop_kv_res_query.weight",
+        ),
     ] {
         bind(
             &inventory,
@@ -316,6 +389,9 @@ fn build_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
                 format!("{native}.{target}"),
                 format!("{source}.{role}"),
             );
+        }
+        for expert in EXPERT_TENSORS {
+            bind_experts(archive, &mut bindings, &native, &source, expert)?;
         }
         if layer > 0 {
             // the first layer reads the embeddings, so query `i` belongs to layer `i + 1`
@@ -370,12 +446,18 @@ fn build_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
         }
         for (controller, stream) in CONTROLLERS {
             for (target, role) in CONTROLLER_TENSORS {
-                bind(
-                    &inventory,
-                    &mut bindings,
-                    format!("{native}.controllers.{controller}.{target}"),
-                    format!("{source}.loop_{stream}_ctrl_{role}.weight"),
-                );
+                // unrolled files keep the native controller names
+                for name in [
+                    format!("loop_{stream}_ctrl_{role}"),
+                    format!("loop_{controller}_{role}"),
+                ] {
+                    bind(
+                        &inventory,
+                        &mut bindings,
+                        format!("{native}.controllers.{controller}.{target}"),
+                        format!("{source}.{name}.weight"),
+                    );
+                }
             }
         }
         let messages = format!("{source}.loop_msg_query.weight");
@@ -404,6 +486,41 @@ fn build_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
         bind_vision(&inventory, &mut bindings)?;
     }
     Ok(bindings)
+}
+
+// NVFP4 experts keep their packed parts; the per-expert scale is `amax` over a denominator of one.
+fn bind_experts(
+    archive: &GgufArchive,
+    bindings: &mut GgufBindingMap,
+    native: &str,
+    source: &str,
+    expert: &ExpertTensor,
+) -> Result<()> {
+    let weight = format!("{source}.{}.weight", expert.source);
+    if !archive.contains_tensor(&weight) {
+        return Ok(());
+    }
+    let experts = format!("{native}.mlp.experts");
+    if archive.tensor_info(&weight)?.dtype().raw() != NVFP4_DTYPE {
+        bindings.insert(
+            format!("{experts}.{}.weight", expert.linear),
+            GgufTensorBinding::tensor(weight),
+        );
+        return Ok(());
+    }
+    let packed = format!("{experts}.{}", expert.packed);
+    let scale = GgufTensorBinding::tensor(format!("{source}.{}.scale", expert.source));
+    bindings.insert(
+        format!("{packed}_outer_scale_denominator"),
+        scale.clone().slice(0, 0, 1).affine(0.0, 1.0),
+    );
+    bindings.insert(format!("{packed}_amax"), scale);
+    bindings.insert(
+        format!("{packed}_scale"),
+        GgufTensorBinding::nvfp4_scales(&weight),
+    );
+    bindings.insert(packed, GgufTensorBinding::nvfp4_codes(weight));
+    Ok(())
 }
 
 // llama.cpp drops the unit channel dim of `[channels, 1, kernel]`.
@@ -563,7 +680,9 @@ mod tests {
         match binding {
             GgufTensorBinding::Tensor(name)
             | GgufTensorBinding::Mxfp4Blocks(name)
-            | GgufTensorBinding::Mxfp4Scales(name) => out.push(name),
+            | GgufTensorBinding::Mxfp4Scales(name)
+            | GgufTensorBinding::Nvfp4Codes(name)
+            | GgufTensorBinding::Nvfp4Scales(name) => out.push(name),
             GgufTensorBinding::Concat { inputs, .. }
             | GgufTensorBinding::Stack { inputs, .. }
             | GgufTensorBinding::Interleave { inputs, .. } => {
@@ -610,6 +729,139 @@ mod tests {
             .filter(|name| !bound.contains(name.as_str()))
             .collect::<Vec<_>>();
         assert!(unbound.is_empty(), "unbound GGUF tensors: {unbound:?}");
+        let core = text.loop_range().start;
+        for native in [
+            "middle_cycle_cross_pass_queries".to_string(),
+            "middle_cycle_cross_pass_kv_queries".to_string(),
+            format!("layers.{core}.controllers.attn.down_weight"),
+            format!("layers.{core}.controllers.mlp.forget_weight"),
+        ] {
+            let native = format!("{NATIVE_TEXT_ROOT}.{native}");
+            assert!(bindings.get(&native).is_some(), "unbound native `{native}`");
+        }
+        let experts = format!("{NATIVE_TEXT_ROOT}.layers.0.mlp.experts");
+        for expert in EXPERT_TENSORS {
+            let linear = bindings.get(&format!("{experts}.{}.weight", expert.linear));
+            let packed = ["", "_scale", "_amax", "_outer_scale_denominator"]
+                .map(|part| bindings.get(&format!("{experts}.{}{part}", expert.packed)));
+            assert_ne!(linear.is_some(), packed.iter().all(Option::is_some));
+            assert_ne!(linear.is_some(), packed.iter().any(Option::is_some));
+        }
+        Ok(())
+    }
+
+    const TEST_BLOCK: usize = 2;
+    const TEST_LOOP: std::ops::Range<usize> = 2..4;
+    const TEST_PASSES: usize = 3;
+    const TEST_SLIDING: [bool; 6] = [true, false, true, true, false, false];
+    const TEST_HEADS: [u32; 2] = [4, 8];
+
+    fn loop_metadata_config(architecture: &str, unrolled: bool) -> Result<JsonValue> {
+        let layers = 0..TEST_SLIDING.len();
+        let blocks = if unrolled {
+            let core = TEST_LOOP.cycle().take(TEST_PASSES * TEST_LOOP.len());
+            (0..TEST_LOOP.start)
+                .chain(core)
+                .chain(TEST_LOOP.end..layers.end)
+                .collect::<Vec<_>>()
+        } else {
+            layers.collect()
+        };
+        let per_block = |value: &dyn Fn(bool) -> Value| {
+            Value::Array(
+                blocks
+                    .iter()
+                    .map(|&layer| value(TEST_SLIDING[layer]))
+                    .collect(),
+            )
+        };
+        let heads = |scale: u32| {
+            per_block(&move |sliding| Value::U32(TEST_HEADS[usize::from(sliding)] * scale))
+        };
+        let integer_keys = [
+            ("vocab_size", 64),
+            ("vocab_size_unpadded", 60),
+            ("context_length", 4096),
+            ("embedding_length", 32),
+            ("attention.key_length", 8),
+            ("attention.key_length_swa", 4),
+            ("attention.sliding_window", 16),
+            ("attention.relative_length", 4),
+            ("attention.relative_extent", 16),
+            ("attention.log_scale_floor", 128),
+            ("shortconv.l_cache", 4),
+            ("attn_res.block_size", TEST_BLOCK),
+            ("expert_count", 4),
+            ("expert_used_count", 2),
+            ("expert_feed_forward_length", 16),
+            ("loop.gate_rank", 4),
+        ];
+        let f32_keys = [
+            ("attention.log_scale_alpha", 0.1),
+            ("attention.layer_norm_rms_epsilon", 1e-6),
+            ("attention.qk_clip", 22.0),
+            ("attention.relative_clip", 8.0),
+            ("final_logit_softcapping", 30.0),
+            ("activation.situ_beta", 4.0),
+            ("activation.situ_linear_beta", 25.0),
+            ("expert_weights_scale", 8.0),
+        ];
+        let (start, end, passes) = if unrolled {
+            ("loop.core_start", "loop.core_end", "num_loops")
+        } else {
+            ("loop.start", "loop.end", "loop.count")
+        };
+        let mut metadata = vec![
+            ("block_count", Value::U64(blocks.len() as u64)),
+            ("attention.sliding_window_pattern", per_block(&Value::Bool)),
+            ("attention.head_count", heads(2)),
+            ("attention.head_count_kv", heads(1)),
+            (start, Value::U64(TEST_LOOP.start as u64)),
+            (end, Value::U64(TEST_LOOP.end as u64)),
+            (passes, Value::U64(TEST_PASSES as u64)),
+        ];
+        metadata.extend(integer_keys.map(|(key, value)| (key, Value::U64(value as u64))));
+        metadata.extend(f32_keys.map(|(key, value)| (key, Value::F32(value))));
+        let mut metadata = metadata
+            .into_iter()
+            .map(|(key, value)| (format!("{architecture}.{key}"), value))
+            .collect::<Vec<_>>();
+        metadata.extend([
+            (
+                "general.architecture".to_string(),
+                Value::String(architecture.to_string()),
+            ),
+            ("tokenizer.ggml.eos_token_id".to_string(), Value::U32(1)),
+        ]);
+        let metadata = metadata
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect::<Vec<_>>();
+        let mut file = tempfile::NamedTempFile::new()?;
+        candle_core::quantized::gguf_file::write(file.as_file_mut(), &metadata, &[])?;
+        synthesize_config(&GgufArchive::open_file(file.path())?)
+    }
+
+    #[test]
+    fn unrolled_loop_metadata_matches_the_rolled_layout() -> Result<()> {
+        let unrolled = loop_metadata_config(ARCHITECTURE, true)?;
+        assert_eq!(unrolled, loop_metadata_config(LOOP_ARCHITECTURE, false)?);
+        let text = serde_json::from_value::<Inkling2Config>(unrolled)?.text_config;
+        text.validate()?;
+        assert_eq!(text.num_hidden_layers, TEST_SLIDING.len());
+        assert_eq!(
+            text.num_visits(),
+            TEST_SLIDING.len() + (TEST_PASSES - 1) * TEST_LOOP.len()
+        );
+        assert_eq!(text.loop_range(), TEST_LOOP);
+        for (layer, sliding) in TEST_SLIDING.into_iter().enumerate() {
+            assert_eq!(text.is_sliding(layer), sliding);
+            let heads = TEST_HEADS[usize::from(sliding)] as usize;
+            assert_eq!(
+                (text.num_heads(layer), text.num_kv_heads(layer)),
+                (2 * heads, heads)
+            );
+        }
         Ok(())
     }
 }

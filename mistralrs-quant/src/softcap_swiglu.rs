@@ -70,7 +70,7 @@ impl SoftcapSwiglu {
     }
 
     // Kernel row width: 0 selects the interleaved layout.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     fn kernel_width(&self, layout: &Layout) -> usize {
         match self.layout {
             GateUpLayout::Interleaved => 0,
@@ -165,6 +165,40 @@ impl CustomOp1 for SoftcapSwiglu {
         };
         Ok((out, output_shape(layout)))
     }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        storage: &candle_core::MetalStorage,
+        layout: &Layout,
+    ) -> Result<(candle_core::MetalStorage, Shape)> {
+        let dtype = storage.dtype();
+        let start = contiguous_start(layout)?;
+        let elems = layout.shape().elem_count() / 2;
+        let device = storage.device();
+        let encoder = device.command_encoder()?;
+        encoder.set_label("softcap-swiglu");
+        let output = device.new_buffer(elems, dtype, "softcap-swiglu-output")?;
+        crate::metal_kernels::call_softcap_swiglu(
+            device.device(),
+            &encoder,
+            crate::metal_kernels::Kernels::global(),
+            crate::metal_kernels::SoftcapSwigluCall {
+                ty: dtype,
+                gate_up: (storage.buffer(), start * dtype.size_in_bytes()),
+                output: &output,
+                elems,
+                width: self.kernel_width(layout) as u32,
+                gate_cap: self.gate_cap,
+                up_cap: self.up_cap,
+            },
+        )
+        .map_err(candle_core::Error::wrap)?;
+        Ok((
+            candle_core::MetalStorage::new(output, device.clone(), elems, dtype),
+            output_shape(layout),
+        ))
+    }
 }
 
 /// SwiGLU with tanh soft caps over a last dim holding gate and up values:
@@ -223,6 +257,14 @@ mod tests {
     #[test]
     fn cuda_matches_composed_ops() -> Result<()> {
         let device = Device::new_cuda(0)?;
+        check(&device, GateUpLayout::Interleaved)?;
+        check(&device, GateUpLayout::Split)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_matches_composed_ops() -> Result<()> {
+        let device = Device::new_metal(0)?;
         check(&device, GateUpLayout::Interleaved)?;
         check(&device, GateUpLayout::Split)
     }

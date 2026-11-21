@@ -5,8 +5,8 @@ use crate::{
     attention::{flash_backend_supports_sdpa, sinks_backend_supports, ATTENTION_CHUNK_SIZE},
     memory_plan::ExecutionMemoryLimits,
     paged_attention::{
-        requested_cache_blocks, ModelConfigLike, PrefixPrefillAttentionFeatures,
-        DEFAULT_PAGED_ATTENTION_BLOCK_SIZE,
+        requested_cache_blocks, CustomAttentionShape, ModelConfigLike,
+        PrefixPrefillAttentionFeatures, DEFAULT_PAGED_ATTENTION_BLOCK_SIZE,
     },
     MemoryGoal, PagedAttentionConfig,
 };
@@ -652,7 +652,21 @@ fn model_activation_memory(
             &vec![max_query; batch],
             &vec![max_query; batch],
         )?;
-        let prefill_bytes = if let Some(bytes) = native_prefill {
+        let custom_workspace = |batch: usize, query_len: usize, kv_len: usize| {
+            cfg.model.custom_attention_workspace_bytes(
+                layer_idx,
+                CustomAttentionShape {
+                    batch,
+                    query_len,
+                    kv_len,
+                    dtype_bytes,
+                },
+            )
+        };
+        let custom_prefill = custom_workspace(batch, max_query, max_query);
+        let prefill_bytes = if let Some(bytes) = custom_prefill {
+            bytes
+        } else if let Some(bytes) = native_prefill {
             bytes
         } else {
             attention_workspace_bytes(prefill)?
@@ -663,12 +677,16 @@ fn model_activation_memory(
                 })
                 .context("attention buffer rounding overflow")?
         };
-        if native_prefill.is_none() || has_native_custom_mask {
+        if custom_prefill.is_none() && (native_prefill.is_none() || has_native_custom_mask) {
             cold_mask_variants.insert(mask_key);
         }
         prefill_attention_bytes = prefill_attention_bytes.max(prefill_bytes);
         // Reserve one full-prefix row; runtime admission reduces larger cohorts when their gathers cannot fit.
-        if let Some(capacity) = prefix_context_capacity {
+        if let Some(bytes) = prefix_context_capacity
+            .and_then(|capacity| custom_workspace(1, max_query.min(capacity), capacity))
+        {
+            prefix_attention_bytes = prefix_attention_bytes.max(bytes);
+        } else if let Some(capacity) = prefix_context_capacity {
             let workspace = prefix_prefill_workspace(ctx, &cfg, layer_idx, capacity, max_query)?;
             prefix_attention_bytes = prefix_attention_bytes.max(workspace.transient_bytes);
             #[cfg(cuda_unix)]
@@ -859,7 +877,9 @@ pub(crate) fn estimate_model_activation_memory(
     let mut paged_layers = 0;
     for layer in (0..model.num_layers()).filter(|&layer| model.layer_has_paged_kv_cache(layer)) {
         paged_layers += 1;
-        complete_attention &= if ctx.device.is_cuda() {
+        complete_attention &= if model.custom_attention_paths(layer).is_some() {
+            true
+        } else if ctx.device.is_cuda() {
             cfg.attention_features(layer).is_some_and(|features| {
                 !features.has_alibi
                     && model.k_head_dim_for_layer(layer) == model.v_head_dim_for_layer(layer)

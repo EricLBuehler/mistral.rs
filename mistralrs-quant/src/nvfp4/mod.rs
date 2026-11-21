@@ -176,6 +176,40 @@ fn forward_gather_group(
         .map(Some)
 }
 
+const DENSE_FALLBACK_NOTE: &str =
+    "NVFP4 weights run dequantized on this device, which has no NVFP4 kernels; pass --isq to pack them.";
+
+/// Layer for host-resident W4A16 `parts`, served on `device`: packed where NVFP4 kernels exist, else the
+/// same weights dequantized.
+pub fn nvfp4_linear_on(parts: Nvfp4LayerParts, device: &Device) -> Result<Arc<dyn QuantMethod>> {
+    if !device.is_metal() || parts.activation != Nvfp4ActivationMode::None {
+        let on_device = |tensor: Tensor| tensor.to_device(device);
+        return Ok(Arc::new(Nvfp4Layer::from_parts(Nvfp4LayerParts {
+            weight: on_device(parts.weight)?,
+            scales: on_device(parts.scales)?,
+            global_scales: on_device(parts.global_scales)?,
+            input_scale: parts.input_scale.map(on_device).transpose()?,
+            bias: parts.bias.map(on_device).transpose()?,
+            ..parts
+        })?));
+    }
+    crate::utils::log::once_log_info(DENSE_FALLBACK_NOTE);
+    let bias = parts
+        .bias
+        .as_ref()
+        .map(|bias| bias.to_device(device))
+        .transpose()?;
+    let weight = Nvfp4Layer::from_parts(Nvfp4LayerParts {
+        bias: None,
+        ..parts
+    })?
+    .dequantize_w()?
+    .to_device(device)?;
+    Ok(Arc::new(crate::UnquantLinear::new(
+        QuantMethodConfig::Unquantized(Linear::new(weight, bias)),
+    )?))
+}
+
 impl Nvfp4Layer {
     pub fn has_checkpoint_scales(vb: &ShardedVarBuilder, spec: Nvfp4LinearSpec) -> bool {
         match spec.weight_scale_encoding {

@@ -226,6 +226,12 @@ impl RoutedPackedExperts<'_> {
                 return Ok(output);
             }
         }
+        #[cfg(feature = "metal")]
+        if crate::group_allowed(xs, &[self.gate_up, self.down]) {
+            if let Some(output) = self.forward_metal_sorted(xs, indices, activate)? {
+                return Ok(output);
+            }
+        }
         let gate_up = self.gate_up.gather_forward(&xs.unsqueeze(1)?, indices)?;
         self.down.gather_forward(&activate(&gate_up)?, indices)
     }

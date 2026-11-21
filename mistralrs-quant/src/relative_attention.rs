@@ -1,5 +1,6 @@
 use candle_core::{
-    backend::BackendStorage, CpuStorage, CustomOp3, DType, Layout, Result, Shape, Tensor, WithDType,
+    backend::BackendStorage, CpuStorage, CustomOp3, DType, Device, Layout, Result, Shape, Tensor,
+    WithDType,
 };
 use rayon::prelude::*;
 
@@ -15,8 +16,9 @@ const CUDA_DTYPE_F16: i32 = 1;
 #[cfg(feature = "cuda")]
 const CUDA_DTYPE_BF16: i32 = 2;
 // Matches RELATIVE_ATTENTION_THREADS: keys per tile and the most head dims one block covers.
-#[cfg(feature = "cuda")]
 const PAGED_DECODE_THREADS: usize = 256;
+const CUDA_KEY_CACHE_RANK: usize = 5;
+const METAL_KEY_CACHE_RANK: usize = 4;
 
 #[cfg(feature = "cuda")]
 extern "C" {
@@ -76,9 +78,9 @@ extern "C" {
 pub struct PagedRelativeSinkDecode<'a> {
     /// `[batch, heads, head_dim]`
     pub query: &'a Tensor,
-    /// `[blocks, kv_heads, head_dim / x, block_size, x]`
+    /// `[blocks, kv_heads, head_dim / x, block_size, x]` on CUDA, `[blocks, kv_heads, block_size, head_dim]` on Metal
     pub key_cache: &'a Tensor,
-    /// `[blocks, kv_heads, head_dim, block_size]`
+    /// `[blocks, kv_heads, head_dim, block_size]` on CUDA, `[blocks, kv_heads, block_size, head_dim]` on Metal
     pub value_cache: &'a Tensor,
     /// `[batch, max_blocks]` u32
     pub block_tables: &'a Tensor,
@@ -94,17 +96,20 @@ pub struct PagedRelativeSinkDecode<'a> {
     pub max_context: usize,
 }
 
-#[cfg(feature = "cuda")]
 impl PagedRelativeSinkDecode<'_> {
     /// Whether the fused kernel covers these tensors; otherwise gather the cache and attend densely.
     pub fn supported(&self) -> bool {
         let dtype = self.query.dtype();
-        self.query.device().is_cuda()
-            && matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+        let key_cache_rank = match self.query.device() {
+            Device::Cuda(_) => CUDA_KEY_CACHE_RANK,
+            Device::Metal(_) => METAL_KEY_CACHE_RANK,
+            Device::Cpu => return false,
+        };
+        matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
             && self.key_cache.dtype() == dtype
             && self.value_cache.dtype() == dtype
             && self.key_cache.device().same_device(self.query.device())
-            && self.key_cache.rank() == 5
+            && self.key_cache.rank() == key_cache_rank
             && self
                 .query
                 .dim(2)
@@ -113,15 +118,119 @@ impl PagedRelativeSinkDecode<'_> {
 
     /// Attention output `[batch, heads, head_dim]`.
     pub fn forward(&self) -> Result<Tensor> {
+        match self.query.device() {
+            #[cfg(feature = "cuda")]
+            Device::Cuda(_) => self.forward_cuda(),
+            #[cfg(feature = "metal")]
+            Device::Metal(_) => self.forward_metal(),
+            device => candle_core::bail!(
+                "paged_relative_sink_decode has no kernel for {:?}",
+                device.location()
+            ),
+        }
+    }
+
+    // Key tiles covering the longest attended span.
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn tiles(&self) -> usize {
+        self.window
+            .map_or(self.max_context, |w| w.min(self.max_context))
+            .div_ceil(PAGED_DECODE_THREADS)
+    }
+
+    #[cfg(feature = "metal")]
+    fn forward_metal(&self) -> Result<Tensor> {
+        use candle_core::{MetalStorage, Storage};
+        let (batch, heads, head_dim) = self.query.dims3()?;
+        let (_, kv_heads, block_size, _) = self.key_cache.dims4()?;
+        let (_, max_blocks) = self.block_tables.dims2()?;
+        let extent = self.rel.dim(candle_core::D::Minus1)?;
+        let tiles = self.tiles();
+        let rows = batch * heads;
+        let dtype = self.query.dtype();
+        let query = self.query.contiguous()?;
+        let rel = self.rel.contiguous()?;
+        let sinks = self.sinks.contiguous()?;
+        let tables = self.block_tables.contiguous()?;
+        let lens = self.context_lens.contiguous()?;
+        // Binds a buffer with its byte offset and keeps the storage lock alive.
+        macro_rules! bind {
+            ($buffer:ident, $tensor:expr) => {
+                let (storage, layout) = $tensor.storage_and_layout();
+                let Storage::Metal(storage) = &*storage else {
+                    candle_core::bail!("paged_relative_sink_decode: tensors must live on Metal");
+                };
+                let $buffer = (
+                    storage.buffer(),
+                    layout.start_offset() * storage.dtype().size_in_bytes(),
+                );
+            };
+        }
+        bind!(query_buffer, query);
+        bind!(key_buffer, self.key_cache);
+        bind!(value_buffer, self.value_cache);
+        bind!(tables_buffer, tables);
+        bind!(lens_buffer, lens);
+        bind!(rel_buffer, rel);
+        bind!(sinks_buffer, sinks);
+        let device = query.device().as_metal_device()?.clone();
+        let partials = device.new_buffer(
+            rows * tiles * (head_dim + 2),
+            DType::F32,
+            "paged-relative-sink-partials",
+        )?;
+        let output = device.new_buffer(rows * head_dim, dtype, "paged-relative-sink-output")?;
+        let encoder = device.command_encoder()?;
+        encoder.set_label("paged-relative-sink-decode");
+        crate::metal_kernels::call_paged_relative_sink_decode(
+            device.device(),
+            &encoder,
+            crate::metal_kernels::Kernels::global(),
+            crate::metal_kernels::PagedRelativeSinkDecodeCall {
+                ty: dtype,
+                query: query_buffer,
+                key_cache: key_buffer,
+                value_cache: value_buffer,
+                block_tables: tables_buffer,
+                context_lens: lens_buffer,
+                rel: rel_buffer,
+                sinks: sinks_buffer,
+                partials: &partials,
+                output: &output,
+                rows,
+                heads: heads as u32,
+                kv_heads: kv_heads as u32,
+                head_dim: head_dim as u32,
+                block_size: block_size as u32,
+                max_blocks: max_blocks as u32,
+                extent: extent as u32,
+                window: self.window.unwrap_or(0) as u32,
+                tiles: tiles as u32,
+                scale: self.scale,
+            },
+        )
+        .map_err(candle_core::Error::wrap)?;
+        Ok(Tensor::from_storage(
+            Storage::Metal(MetalStorage::new(
+                output,
+                device.clone(),
+                rows * head_dim,
+                dtype,
+            )),
+            (batch, heads, head_dim),
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn forward_cuda(&self) -> Result<Tensor> {
         use candle_core::Storage;
         let (batch, heads, head_dim) = self.query.dims3()?;
         let (_, kv_heads, _, block_size, x) = self.key_cache.dims5()?;
         let (_, max_blocks) = self.block_tables.dims2()?;
         let extent = self.rel.dim(candle_core::D::Minus1)?;
-        let span = self
-            .window
-            .map_or(self.max_context, |w| w.min(self.max_context));
-        let tiles = span.div_ceil(PAGED_DECODE_THREADS);
+        let tiles = self.tiles();
         let rows = batch * heads;
         let query = self.query.contiguous()?;
         let rel = self.rel.contiguous()?;
@@ -211,17 +320,6 @@ impl PagedRelativeSinkDecode<'_> {
             candle_core::op::BackpropOp::none(),
             false,
         ))
-    }
-}
-
-#[cfg(not(feature = "cuda"))]
-impl PagedRelativeSinkDecode<'_> {
-    pub fn supported(&self) -> bool {
-        false
-    }
-
-    pub fn forward(&self) -> Result<Tensor> {
-        candle_core::bail!("paged_relative_sink_decode requires CUDA")
     }
 }
 
@@ -396,6 +494,55 @@ impl CustomOp3 for Op {
         };
         Ok((out, logits_l.shape().clone()))
     }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        logits: &candle_core::MetalStorage,
+        logits_l: &Layout,
+        rel: &candle_core::MetalStorage,
+        rel_l: &Layout,
+        sinks: &candle_core::MetalStorage,
+        sinks_l: &Layout,
+    ) -> Result<(candle_core::MetalStorage, Shape)> {
+        let dtype = logits.dtype();
+        let elems = logits_l.shape().elem_count();
+        let float_bytes = DType::F32.size_in_bytes();
+        let device = logits.device();
+        let encoder = device.command_encoder()?;
+        encoder.set_label("relative-sink-softmax");
+        let output = device.new_buffer(elems, dtype, "relative-sink-softmax-output")?;
+        crate::metal_kernels::call_relative_sink_softmax(
+            device.device(),
+            &encoder,
+            crate::metal_kernels::Kernels::global(),
+            crate::metal_kernels::RelativeSinkSoftmaxCall {
+                ty: dtype,
+                logits: (
+                    logits.buffer(),
+                    contiguous_start(logits_l, "logits")? * dtype.size_in_bytes(),
+                ),
+                rel: (rel.buffer(), contiguous_start(rel_l, "rel")? * float_bytes),
+                sinks: (
+                    sinks.buffer(),
+                    contiguous_start(sinks_l, "sinks")? * float_bytes,
+                ),
+                output: &output,
+                rows: elems / self.keys,
+                queries: self.queries as u32,
+                keys: self.keys as u32,
+                extent: self.extent as u32,
+                window: self.cfg.window.unwrap_or(0) as u32,
+                first_distance: self.cfg.first_distance as u32,
+                scale: self.cfg.scale,
+            },
+        )
+        .map_err(candle_core::Error::wrap)?;
+        Ok((
+            candle_core::MetalStorage::new(output, device.clone(), elems, dtype),
+            logits_l.shape().clone(),
+        ))
+    }
 }
 
 /// Softmax over causal attention logits with a per-distance bias and a value-less sink logit.
@@ -501,19 +648,18 @@ mod tests {
         check(&Device::Cpu, Some(3))
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     fn to_vec4(tensor: &Tensor) -> Result<Vec<Vec<Vec<Vec<f32>>>>> {
         (0..tensor.dim(0)?)
             .map(|i| tensor.get(i)?.to_vec3::<f32>())
             .collect()
     }
 
-    #[cfg(feature = "cuda")]
-    fn check_paged_decode(window: Option<usize>) -> Result<()> {
-        let device = Device::new_cuda(0)?;
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn check_paged_decode(device: &Device, window: Option<usize>) -> Result<()> {
         let (heads, kv_heads, head_dim, block_size, x, extent) = (4, 2, 32, 16, 4, 6);
-        let (blocks, max_blocks) = (64u32, 38u32);
-        // long enough to span several key tiles
+        // tables longer than either context leave whole key tiles empty
+        let (blocks, max_blocks) = (64u32, 60u32);
         let contexts = [600usize, 300];
         let tables: Vec<Vec<u32>> = [(7, 3), (5, 1)]
             .iter()
@@ -525,27 +671,35 @@ mod tests {
             .collect();
         let blocks = blocks as usize;
         let batch = contexts.len();
-        let keys = Tensor::randn(0f32, 1.0, (blocks, kv_heads, head_dim, block_size), &device)?;
-        let values = Tensor::randn(0f32, 1.0, (blocks, kv_heads, head_dim, block_size), &device)?;
-        let key_cache = keys
-            .reshape((blocks, kv_heads, head_dim / x, x, block_size))?
-            .transpose(3, 4)?
-            .contiguous()?;
-        let query = Tensor::randn(0f32, 1.0, (batch, heads, head_dim), &device)?;
-        let rel = Tensor::randn(0f32, 1.0, (batch, heads, extent), &device)?;
-        let sinks = Tensor::randn(0f32, 1.0, (batch, heads), &device)?;
+        let keys = Tensor::randn(0f32, 1.0, (blocks, kv_heads, head_dim, block_size), device)?;
+        let values = Tensor::randn(0f32, 1.0, (blocks, kv_heads, head_dim, block_size), device)?;
+        let (key_cache, value_cache) = if device.is_metal() {
+            (
+                keys.transpose(2, 3)?.contiguous()?,
+                values.transpose(2, 3)?.contiguous()?,
+            )
+        } else {
+            let key_cache = keys
+                .reshape((blocks, kv_heads, head_dim / x, x, block_size))?
+                .transpose(3, 4)?
+                .contiguous()?;
+            (key_cache, values.clone())
+        };
+        let query = Tensor::randn(0f32, 1.0, (batch, heads, head_dim), device)?;
+        let rel = Tensor::randn(0f32, 1.0, (batch, heads, extent), device)?;
+        let sinks = Tensor::randn(0f32, 1.0, (batch, heads), device)?;
         let scale = 0.25;
         let got = PagedRelativeSinkDecode {
             query: &query,
             key_cache: &key_cache,
-            value_cache: &values,
-            block_tables: &Tensor::new(tables.clone(), &device)?,
-            context_lens: &Tensor::new(&[600u32, 300], &device)?,
+            value_cache: &value_cache,
+            block_tables: &Tensor::new(tables.clone(), device)?,
+            context_lens: &Tensor::new(&[600u32, 300], device)?,
             rel: &rel,
             sinks: &sinks,
             scale,
             window,
-            max_context: 600,
+            max_context: max_blocks as usize * block_size,
         }
         .forward()?
         .to_vec3::<f32>()?;
@@ -589,8 +743,25 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_paged_decode_matches_dense_attention() -> Result<()> {
-        check_paged_decode(None)?;
-        check_paged_decode(Some(300))
+        let device = Device::new_cuda(0)?;
+        check_paged_decode(&device, None)?;
+        check_paged_decode(&device, Some(300))
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_paged_decode_matches_dense_attention() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        check_paged_decode(&device, None)?;
+        check_paged_decode(&device, Some(300))
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_matches_masked_softmax() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        check(&device, None)?;
+        check(&device, Some(3))
     }
 
     #[cfg(feature = "cuda")]

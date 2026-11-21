@@ -1461,6 +1461,7 @@ pub struct CompletionChunkResponseBody {
     pub model: String,
     pub system_fingerprint: String,
     pub object: String,
+    pub usage: Option<CompletionUsageResponse>,
     pub adapter_generation: Option<String>,
 }
 

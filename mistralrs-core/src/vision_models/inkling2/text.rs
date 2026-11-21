@@ -8,8 +8,8 @@ use std::{
 use candle_core::{DType, Device, Result, Tensor, D};
 use candle_nn::Linear;
 use mistralrs_quant::{
-    routed_moe::RoutedPackedExperts, GateUpLayout, Nvfp4ActivationMode, Nvfp4Layer,
-    Nvfp4LayerParts, QuantMethod, QuantMethodConfig, Shard, ShardedVarBuilder, UnquantLinear,
+    routed_moe::RoutedPackedExperts, GateUpLayout, Nvfp4ActivationMode, Nvfp4LayerParts,
+    QuantMethod, QuantMethodConfig, Shard, ShardedVarBuilder, UnquantLinear,
 };
 
 use super::config::{LayerVisit, TextConfig};
@@ -35,9 +35,9 @@ const NVFP4_VALUES_PER_BYTE: usize = 2;
 const NVFP4_GROUP: usize = 16;
 const MXFP8_GROUP: usize = 32;
 // Transient attention logits per query chunk, in f32 elements.
-const ATTENTION_CHUNK_ELEMS: usize = 1 << 28;
+pub(crate) const ATTENTION_CHUNK_ELEMS: usize = 1 << 28;
 // Queries per fused attention launch in windowed layers; larger chunks compute more masked keys.
-const SLIDING_QUERY_CHUNK: usize = 256;
+pub(crate) const SLIDING_QUERY_CHUNK: usize = 256;
 const CONVS_PER_VISIT: usize = 4;
 // `ones` is the unit weight of the fused kernel, one entry per normalized channel.
 fn unweighted_rms_norm(xs: &Tensor, ones: &Tensor, eps: f64) -> Result<Tensor> {
@@ -369,12 +369,10 @@ impl ShortConv {
 struct Experts {
     gate_up: Arc<dyn QuantMethod>,
     down: Arc<dyn QuantMethod>,
-    intermediate: usize,
     num_experts: usize,
     layout: GateUpLayout,
     gate_softcap: f32,
     up_softcap: f32,
-    dtype: DType,
 }
 
 // One stacked expert projection: its packed checkpoint tensor and its name as a plain linear.
@@ -415,6 +413,13 @@ fn load_expert_projection(
     let amax_name = format!("{name}_amax");
     let scale_name = format!("{name}_scale");
     if vb.contains_tensor(&amax_name) {
+        // Metal has no NVFP4 kernels and reads these parts on the host.
+        let target = vb.device().clone();
+        let vb = if target.is_metal() {
+            vb.clone().set_device(Device::Cpu)
+        } else {
+            vb.clone()
+        };
         let weight = vb.get_with_hints_dtype(
             (experts, out_dim, in_dim / NVFP4_VALUES_PER_BYTE),
             name,
@@ -439,15 +444,18 @@ fn load_expert_projection(
             .unsqueeze(1)?
             .broadcast_as((experts, out_dim))?
             .contiguous()?;
-        return isq(Arc::new(Nvfp4Layer::from_parts(Nvfp4LayerParts {
-            weight,
-            scales,
-            global_scales,
-            input_scale: None,
-            activation: Nvfp4ActivationMode::None,
-            bias: None,
-            dtype: vb.dtype(),
-        })?));
+        return isq(mistralrs_quant::nvfp4_linear_on(
+            Nvfp4LayerParts {
+                weight,
+                scales,
+                global_scales,
+                input_scale: None,
+                activation: Nvfp4ActivationMode::None,
+                bias: None,
+                dtype: vb.dtype(),
+            },
+            &target,
+        )?);
     }
     if vb.contains_tensor(&scale_name) {
         let weight = vb.get_with_hints_dtype(
@@ -504,44 +512,14 @@ impl Experts {
             } else {
                 GateUpLayout::Interleaved
             },
-            intermediate,
             num_experts: experts,
             gate_softcap: cfg.mlp_gate_softcap as f32,
             up_softcap: cfg.mlp_up_softcap as f32,
-            dtype: vb.dtype(),
         })
     }
 
     fn activate(&self, gate_up: &Tensor) -> Result<Tensor> {
-        if !gate_up.device().is_metal() {
-            return mistralrs_quant::softcap_swiglu(
-                gate_up,
-                self.gate_softcap,
-                self.up_softcap,
-                self.layout,
-            );
-        }
-        let gate_up = gate_up.to_dtype(DType::F32)?;
-        let (gate, up) = match self.layout {
-            GateUpLayout::Interleaved => {
-                let mut dims = gate_up.dims().to_vec();
-                *dims.last_mut().expect("gate/up values have a feature axis") = self.intermediate;
-                dims.push(2);
-                let pairs = gate_up.reshape(dims)?;
-                (
-                    pairs.narrow(D::Minus1, 0, 1)?.squeeze(D::Minus1)?,
-                    pairs.narrow(D::Minus1, 1, 1)?.squeeze(D::Minus1)?,
-                )
-            }
-            GateUpLayout::Split => (
-                gate_up.narrow(D::Minus1, 0, self.intermediate)?,
-                gate_up.narrow(D::Minus1, self.intermediate, self.intermediate)?,
-            ),
-        };
-        (mistralrs_quant::softcap(&gate, self.gate_softcap)?
-            * candle_nn::ops::sigmoid(&gate)?
-            * mistralrs_quant::softcap(&up, self.up_softcap)?)?
-        .to_dtype(self.dtype)
+        mistralrs_quant::softcap_swiglu(gate_up, self.gate_softcap, self.up_softcap, self.layout)
     }
 
     // xs: [tokens, hidden]; returns the weighted expert sum in f32.
@@ -611,96 +589,8 @@ impl Moe {
     }
 }
 
-// Per-forward additive bias layout for one query chunk: which keys it sees and their distances.
-struct ChunkGeometry {
-    query_start: usize,
-    query_len: usize,
-    key_start: usize,
-    key_len: usize,
-    // Number of trailing keys that can carry a relative bias or a causal mask.
-    tail_len: usize,
-    // [query_len, tail_len] u32 distances clamped into the bias table
-    distance: Tensor,
-    // [query_len, tail_len] f32, 1 where the bias applies
-    bias_valid: Tensor,
-    // [query_len, tail_len] f32, 0 where attention is allowed and -inf elsewhere
-    mask: Tensor,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct GeometryKey {
-    window: Option<usize>,
-    extent: usize,
-    heads: usize,
-    key_len: usize,
-    query_len: usize,
-    device: candle_core::DeviceLocation,
-}
-
-fn chunk_geometries(key: GeometryKey, device: &Device) -> Result<Vec<ChunkGeometry>> {
-    let GeometryKey {
-        window,
-        extent,
-        heads,
-        key_len,
-        query_len,
-        ..
-    } = key;
-    let past = key_len - query_len;
-    let reach = window.map_or(extent, |window| window.max(extent));
-    let mut chunks = Vec::new();
-    let mut query_start = 0;
-    while query_start < query_len {
-        let visible = window.map_or(past + query_start + 1, |window| {
-            (past + query_start + 1).min(window)
-        });
-        let budget = (ATTENTION_CHUNK_ELEMS / heads).max(1);
-        let mut chunk_len = (query_len - query_start).min(budget.div_ceil(visible).max(1));
-        while chunk_len > 1 && chunk_len * (visible + chunk_len - 1) > budget {
-            chunk_len = chunk_len.div_ceil(2);
-        }
-        let first_self = past + query_start;
-        let key_end = first_self + chunk_len;
-        let key_start = window.map_or(0, |window| (first_self + 1).saturating_sub(window));
-        let chunk_keys = key_end - key_start;
-        let tail_len = chunk_keys.min(reach - 1 + chunk_len);
-        let tail_start = key_end - tail_len;
-
-        let query_pos = Tensor::arange(first_self as f32, key_end as f32, device)?.unsqueeze(1)?;
-        let key_pos = Tensor::arange(tail_start as f32, key_end as f32, device)?.unsqueeze(0)?;
-        let distance = query_pos.broadcast_sub(&key_pos)?;
-        let causal = distance.ge(0f32)?;
-        let bias_valid = causal
-            .mul(&distance.lt(extent as f32)?)?
-            .to_dtype(DType::F32)?;
-        let allowed = match window {
-            Some(window) => causal.mul(&distance.lt(window as f32)?)?,
-            None => causal,
-        };
-        let mask = allowed.where_cond(
-            &Tensor::zeros(distance.shape(), DType::F32, device)?,
-            &Tensor::full(f32::NEG_INFINITY, distance.shape(), device)?,
-        )?;
-        chunks.push(ChunkGeometry {
-            query_start,
-            query_len: chunk_len,
-            key_start,
-            key_len: chunk_keys,
-            tail_len,
-            distance: distance
-                .clamp(0f32, (extent - 1) as f32)?
-                .to_dtype(DType::U32)?,
-            bias_valid,
-            mask,
-        });
-        query_start += chunk_len;
-    }
-    Ok(chunks)
-}
-
 #[derive(Default)]
 pub(super) struct ForwardScratch {
-    geometries: HashMap<GeometryKey, Arc<Vec<ChunkGeometry>>>,
     // [batch, seq, 1, 1] query scale for the log-scaled layers, absent while every position is below the floor
     log_scale: Option<Tensor>,
 }
@@ -717,14 +607,11 @@ struct Attention {
     rel_scale: Tensor,
     // [d_rel, extent]
     rel_table: Tensor,
-    // extent - 1 down to 0, turns per-distance bias into key order for one query
-    reversed_distances: Tensor,
     k_conv: ShortConv,
     v_conv: ShortConv,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
-    extent: usize,
     window: Option<usize>,
     log_scaling: bool,
     qk_clip: f64,
@@ -744,8 +631,9 @@ struct PagedKv<'a> {
     key_cache: Tensor,
     value_cache: Tensor,
     metadata: &'a PagedAttentionInputMetadata,
-    // keys per sequence once this forward is written
+    // keys per sequence once this forward is written; stale when a decode graph replays
     kv_lens: &'a [usize],
+    decode: bool,
 }
 
 struct AttentionTensors<'a> {
@@ -792,11 +680,6 @@ impl Attention {
             };
             (dynamic("k_sconv")?, dynamic("v_sconv")?)
         };
-        let reversed_distances = Tensor::from_vec(
-            (0..extent as u32).rev().collect::<Vec<_>>(),
-            extent,
-            vb.device(),
-        )?;
         Ok(Self {
             q_proj: linear(heads * head_dim, hidden, "wq_du")?,
             k_proj: linear(kv_dim, hidden, "wk_dv")?,
@@ -808,13 +691,11 @@ impl Attention {
             q_scale: f32_param((heads, head_dim), vb.pp("q_l2_clip"), "scale")?,
             rel_scale: f32_param((heads, cfg.d_rel), vb.pp("rel_l2_clip"), "scale")?,
             rel_table: f32_param((cfg.d_rel, extent), vb.pp("rel_logits_proj"), "proj")?,
-            reversed_distances,
             k_conv,
             v_conv,
             heads,
             kv_heads,
             head_dim,
-            extent,
             window: sliding.then_some(cfg.sliding_window_size),
             log_scaling: !sliding,
             qk_clip: cfg.qk_l2_clip_threshold,
@@ -945,7 +826,7 @@ impl Attention {
         let attended = match kv {
             KvStore::Eager(kv_cache) => {
                 let (k, v) = kv_cache.append(&k, &v)?;
-                self.attend(&q, &k, &v, &rel, &sinks, scratch)?
+                self.attend_fused(&q, &k, &v, &rel, &sinks)?
             }
             KvStore::Paged(paged) => self.attend_paged(
                 AttentionTensors {
@@ -956,7 +837,6 @@ impl Attention {
                     sinks: &sinks,
                 },
                 paged,
-                scratch,
             )?,
         };
         let attended =
@@ -969,53 +849,11 @@ impl Attention {
             .forward(&(attended.to_dtype(DType::F32)? * gate)?.to_dtype(self.dtype)?)
     }
 
-    // q: [batch, heads, queries, dim]; k and v hold every key the last query may attend to.
-    fn attend(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        rel: &Tensor,
-        sinks: &Tensor,
-        scratch: &mut ForwardScratch,
-    ) -> Result<Tensor> {
-        let (_, _, seq_len, _) = q.dims4()?;
-        let key_len = k.dim(2)?;
-        if !q.device().is_metal() {
-            self.attend_fused(q, k, v, rel, sinks)
-        } else if seq_len == 1 && self.window.is_none_or(|window| key_len <= window) {
-            self.attend_single(q, k, v, rel, sinks)
-        } else {
-            let key = GeometryKey {
-                window: self.window,
-                extent: self.extent,
-                heads: self.heads,
-                key_len,
-                query_len: seq_len,
-                device: q.device().location(),
-            };
-            let geometries = match scratch.geometries.get(&key) {
-                Some(geometries) => geometries.clone(),
-                None => {
-                    let geometries = Arc::new(chunk_geometries(key, q.device())?);
-                    scratch.geometries.insert(key, geometries.clone());
-                    geometries
-                }
-            };
-            let mut outputs = Vec::with_capacity(geometries.len());
-            for geometry in geometries.iter() {
-                outputs.push(self.attend_chunk(q, k, v, rel, sinks, geometry)?);
-            }
-            Tensor::cat(&outputs, 2)
-        }
-    }
-
     // Keys and values of the sequences behind `rows`, read back from the paged cache.
     fn attend_paged<'a>(
         &self,
         tensors: AttentionTensors<'_>,
         paged: PagedKv<'a>,
-        scratch: &mut ForwardScratch,
     ) -> Result<Tensor> {
         let AttentionTensors {
             q,
@@ -1037,8 +875,8 @@ impl Attention {
             &mut value_cache,
             paged.metadata,
         )?;
-        if paged.kv_lens.iter().all(|&len| len == seq_len) {
-            return self.attend(q, k, v, rel, sinks, scratch);
+        if !paged.decode && paged.kv_lens.iter().all(|&len| len == seq_len) {
+            return self.attend_fused(q, k, v, rel, sinks);
         }
         let location = cache_device.location();
         let metadata = paged.metadata;
@@ -1052,6 +890,9 @@ impl Attention {
             })?;
         let context_lens = on_cache_device(&metadata.full_context_lens)
             .or_else(|| on_cache_device(&metadata.context_lens));
+        let Some(block_size) = metadata.block_size else {
+            candle_core::bail!("Inkling2 paged attention has no block size");
+        };
         if let (1, Some(context_lens)) = (seq_len, context_lens) {
             let decode = mistralrs_quant::PagedRelativeSinkDecode {
                 query: &q.squeeze(2)?,
@@ -1063,16 +904,21 @@ impl Attention {
                 sinks: &sinks.reshape((batch, self.heads))?,
                 scale: (self.head_dim as f32).powf(-0.5),
                 window: self.window,
-                max_context: paged.kv_lens.iter().copied().max().unwrap_or(1),
+                // the table capacity bounds every context without reading host lengths
+                max_context: tables.dim(1)? * block_size,
             };
             if decode.supported() {
                 return decode.forward()?.unsqueeze(2);
             }
         }
+        // the gather below sizes itself from host lengths, which a captured graph would freeze
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(device) = q.device() {
+            if paged.decode && mistralrs_quant::cuda_memory::stream_capturing(device) {
+                candle_core::bail!("Inkling2 paged decode kernel does not cover this KV cache");
+            }
+        }
         let rows_per_sequence = tables.dim(0)? / batch;
-        let Some(block_size) = paged.metadata.block_size else {
-            candle_core::bail!("Inkling2 paged attention has no block size");
-        };
         let mut outputs = Vec::with_capacity(batch);
         for (row, &kv_len) in paged.kv_lens.iter().enumerate() {
             let past = kv_len - seq_len;
@@ -1099,13 +945,12 @@ impl Attention {
                 k = Tensor::cat(&[unpack(past_k)?, k], 2)?;
                 v = Tensor::cat(&[unpack(past_v)?, v], 2)?;
             }
-            outputs.push(self.attend(
+            outputs.push(self.attend_fused(
                 &q.narrow(0, row, 1)?,
                 &k,
                 &v,
                 &rel.narrow(0, row, 1)?,
                 &sinks.narrow(0, row, 1)?,
-                scratch,
             )?);
         }
         match outputs.len() {
@@ -1179,111 +1024,6 @@ impl Attention {
             1 => Ok(outputs.remove(0)),
             _ => Tensor::cat(&outputs, 2),
         }
-    }
-
-    // Grouped-query logits without repeating keys: [batch, heads, queries, keys] in f32.
-    fn logits(&self, q: &Tensor, k: &Tensor) -> Result<Tensor> {
-        let (batch, _, query_len, _) = q.dims4()?;
-        let key_len = k.dim(2)?;
-        let grouped = q.reshape((batch, self.kv_heads, (), self.head_dim))?;
-        let logits = grouped.matmul(&k.transpose(2, 3)?)?;
-        logits
-            .reshape((batch, self.heads, query_len, key_len))?
-            .to_dtype(DType::F32)?
-            * (self.head_dim as f64).powf(-0.5)
-    }
-
-    // Softmax with the per-query sink as an extra, value-less logit.
-    fn mix_values(&self, logits: &Tensor, sinks: &Tensor, v: &Tensor) -> Result<Tensor> {
-        let (batch, _, query_len, key_len) = logits.dims4()?;
-        let probs = candle_nn::ops::softmax_last_dim(
-            &Tensor::cat(&[logits, sinks], D::Minus1)?.contiguous()?,
-        )?
-        .narrow(D::Minus1, 0, key_len)?
-        .to_dtype(self.dtype)?
-        .reshape((batch, self.kv_heads, (), key_len))?;
-        probs
-            .matmul(v)?
-            .reshape((batch, self.heads, query_len, self.head_dim))
-    }
-
-    // One query whose keys all end at itself: the bias is the distance table read backwards.
-    fn attend_single(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        rel: &Tensor,
-        sinks: &Tensor,
-    ) -> Result<Tensor> {
-        let key_len = k.dim(2)?;
-        let biased = key_len.min(self.extent);
-        let bias = rel.index_select(
-            &self
-                .reversed_distances
-                .narrow(0, self.extent - biased, biased)?,
-            D::Minus1,
-        )?;
-        let logits = self.logits(q, k)?;
-        let logits = if biased == key_len {
-            (logits + bias)?
-        } else {
-            let unbiased = key_len - biased;
-            Tensor::cat(
-                &[
-                    logits.narrow(D::Minus1, 0, unbiased)?,
-                    (logits.narrow(D::Minus1, unbiased, biased)? + bias)?,
-                ],
-                D::Minus1,
-            )?
-        };
-        self.mix_values(&logits, sinks, v)
-    }
-
-    fn attend_chunk(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        rel: &Tensor,
-        sinks: &Tensor,
-        geometry: &ChunkGeometry,
-    ) -> Result<Tensor> {
-        let (batch, heads, _, _) = q.dims4()?;
-        let q = q.narrow(2, geometry.query_start, geometry.query_len)?;
-        let k = k.narrow(2, geometry.key_start, geometry.key_len)?;
-        let v = v.narrow(2, geometry.key_start, geometry.key_len)?;
-        let rel = rel.narrow(2, geometry.query_start, geometry.query_len)?;
-        let sinks = sinks.narrow(2, geometry.query_start, geometry.query_len)?;
-
-        let shape = (batch, heads, geometry.query_len, geometry.tail_len);
-        let bias = rel
-            .contiguous()?
-            .gather(
-                &geometry
-                    .distance
-                    .unsqueeze(0)?
-                    .unsqueeze(0)?
-                    .broadcast_as(shape)?
-                    .contiguous()?,
-                D::Minus1,
-            )?
-            .broadcast_mul(&geometry.bias_valid)?
-            .broadcast_add(&geometry.mask)?;
-        let logits = self.logits(&q.contiguous()?, &k.contiguous()?)?;
-        let unbiased = geometry.key_len - geometry.tail_len;
-        let logits = if unbiased == 0 {
-            (logits + bias)?
-        } else {
-            Tensor::cat(
-                &[
-                    logits.narrow(D::Minus1, 0, unbiased)?,
-                    (logits.narrow(D::Minus1, unbiased, geometry.tail_len)? + bias)?,
-                ],
-                D::Minus1,
-            )?
-        };
-        self.mix_values(&logits, &sinks, &v.contiguous()?)
     }
 }
 
@@ -1716,7 +1456,7 @@ impl TextModel {
             unpadded_vocab_size: cfg.unpadded_vocab_size,
             loop_range: core,
             log_scaling_alpha: cfg.log_scaling_alpha,
-            log_scaling_n_floor: cfg.log_scaling_n_floor,
+            log_scaling_n_floor: cfg.log_scaling_n_floor(),
             kernel: cfg.sconv_kernel_size,
             cache: EitherCache::Hybrid(Arc::new(Mutex::new(cache))),
             device: normal_loading_metadata.real_device,
@@ -1812,15 +1552,24 @@ impl TextModel {
         &self.cfg
     }
 
+    #[cfg(feature = "cuda")]
+    pub fn supports_decode_graphs(&self) -> bool {
+        self.layers
+            .iter()
+            .all(|layer| layer.attn.paged_attn.is_some())
+    }
+
     fn log_scale(
         &self,
         ctx: &mut ModelForwardContext<'_>,
         batch: usize,
         seq_len: usize,
+        decode: bool,
         device: &Device,
     ) -> Result<Option<Tensor>> {
         let last = ctx.seqlen_offsets().iter().max().copied().unwrap_or(0) + seq_len;
-        if last <= self.log_scaling_n_floor {
+        // decode keeps the op so a captured graph does not freeze this host-side choice
+        if !decode && last <= self.log_scaling_n_floor {
             return Ok(None);
         }
         let positions = ctx
@@ -1874,8 +1623,7 @@ impl TextModel {
                 .collect(),
         };
         let mut scratch = ForwardScratch {
-            geometries: HashMap::new(),
-            log_scale: self.log_scale(ctx, batch, seq_len, input_embeds.device())?,
+            log_scale: self.log_scale(ctx, batch, seq_len, decode, input_embeds.device())?,
         };
         let mut hybrid_cache = self.cache.hybrid();
 
@@ -1949,6 +1697,7 @@ impl TextModel {
                     value_cache,
                     metadata,
                     kv_lens: &kv_lens,
+                    decode: decode && seq_len == 1,
                 }),
                 None => {
                     let Some(HybridLayerCache::Attention(kv_cache)) =

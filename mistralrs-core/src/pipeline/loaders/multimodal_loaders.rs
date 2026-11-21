@@ -59,6 +59,7 @@ use crate::vision_models::image_processor::ImagePreProcessor;
 use crate::vision_models::inkling2::{
     Config as Inkling2Config, Inkling2Model, Inkling2Processor,
     PagedKvConfig as Inkling2PagedKvConfig,
+    ATTENTION_CHUNK_ELEMS as INKLING2_ATTENTION_CHUNK_ELEMS,
 };
 use crate::vision_models::inputs_processor::Phi4MMProcessor;
 use crate::vision_models::lfm2_vl::{Config as Lfm2VlConfig, Lfm2VlModel, Lfm2VlProcessor};
@@ -105,6 +106,20 @@ const ALTUP_STATE_BUFFERS: usize = 4;
 const GDN_PROJECTION_PAIRS: usize = 2;
 const HYPER_CONNECTION_BUFFERS: usize = 4;
 const INDEXER_PROJECTION_BUFFERS: usize = 2;
+const INKLING2_ATTENTION_LOGIT_BUFFERS: usize = 2;
+const INKLING2_CHECKPOINT_TEXT_PREFIX: &str = "model.llm";
+const INKLING2_ADAPTER_TEXT_PREFIX: &str = "model.language_model";
+// Checkpoint module names and the transformers names adapters are trained against.
+const INKLING2_ADAPTER_MODULE_NAMES: &[(&str, &str)] = &[
+    ("attn", "self_attn"),
+    ("wq_du", "q_proj"),
+    ("wk_dv", "k_proj"),
+    ("wv_dv", "v_proj"),
+    ("wr_du", "r_proj"),
+    ("wo_ud", "o_proj"),
+    ("gate_attn", "gate_proj"),
+    ("attn_sink_proj", "sink_proj"),
+];
 const LLAMA4_FULL_ATTENTION_INTERVAL: usize = 4;
 
 fn uniform_attention_features(
@@ -10562,6 +10577,17 @@ impl Inkling2Loader {
 }
 
 impl MultimodalModelLoader for Inkling2Loader {
+    fn new_lora_registry(&self, config: &str) -> Result<mistralrs_quant::LoraLayerRegistry> {
+        serde_json::from_str::<serde_json::Value>(config)?;
+        Ok(
+            mistralrs_quant::LoraLayerRegistry::new_with_site_prefix_alias(
+                INKLING2_CHECKPOINT_TEXT_PREFIX,
+                INKLING2_ADAPTER_TEXT_PREFIX,
+            )?
+            .with_site_segment_renames(INKLING2_ADAPTER_MODULE_NAMES),
+        )
+    }
+
     fn load(
         &self,
         config: &str,
@@ -10688,7 +10714,6 @@ impl DeviceMappedModelLoader for Inkling2Loader {
         Ok(ActivationModelConfig {
             intermediate_size: 2 * tc.intermediate_size * tc.num_experts_per_tok,
             vocab_size: tc.unpadded_vocab_size,
-            custom_prefill_mask: true,
             ..Default::default()
         })
     }
@@ -10708,9 +10733,12 @@ impl DeviceMappedModelLoader for Inkling2Loader {
             anyhow::bail!("Expected multimodal AutoDeviceMapParams for this model!")
         };
         let cfg: Inkling2Config = serde_json::from_str(config)?;
-        let seq_len = max_seq_len.min(&ATTENTION_CHUNK_SIZE)
-            + Self::image_tokens(&cfg, *max_image_shape) * max_num_images;
-        Ok(max_batch_size * cfg.text_config.num_attention_heads * seq_len * seq_len)
+        let seq_len = max_seq_len + Self::image_tokens(&cfg, *max_image_shape) * max_num_images;
+        // The fused attention chunks its queries to this many logits, held once raw and once as weights.
+        let logits = (cfg.text_config.num_attention_heads * seq_len)
+            .saturating_mul(seq_len)
+            .min(INKLING2_ATTENTION_CHUNK_ELEMS);
+        Ok(max_batch_size * INKLING2_ATTENTION_LOGIT_BUFFERS * logits)
     }
 
     fn non_mapped_max_act_size_elems(

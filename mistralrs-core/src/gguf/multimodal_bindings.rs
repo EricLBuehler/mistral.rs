@@ -925,7 +925,9 @@ mod tests {
         match binding {
             GgufTensorBinding::Tensor(name)
             | GgufTensorBinding::Mxfp4Blocks(name)
-            | GgufTensorBinding::Mxfp4Scales(name) => {
+            | GgufTensorBinding::Mxfp4Scales(name)
+            | GgufTensorBinding::Nvfp4Codes(name)
+            | GgufTensorBinding::Nvfp4Scales(name) => {
                 sources.insert(name.clone());
             }
             GgufTensorBinding::Slice { input, .. }

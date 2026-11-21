@@ -58,6 +58,15 @@ pub fn prefault_mapped_memory(bytes: &[u8], device: &Device) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether the device stream is recording a CUDA graph.
+pub fn stream_capturing(device: &candle_core::CudaDevice) -> bool {
+    let stream = device.cuda_stream();
+    matches!(
+        unsafe { result::stream::is_capturing(stream.cu_stream()) },
+        Ok(status) if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

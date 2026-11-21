@@ -20,6 +20,9 @@ const SUPPORTED_ALTERNATE_EOS: &[&str] = &[
     "<|eot_id|>",      // Llama 3
 ];
 
+// Inkling templates only read `reasoning_effort`, and spell disabled thinking as "none".
+const INKLING_REASONING_OFF: &str = "none";
+
 const HARMONY_ALTERNATE_EOS: &[&str] = &[
     "<|message|>", // Harmony
     "<|start|>",   // Harmony
@@ -830,10 +833,15 @@ pub fn apply_chat_template_to(
     let date_string = date.format("%d, %B, %Y").to_string();
 
     let reasoning_controls = resolve_reasoning_controls(enable_thinking, reasoning_effort)?;
-    let reasoning_effort_value = reasoning_controls
-        .reasoning_effort
-        .map(|effort| Value::from(effort.as_str()))
-        .unwrap_or(Value::UNDEFINED);
+    let is_inkling = template_tool_call_format(&resolved_template) == Some(ToolCallFormat::Inkling);
+    let reasoning_effort_value = if is_inkling && !reasoning_controls.enable_thinking {
+        Value::from(INKLING_REASONING_OFF)
+    } else {
+        reasoning_controls
+            .reasoning_effort
+            .map(|effort| Value::from(effort.as_str()))
+            .unwrap_or(Value::UNDEFINED)
+    };
 
     // Detect builtin tools from the tools list
     // Known builtin tools for GPT-OSS/Harmony format: "browser", "python"
@@ -1227,6 +1235,47 @@ mod tests {
 
         assert_eq!(xhigh, "xhigh:xhigh:enabled");
         assert_eq!(off, "off:off:disabled");
+    }
+
+    #[test]
+    fn inkling_template_renders_disabled_thinking_as_zero_effort() {
+        let template = ChatTemplateValue(Either::Left(
+            concat!(
+                r#"{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}"#,
+                r#"{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}"#,
+                r#"{%- if eff is string -%}{%- set key = eff | trim -%}"#,
+                r#"{%- if key not in effort_map -%}{{- raise_exception("Unknown reasoning_effort: " ~ eff) -}}{%- endif -%}"#,
+                r#"{%- set num = effort_map[key] -%}{%- else -%}{%- set num = eff | float -%}{%- endif -%}"#,
+                r#"{{- "Thinking effort level: " -}}{%- if num == 0.0 -%}0{%- else -%}{{ num }}{%- endif -%}"#,
+                r#"{#- <|content_invoke_tool_json|> -#}"#,
+            )
+            .to_string(),
+        ));
+        let render = |enable_thinking, effort| {
+            apply_chat_template_to(
+                vec![user_text_message("hello")],
+                true,
+                enable_thinking,
+                effort,
+                &template,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            render(None, Some(ReasoningEffort::Off)),
+            "Thinking effort level: 0"
+        );
+        assert_eq!(render(Some(false), None), "Thinking effort level: 0");
+        assert_eq!(render(None, None), "Thinking effort level: 0.9");
+        assert_eq!(
+            render(None, Some(ReasoningEffort::Low)),
+            "Thinking effort level: 0.2"
+        );
     }
 
     #[test]

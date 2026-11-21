@@ -808,3 +808,58 @@ fn big_endian_archives_are_rejected_at_construction() -> Result<()> {
     assert!(error.contains(&file.path().display().to_string()));
     Ok(())
 }
+
+#[test]
+fn nvfp4_bindings_transcode_raw_blocks() -> Result<()> {
+    const NAME: &str = "blk.0.ffn_down_exps.weight";
+    const SHAPE: [usize; 3] = [2, 3, 128];
+    const NVFP4_BLOCK_BYTES: usize = 36;
+    let data = (0..SHAPE.iter().product::<usize>() / 64 * NVFP4_BLOCK_BYTES)
+        .map(|index| (index * 37 + 11) as u8 & 0x77)
+        .collect::<Vec<_>>();
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&(NAME.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(NAME.as_bytes());
+    bytes.extend_from_slice(&(SHAPE.len() as u32).to_le_bytes());
+    for dim in SHAPE.iter().rev() {
+        bytes.extend_from_slice(&(*dim as u64).to_le_bytes());
+    }
+    bytes.extend_from_slice(&nvfp4_blocks::DTYPE.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.resize(align(bytes.len(), 32), 0);
+    bytes.extend_from_slice(&data);
+    bytes.resize(align(bytes.len(), 32), 0);
+    let mut file = NamedTempFile::new().map_err(Error::wrap)?;
+    file.as_file_mut().write_all(&bytes).map_err(Error::wrap)?;
+    file.as_file_mut().flush().map_err(Error::wrap)?;
+
+    let archive = Arc::new(GgufArchive::open_file(file.path())?);
+    let bindings = GgufBindingMap::new()
+        .with_binding("down.codes", GgufTensorBinding::nvfp4_codes(NAME))
+        .with_binding("down.scales", GgufTensorBinding::nvfp4_scales(NAME));
+    let source = GgufWeightSource::new(archive.clone(), &bindings, DType::BF16)?;
+
+    let codes = source.materialize_tensor("down.codes", &Device::Cpu)?;
+    assert_eq!(codes.dtype(), DType::U8);
+    assert_eq!(codes.dims(), [2, 3, 64]);
+    assert_eq!(
+        codes.flatten_all()?.to_vec1::<u8>()?,
+        nvfp4_blocks::codes(&data)
+    );
+    let scales = source.materialize_tensor("down.scales", &Device::Cpu)?;
+    assert_eq!(scales.dtype(), DType::F8E4M3);
+    assert_eq!(scales.dims(), [2, 3, 8]);
+    assert_eq!(
+        scales.flatten_all()?.to_vec1::<float8::F8E4M3>()?,
+        nvfp4_blocks::scales(&data, NAME)?
+    );
+
+    let plain = GgufBindingMap::new().with_binding("down.weight", GgufTensorBinding::tensor(NAME));
+    assert!(GgufWeightSource::new(archive, &plain, DType::BF16).is_err());
+    Ok(())
+}

@@ -2,10 +2,19 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::text::{ATTENTION_CHUNK_ELEMS, SLIDING_QUERY_CHUNK};
 use crate::paged_attention::{
-    AttentionBackendKind, ModelConfigLike, PrefixPrefillAttentionFeatures,
+    AttentionBackendKind, CustomAttentionShape, ModelConfigLike, PrefixPrefillAttentionFeatures,
 };
 use crate::serde_default_fn;
+
+// Raw logits and their softmax, then gathered, joined and contiguous K/V, then chunk outputs and their join.
+const WORKSPACE_SCORE_BUFFERS: usize = 2;
+const WORKSPACE_KV_BUFFERS: usize = 3;
+const WORKSPACE_OUTPUT_BUFFERS: usize = 2;
+
+const LOOPED_LOG_SCALING_N_FLOOR: usize = 8192;
+const UNLOOPED_LOG_SCALING_N_FLOOR: usize = 128000;
 
 serde_default_fn!(usize, default_vocab_size, 201024);
 serde_default_fn!(usize, default_unpadded_vocab_size, 200058);
@@ -15,7 +24,6 @@ serde_default_fn!(usize, default_num_key_value_heads, 8);
 serde_default_fn!(usize, default_d_rel, 16);
 serde_default_fn!(usize, default_rel_extent, 1024);
 serde_default_fn!(usize, default_sliding_window_size, 1024);
-serde_default_fn!(usize, default_log_scaling_n_floor, 8192);
 serde_default_fn!(f64, default_log_scaling_alpha, 0.1);
 serde_default_fn!(f64, default_rms_norm_eps, 1e-6);
 serde_default_fn!(f64, default_qk_l2_clip_threshold, 22.627416997969522);
@@ -79,8 +87,8 @@ pub struct TextConfig {
     pub d_rel: usize,
     #[serde(default = "default_rel_extent")]
     pub rel_extent: usize,
-    #[serde(default = "default_log_scaling_n_floor")]
-    pub log_scaling_n_floor: usize,
+    #[serde(default)]
+    log_scaling_n_floor: Option<usize>,
     #[serde(default = "default_log_scaling_alpha")]
     pub log_scaling_alpha: f64,
     #[serde(default = "default_rms_norm_eps")]
@@ -158,6 +166,14 @@ impl TextConfig {
         } else {
             self.head_dim
         }
+    }
+
+    // The looped checkpoints were trained with a lower floor than the unlooped ones.
+    pub fn log_scaling_n_floor(&self) -> usize {
+        self.log_scaling_n_floor.unwrap_or(match self.loop_config {
+            Some(_) => LOOPED_LOG_SCALING_N_FLOOR,
+            None => UNLOOPED_LOG_SCALING_N_FLOOR,
+        })
     }
 
     pub fn loop_range(&self) -> std::ops::Range<usize> {
@@ -362,6 +378,42 @@ impl ModelConfigLike for PagedKvConfig {
     fn attention_backend_kind_for_layer(&self, _slot: usize) -> AttentionBackendKind {
         AttentionBackendKind::Standard
     }
+    fn custom_attention_workspace_bytes(
+        &self,
+        slot: usize,
+        shape: CustomAttentionShape,
+    ) -> Option<usize> {
+        let CustomAttentionShape {
+            batch,
+            query_len,
+            kv_len,
+            dtype_bytes,
+        } = shape;
+        let layer = self.slot_layers[slot];
+        let heads = self.text.num_heads(layer);
+        let head_dim = self.text.layer_head_dim(layer);
+        let (queries, keys) = match self.sliding_window_for_layer(slot) {
+            Some(window) => {
+                let queries = query_len.min(SLIDING_QUERY_CHUNK);
+                (queries, kv_len.min(window + queries))
+            }
+            None => (query_len, kv_len),
+        };
+        let scores = heads
+            .saturating_mul(queries)
+            .saturating_mul(keys)
+            .min(ATTENTION_CHUNK_ELEMS);
+        let kv = keys * self.text.num_kv_heads(layer) * 2 * head_dim;
+        let output = query_len * heads * head_dim;
+        Some(
+            batch
+                * dtype_bytes
+                * (WORKSPACE_SCORE_BUFFERS * scores
+                    + WORKSPACE_KV_BUFFERS * kv
+                    + WORKSPACE_OUTPUT_BUFFERS * output),
+        )
+    }
+
     fn custom_attention_paths(&self, _slot: usize) -> Option<(&'static str, &'static str)> {
         Some((PREFILL_ATTENTION_PATH, DECODE_ATTENTION_PATH))
     }
@@ -381,16 +433,39 @@ impl ModelConfigLike for PagedKvConfig {
 mod tests {
     use super::*;
 
-    fn text_config(loop_config: Option<LoopConfig>) -> TextConfig {
-        serde_json::from_value(serde_json::json!({
+    fn text_json(loop_config: Option<LoopConfig>) -> serde_json::Value {
+        serde_json::json!({
             "hidden_size": 2304,
             "num_hidden_layers": 24,
             "num_attention_heads": 24,
             "n_routed_experts": 128,
             "intermediate_size": 1152,
             "loop_config": loop_config,
-        }))
-        .unwrap()
+        })
+    }
+
+    fn text_config(loop_config: Option<LoopConfig>) -> TextConfig {
+        serde_json::from_value(text_json(loop_config)).unwrap()
+    }
+
+    #[test]
+    fn log_scaling_floor_default_follows_the_loop_config() {
+        let floor = |text: serde_json::Value| {
+            serde_json::from_value::<TextConfig>(text)
+                .unwrap()
+                .log_scaling_n_floor()
+        };
+        let looped = text_json(Some(LoopConfig {
+            core_start: 6,
+            core_end: 18,
+            num_passes: 3,
+            gate_rank: 64,
+        }));
+        assert_eq!(floor(looped), LOOPED_LOG_SCALING_N_FLOOR);
+        assert_eq!(floor(text_json(None)), UNLOOPED_LOG_SCALING_N_FLOOR);
+        let mut explicit = text_json(None);
+        explicit["log_scaling_n_floor"] = 4096.into();
+        assert_eq!(floor(explicit), 4096);
     }
 
     #[test]

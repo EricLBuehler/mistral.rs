@@ -239,6 +239,39 @@ async fn remaining_choice_streams_after_another_choice_finishes() {
     assert_eq!(response.choices[0].index, 1);
 }
 
+#[tokio::test]
+async fn completion_stream_carries_usage_on_final_chunk() {
+    let (tx, mut rx) = channel(8);
+    let group = Arc::new(Mutex::new(SequenceGroup::new(1, true, false, None)));
+    let mut seq = make_test_sequence();
+    seq.responder = tx;
+    seq.group = group.clone();
+
+    for (finish_reason, usage) in [(None, None), (Some("stop"), Some(test_usage()))] {
+        group
+            .lock()
+            .await
+            .completion_streaming_chunks
+            .push(crate::CompletionChunkChoice {
+                text: "text".to_string(),
+                index: 0,
+                logprobs: None,
+                finish_reason: finish_reason.map(str::to_string),
+            });
+        let expects_usage = usage.is_some();
+        group
+            .lock()
+            .await
+            .maybe_send_streaming_response(&seq, "test".to_string(), usage)
+            .await
+            .unwrap();
+        let Response::CompletionChunk(response) = rx.recv().await.unwrap() else {
+            panic!("expected completion chunk");
+        };
+        assert_eq!(response.usage.is_some(), expects_usage);
+    }
+}
+
 #[test]
 fn seeded_sequence_owns_its_sampling_stream() {
     let fallback = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(7)));

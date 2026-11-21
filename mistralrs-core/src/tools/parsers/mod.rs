@@ -39,6 +39,7 @@ const TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     "<|start|>",
     inkling::MESSAGE_START,
     inkling::MESSAGE_END,
+    inkling::TURN_END,
     inkling::TOOL_CALL_START,
 ];
 

@@ -3749,6 +3749,16 @@
           },
           "system_fingerprint": {
             "type": "string"
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompletionUsageResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

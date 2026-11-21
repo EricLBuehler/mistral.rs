@@ -285,7 +285,7 @@ pub use lora::{
 };
 pub use mxfp4::MXFP4Layer;
 pub use mxfp8::mxfp8_expert_linear;
-pub use nvfp4::{Nvfp4Layer, Nvfp4LayerParts};
+pub use nvfp4::{nvfp4_linear_on, Nvfp4Layer, Nvfp4LayerParts};
 pub use pending_layer::{pending_isq_channel, PendingIsqLayer};
 pub use pertensor_fp8::{fp8_w8a16_linear, fp8_w8a8_linear, Fp8W8A8LinearArgs, PerTensorFP8Linear};
 pub use relative_attention::{relative_sink_softmax, PagedRelativeSinkDecode, RelativeSinkSoftmax};

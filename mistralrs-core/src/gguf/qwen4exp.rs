@@ -582,7 +582,9 @@ mod tests {
         match binding {
             GgufTensorBinding::Tensor(name)
             | GgufTensorBinding::Mxfp4Blocks(name)
-            | GgufTensorBinding::Mxfp4Scales(name) => out.push(name),
+            | GgufTensorBinding::Mxfp4Scales(name)
+            | GgufTensorBinding::Nvfp4Codes(name)
+            | GgufTensorBinding::Nvfp4Scales(name) => out.push(name),
             GgufTensorBinding::Concat { inputs, .. }
             | GgufTensorBinding::Stack { inputs, .. }
             | GgufTensorBinding::Interleave { inputs, .. } => {

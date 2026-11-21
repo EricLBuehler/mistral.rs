@@ -144,7 +144,14 @@ pub(crate) fn required_tool_call_grammar(tools: &[Tool], prefix: &[&str]) -> Top
         ));
         schemas.push(call_schema(tool, index));
     }
-    grammar(format!("start: {}", branches.join(" | ")), schemas)
+    grammar(
+        format!(
+            "start: ({}) {}",
+            branches.join(" | "),
+            lark_literal(TURN_END)
+        ),
+        schemas,
+    )
 }
 
 // Name written between the last message header and its content marker.
@@ -221,6 +228,40 @@ pub(crate) fn strip_tool_calls(message: &str) -> String {
 mod tests {
     use super::*;
 
+    struct GreedyTokenizerEnv(toktrie::TokTrie);
+
+    impl toktrie::TokenizerEnv for GreedyTokenizerEnv {
+        fn tok_trie(&self) -> &toktrie::TokTrie {
+            &self.0
+        }
+
+        fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<toktrie::TokenId> {
+            self.0.greedy_tokenize(bytes)
+        }
+
+        fn tokenize_is_canonical(&self) -> bool {
+            false
+        }
+    }
+
+    fn inkling_token_trie() -> toktrie::TokTrie {
+        let mut tokens = (0_u8..=127).map(|byte| vec![byte]).collect::<Vec<_>>();
+        let eos = u32::try_from(tokens.len()).unwrap();
+        for token in [
+            "<|endoftext|>",
+            MESSAGE_START,
+            MESSAGE_END,
+            TURN_END,
+            TOOL_CALL_START,
+        ] {
+            let mut bytes = vec![toktrie::TokTrie::SPECIAL_TOKEN_MARKER];
+            bytes.extend_from_slice(token.as_bytes());
+            tokens.push(bytes);
+        }
+        let vocab_size = u32::try_from(tokens.len()).unwrap();
+        toktrie::TokTrie::from(&toktrie::TokRxInfo::new(vocab_size, eos), &tokens)
+    }
+
     fn tool(name: &str) -> Tool {
         serde_json::from_value(json!({
             "type": "function",
@@ -277,10 +318,42 @@ mod tests {
         assert!(
             lark.contains(r#""<|message_model|>" "beta" "<|content_invoke_tool_json|>" @call_1"#)
         );
+        assert!(lark.ends_with(r#""<|end_message|>") "<|content_model_end_sampling|>""#));
         let continued = InklingParser
             .tool_call_grammar(&tools, "<|message_model|>beta<|content_invoke_tool_json|>");
         assert_eq!(continued.grammars.len(), 2);
         let schema = continued.grammars[1].json_schema.as_ref().unwrap();
         assert_eq!(schema["properties"]["name"]["const"], "beta");
+    }
+
+    #[test]
+    fn required_grammar_stops_only_after_the_turn_end() {
+        let trie = inkling_token_trie();
+        let env: toktrie::TokEnv = std::sync::Arc::new(GreedyTokenizerEnv(trie.clone()));
+        let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        let mut grammar = InklingParser.required_tool_call_grammar(&[tool("alpha")]);
+        crate::tools::parsers::specialize_tool_call_grammar(&mut grammar, &trie);
+        let lark = grammar.grammars[0].lark_grammar.as_ref().unwrap();
+        assert!(lark.ends_with("<|end_message|>) <|content_model_end_sampling|>"));
+        let mut matcher =
+            crate::pipeline::llg::constraint_from_llg_grammar(&factory, grammar).unwrap();
+
+        let special = |token: &str| trie.get_special_token(token).unwrap();
+        let mut call = vec![special(MESSAGE_START)];
+        call.extend(trie.greedy_tokenize(b"alpha"));
+        call.push(special(TOOL_CALL_START));
+        call.extend(trie.greedy_tokenize(br#"{"name":"alpha","args":{}}"#));
+        call.push(special(MESSAGE_END));
+        for token in call {
+            matcher.consume_token(token).unwrap();
+        }
+        assert!(!matcher.is_stopped());
+        assert!(!matcher.is_accepting().unwrap());
+        let mask = matcher.compute_mask().unwrap();
+        assert_eq!(mask.num_set(), 1);
+        assert!(mask.is_allowed(special(TURN_END)));
+
+        matcher.consume_token(special(TURN_END)).unwrap();
+        assert!(matcher.is_stopped());
     }
 }

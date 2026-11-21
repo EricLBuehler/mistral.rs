@@ -30,6 +30,7 @@ use crate::{
 
 pub(crate) use config::{Config, PagedKvConfig};
 pub(crate) use inputs_processor::Inkling2Processor;
+pub(crate) use text::ATTENTION_CHUNK_ELEMS;
 
 const ENCODER_CACHE_ENTRIES: usize = 32;
 
@@ -252,6 +253,22 @@ impl MultimodalModel for Inkling2Model {
 
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         self.paged_config.clone()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn supports_cuda_decode_graphs(&self) -> bool {
+        self.text.supports_decode_graphs()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn supports_cuda_decode_graphs_for_args(
+        &self,
+        model_specific_args: &dyn std::any::Any,
+    ) -> bool {
+        self.supports_cuda_decode_graphs()
+            && model_specific_args
+                .downcast_ref::<Inkling2SpecificArgs>()
+                .is_some_and(|args| args.grids.is_empty())
     }
 
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn std::any::Any> {
