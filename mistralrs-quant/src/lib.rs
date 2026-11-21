@@ -273,10 +273,11 @@ pub use lora::{
     LoraExecutionArena, LoraExecutionArenaStats, LoraExpertDelta, LoraExpertExecution,
     LoraExpertInputMode, LoraExpertProjection, LoraExpertProjectionNames,
     LoraExpertProjectionWeights, LoraExpertSiteHandle, LoraExpertSiteSpec, LoraExpertWeights,
-    LoraGateUpOrder, LoraLayerRegistry, LoraLinearSpec, LoraRuntimeId, LoraSiteHandle, LoraSiteKey,
-    LoraSiteSlice, LoraSlotId, LoraTargetModules, LoraWeights, RoutedLoraAdapterWeight,
-    RoutedLoraInputMode, RoutedLoraMetadataLayout, RoutedLoraProjectionLayout, StaticLoraConfig,
-    ROUTED_LORA_BASE_SLOT, ROUTED_LORA_BLOCK_SIZE, ROUTED_LORA_MAX_RANK, ROUTED_LORA_WMMA_RANK_CAP,
+    LoraGateUpOrder, LoraLayerRegistry, LoraLinearSpec, LoraResidentSet, LoraRuntimeId,
+    LoraSiteHandle, LoraSiteKey, LoraSiteSlice, LoraSlotId, LoraTargetModules, LoraWeights,
+    RoutedLoraAdapterWeight, RoutedLoraInputMode, RoutedLoraMetadataLayout,
+    RoutedLoraProjectionLayout, StaticLoraConfig, LORA_BASE_SLOT, ROUTED_LORA_BLOCK_SIZE,
+    ROUTED_LORA_MAX_RANK, ROUTED_LORA_WMMA_RANK_CAP,
 };
 #[cfg(feature = "cuda")]
 pub use lora::{

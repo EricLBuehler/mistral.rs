@@ -467,6 +467,26 @@ impl LoraLayerRegistry {
             .collect()
     }
 
+    /// Distinct devices holding at least one linear or expert site.
+    pub fn site_devices(&self) -> Vec<Device> {
+        let state = self.state.lock().expect("LoRA layer registry poisoned");
+        let mut devices = Vec::<Device>::new();
+        let site_devices = state
+            .sites
+            .values()
+            .map(|site| site.device())
+            .chain(state.expert_sites.values().map(|site| site.device()));
+        for device in site_devices {
+            if !devices
+                .iter()
+                .any(|known| known.location() == device.location())
+            {
+                devices.push(device.clone());
+            }
+        }
+        devices
+    }
+
     fn canonical_site_key(&self, key: LoraSiteKey) -> LoraSiteKey {
         let key = self.aliased_site_key(key);
         if self.site_segment_renames.is_empty() {

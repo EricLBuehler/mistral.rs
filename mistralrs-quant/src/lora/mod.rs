@@ -17,10 +17,10 @@ pub use dynamic::{
     LoraExecutionArenaStats, LoraExpertDelta, LoraExpertExecution, LoraExpertInputMode,
     LoraExpertProjection, LoraExpertProjectionNames, LoraExpertProjectionWeights,
     LoraExpertSiteHandle, LoraExpertSiteSpec, LoraExpertWeights, LoraGateUpOrder,
-    LoraLayerRegistry, LoraLinearSpec, LoraRuntimeId, LoraSiteHandle, LoraSiteKey, LoraSiteSlice,
-    LoraSlotId, LoraWeights, RoutedLoraAdapterWeight, RoutedLoraInputMode,
-    RoutedLoraMetadataLayout, RoutedLoraProjectionLayout, ROUTED_LORA_BASE_SLOT,
-    ROUTED_LORA_BLOCK_SIZE, ROUTED_LORA_MAX_RANK, ROUTED_LORA_WMMA_RANK_CAP,
+    LoraLayerRegistry, LoraLinearSpec, LoraResidentSet, LoraRuntimeId, LoraSiteHandle, LoraSiteKey,
+    LoraSiteSlice, LoraSlotId, LoraWeights, RoutedLoraAdapterWeight, RoutedLoraInputMode,
+    RoutedLoraMetadataLayout, RoutedLoraProjectionLayout, LORA_BASE_SLOT, ROUTED_LORA_BLOCK_SIZE,
+    ROUTED_LORA_MAX_RANK, ROUTED_LORA_WMMA_RANK_CAP,
 };
 #[cfg(feature = "cuda")]
 pub use dynamic::{

@@ -1,8 +1,5 @@
 use std::sync::{Arc, OnceLock};
 
-#[cfg(feature = "cuda")]
-use std::sync::{Mutex, MutexGuard};
-
 use candle_core::{DType, Device, Result, Tensor};
 
 use crate::Shard;
@@ -325,21 +322,6 @@ pub struct LoraExpertWeights {
     gate: Option<LoraExpertProjectionWeights>,
     up: Option<LoraExpertProjectionWeights>,
     down: Option<LoraExpertProjectionWeights>,
-    #[cfg(feature = "cuda")]
-    cuda_table: Arc<ExpertCudaTableCache>,
-}
-
-#[cfg(feature = "cuda")]
-#[derive(Default)]
-struct ExpertCudaTableCache {
-    table: Mutex<Option<Arc<super::RoutedLoraCudaWeightTable>>>,
-}
-
-#[cfg(feature = "cuda")]
-impl std::fmt::Debug for ExpertCudaTableCache {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("ExpertCudaTableCache")
-    }
 }
 
 impl LoraExpertWeights {
@@ -368,8 +350,6 @@ impl LoraExpertWeights {
             gate,
             up,
             down,
-            #[cfg(feature = "cuda")]
-            cuda_table: Arc::new(ExpertCudaTableCache::default()),
         })
     }
 
@@ -410,16 +390,6 @@ impl LoraExpertWeights {
 
     pub fn down(&self) -> Option<&LoraExpertProjectionWeights> {
         self.down.as_ref()
-    }
-
-    #[cfg(feature = "cuda")]
-    pub(super) fn cuda_table(
-        &self,
-    ) -> MutexGuard<'_, Option<Arc<super::RoutedLoraCudaWeightTable>>> {
-        self.cuda_table
-            .table
-            .lock()
-            .expect("expert LoRA CUDA table cache poisoned")
     }
 }
 
@@ -729,6 +699,7 @@ pub fn add_expert_delta_reference(
         routed_weights,
         input_mode,
     } = delta;
+    super::execution::bail_if_capturing(input.device(), "host-routed expert LoRA rows")?;
     if execution.runtime_id() != site.runtime_id() {
         candle_core::bail!("expert LoRA site and execution belong to different runtimes");
     }
@@ -852,6 +823,7 @@ pub fn add_expert_delta_reference(
 }
 
 fn routed_row_indices(rows: &[usize], top_k: usize, device: &Device) -> Result<Tensor> {
+    super::execution::bail_if_capturing(device, "expert LoRA route indices")?;
     let mut indices = Vec::with_capacity(rows.len() * top_k);
     for row in rows {
         let start = row

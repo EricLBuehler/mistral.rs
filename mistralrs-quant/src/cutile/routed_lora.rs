@@ -591,6 +591,7 @@ pub enum CutileRoutedLoraUnsupported {
     IndexRange,
     AutotuneFailed,
     LaunchFailed,
+    CaptureUnprepared,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1115,6 +1116,16 @@ fn prepared_key(
     }
 }
 
+// Preparing a config launches into scratch and synchronizes, which a capture cannot record.
+fn capture_ready(
+    key: CutileRoutedLoraTuningKey,
+    addresses: KernelAddresses,
+    launch: CutileRoutedLoraLaunch,
+) -> bool {
+    let cached = config_cache().lock().unwrap().get(&key).copied();
+    cached.is_some_and(|config| prepared_config(prepared_key(key, addresses, launch), config))
+}
+
 fn scratch_output_offset(base: u64, output: u64) -> Option<usize> {
     let target = DivHint::from_ptr(output).divisor;
     (0..POINTER_HINT_MAX_BYTES / std::mem::size_of::<bf16>()).find(|offset| {
@@ -1546,6 +1557,11 @@ unsafe fn try_cutile_routed_lora_with_addresses(
     let key = tuning_key(dev, layout, launch, max_rank_stride, addresses);
     if let Some(failure) = failed_keys().lock().unwrap().get(&key).copied() {
         return cached_failure_result(failure);
+    }
+    if crate::cuda_memory::stream_capturing(dev) && !capture_ready(key, addresses, launch) {
+        return Ok(CutileRoutedLoraStatus::Unsupported(
+            CutileRoutedLoraUnsupported::CaptureUnprepared,
+        ));
     }
     let config = match autotune_config(dev, layout, key, addresses, launch) {
         Ok(config) => config,

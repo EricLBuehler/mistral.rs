@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -8,6 +9,17 @@ namespace mistralrs_dynamic_lora {
 constexpr int kWarpSize = 32;
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / kWarpSize;
+
+struct alignas(8) SlotDescriptor {
+  uint64_t a;
+  uint64_t b;
+  uint32_t rank;
+  float scale;
+};
+
+static_assert(sizeof(SlotDescriptor) == 24);
+static_assert(offsetof(SlotDescriptor, rank) == 16);
+static_assert(offsetof(SlotDescriptor, scale) == 20);
 
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
@@ -55,20 +67,30 @@ template <> struct PairOps<__nv_bfloat16> {
 };
 
 template <typename T>
-__global__ void shrink(const T *__restrict__ input, const T *__restrict__ a,
-                       const uint32_t *__restrict__ row_indices,
-                       T *__restrict__ hidden, int input_features, int rank) {
+__global__ void shrink(const T *__restrict__ input,
+                       const SlotDescriptor *__restrict__ table,
+                       const uint32_t *__restrict__ row_slots,
+                       T *__restrict__ hidden, int input_features, int max_rank,
+                       int num_slots) {
   const int block = static_cast<int>(blockIdx.x);
-  const int selected_row = block / rank;
-  const int rank_row = block - selected_row * rank;
-  const uint32_t input_row = row_indices[selected_row];
+  const int row = block / max_rank;
+  const int rank_row = block - row * max_rank;
+  const uint32_t slot = row_slots[row];
+  if (slot >= static_cast<uint32_t>(num_slots)) {
+    return;
+  }
+  const SlotDescriptor descriptor = table[slot];
+  if (rank_row >= static_cast<int>(descriptor.rank)) {
+    return;
+  }
   const int lane = threadIdx.x % kWarpSize;
   const int warp = threadIdx.x / kWarpSize;
   using Pair = typename PairOps<T>::Pair;
   const Pair *input_pairs = reinterpret_cast<const Pair *>(
-      input + static_cast<size_t>(input_row) * input_features);
+      input + static_cast<size_t>(row) * input_features);
   const Pair *a_pairs = reinterpret_cast<const Pair *>(
-      a + static_cast<size_t>(rank_row) * input_features);
+      reinterpret_cast<const T *>(descriptor.a) +
+      static_cast<size_t>(rank_row) * input_features);
 
   float sum = 0.0f;
   const int pair_count = input_features / 2;
@@ -86,41 +108,53 @@ __global__ void shrink(const T *__restrict__ input, const T *__restrict__ a,
     sum = lane < kWarps ? warp_sums[lane] : 0.0f;
     sum = warp_sum(sum);
     if (lane == 0) {
-      hidden[selected_row * rank + rank_row] = PairOps<T>::from_float(sum);
+      hidden[static_cast<size_t>(row) * max_rank + rank_row] =
+          PairOps<T>::from_float(sum);
     }
   }
 }
 
 template <typename T>
-__global__ void
-expand_add(const T *__restrict__ b, const uint32_t *__restrict__ row_indices,
-           const T *__restrict__ hidden, T *__restrict__ output,
-           int output_features, int rank, float scale, int output_blocks) {
-  const int selected_row = static_cast<int>(blockIdx.x) / output_blocks;
-  const int output_block =
-      static_cast<int>(blockIdx.x) - selected_row * output_blocks;
+__global__ void expand_add(const SlotDescriptor *__restrict__ table,
+                           const uint32_t *__restrict__ row_slots,
+                           const T *__restrict__ hidden, T *__restrict__ output,
+                           int output_features, int max_rank, int num_slots,
+                           int output_blocks) {
+  const int row = static_cast<int>(blockIdx.x) / output_blocks;
+  const int output_block = static_cast<int>(blockIdx.x) - row * output_blocks;
   const int warp = threadIdx.x / kWarpSize;
   const int lane = threadIdx.x % kWarpSize;
   const int output_col = output_block * kWarps + warp;
   if (output_col >= output_features) {
     return;
   }
+  const uint32_t slot = row_slots[row];
+  if (slot >= static_cast<uint32_t>(num_slots)) {
+    return;
+  }
+  const SlotDescriptor descriptor = table[slot];
+  const int rank = static_cast<int>(descriptor.rank);
+  if (rank == 0) {
+    return;
+  }
+  const T *b = reinterpret_cast<const T *>(descriptor.b);
+  const T *row_hidden = hidden + static_cast<size_t>(row) * max_rank;
 
   float sum = 0.0f;
   for (int rank_col = lane; rank_col < rank; rank_col += kWarpSize) {
     const size_t b_index = static_cast<size_t>(output_col) * rank + rank_col;
     sum += PairOps<T>::to_float(b[b_index]) *
-           PairOps<T>::to_float(hidden[selected_row * rank + rank_col]);
+           PairOps<T>::to_float(row_hidden[rank_col]);
   }
   sum = warp_sum(sum);
   if (lane == 0) {
-    const uint32_t output_row = row_indices[selected_row];
     const size_t output_index =
-        static_cast<size_t>(output_row) * output_features + output_col;
+        static_cast<size_t>(row) * output_features + output_col;
     const float base = PairOps<T>::to_float(output[output_index]);
     T delta = PairOps<T>::from_float(sum);
-    if (scale != 1.0f) {
-      delta = PairOps<T>::from_float(PairOps<T>::to_float(delta) * scale);
+    if (descriptor.scale != 1.0f) {
+      delta =
+          PairOps<T>::from_float(PairOps<T>::to_float(delta) * descriptor.scale);
     }
     output[output_index] =
         PairOps<T>::from_float(base + PairOps<T>::to_float(delta));
@@ -128,18 +162,18 @@ expand_add(const T *__restrict__ b, const uint32_t *__restrict__ row_indices,
 }
 
 template <typename T>
-int launch(const T *input, const T *a, const T *b, const uint32_t *row_indices,
-           T *hidden, T *output, int input_features, int output_features,
-           int rank, int active_rows, float scale, cudaStream_t stream) {
-  if (input_features <= 0 || output_features <= 0 || rank <= 0 ||
-      active_rows <= 0) {
+int launch(const T *input, const SlotDescriptor *table,
+           const uint32_t *row_slots, T *hidden, T *output, int rows,
+           int num_slots, int input_features, int output_features, int max_rank,
+           cudaStream_t stream) {
+  if (rows <= 0 || num_slots <= 0 || input_features <= 0 ||
+      output_features <= 0 || max_rank <= 0) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
 
-  const unsigned int shrink_blocks =
-      static_cast<unsigned int>(active_rows * rank);
+  const unsigned int shrink_blocks = static_cast<unsigned int>(rows * max_rank);
   shrink<T><<<shrink_blocks, kThreads, 0, stream>>>(
-      input, a, row_indices, hidden, input_features, rank);
+      input, table, row_slots, hidden, input_features, max_rank, num_slots);
   cudaError_t status = cudaGetLastError();
   if (status != cudaSuccess) {
     return static_cast<int>(status);
@@ -147,34 +181,35 @@ int launch(const T *input, const T *a, const T *b, const uint32_t *row_indices,
 
   const int output_blocks = 1 + (output_features - 1) / kWarps;
   const unsigned int expand_blocks =
-      static_cast<unsigned int>(active_rows * output_blocks);
+      static_cast<unsigned int>(rows * output_blocks);
   expand_add<T><<<expand_blocks, kThreads, 0, stream>>>(
-      b, row_indices, hidden, output, output_features, rank, scale,
+      table, row_slots, hidden, output, output_features, max_rank, num_slots,
       output_blocks);
   return static_cast<int>(cudaGetLastError());
 }
 
 } // namespace mistralrs_dynamic_lora
 
-extern "C" int launch_dynamic_lora_f16(const __half *input, const __half *a,
-                                       const __half *b,
-                                       const uint32_t *row_indices,
-                                       __half *hidden, __half *output,
-                                       int input_features, int output_features,
-                                       int rank, int active_rows, float scale,
-                                       cudaStream_t stream) {
-  return mistralrs_dynamic_lora::launch(input, a, b, row_indices, hidden,
-                                        output, input_features, output_features,
-                                        rank, active_rows, scale, stream);
+extern "C" int
+launch_dynamic_lora_f16(const __half *input,
+                        const mistralrs_dynamic_lora::SlotDescriptor *table,
+                        const uint32_t *row_slots, __half *hidden,
+                        __half *output, int rows, int num_slots,
+                        int input_features, int output_features, int max_rank,
+                        cudaStream_t stream) {
+  return mistralrs_dynamic_lora::launch(input, table, row_slots, hidden, output,
+                                        rows, num_slots, input_features,
+                                        output_features, max_rank, stream);
 }
 
 extern "C" int
-launch_dynamic_lora_bf16(const __nv_bfloat16 *input, const __nv_bfloat16 *a,
-                         const __nv_bfloat16 *b, const uint32_t *row_indices,
-                         __nv_bfloat16 *hidden, __nv_bfloat16 *output,
-                         int input_features, int output_features, int rank,
-                         int active_rows, float scale, cudaStream_t stream) {
-  return mistralrs_dynamic_lora::launch(input, a, b, row_indices, hidden,
-                                        output, input_features, output_features,
-                                        rank, active_rows, scale, stream);
+launch_dynamic_lora_bf16(const __nv_bfloat16 *input,
+                         const mistralrs_dynamic_lora::SlotDescriptor *table,
+                         const uint32_t *row_slots, __nv_bfloat16 *hidden,
+                         __nv_bfloat16 *output, int rows, int num_slots,
+                         int input_features, int output_features, int max_rank,
+                         cudaStream_t stream) {
+  return mistralrs_dynamic_lora::launch(input, table, row_slots, hidden, output,
+                                        rows, num_slots, input_features,
+                                        output_features, max_rank, stream);
 }

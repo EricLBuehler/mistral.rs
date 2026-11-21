@@ -88,6 +88,8 @@ pub(crate) struct CudaGraphDecodeStep {
     pub(crate) position_ids: Vec<usize>,
     pub(crate) metadata: PagedAttentionInputMetadata,
     pub(crate) state_indices: Option<Vec<u32>>,
+    // One resident adapter slot per row and query token; pad rows run the base model.
+    pub(crate) lora_slots: Option<Vec<u32>>,
     pub(crate) real_batch: usize,
 }
 
@@ -99,6 +101,7 @@ pub(crate) struct CudaGraphDecodeStepInputs<'a> {
     pub(crate) metadata: &'a PagedAttentionInputMetadata,
     pub(crate) state_indices: Option<&'a [u32]>,
     pub(crate) pad_slot: Option<u32>,
+    pub(crate) lora_slots: Option<&'a [u32]>,
 }
 
 impl CudaGraphDecodeStep {
@@ -116,8 +119,14 @@ impl CudaGraphDecodeStep {
             metadata,
             state_indices,
             pad_slot,
+            lora_slots,
         } = inputs;
-        let real_batch = input_ids.dim(0)?;
+        let (real_batch, q_len) = input_ids.dims2()?;
+        let lora_slots = lora_slots.map(|slots| {
+            let mut padded = slots.to_vec();
+            padded.resize(batch * q_len, mistralrs_quant::LORA_BASE_SLOT);
+            padded
+        });
         if real_batch == batch {
             return Ok(Some(Self {
                 input_ids: input_ids.clone(),
@@ -126,6 +135,7 @@ impl CudaGraphDecodeStep {
                 position_ids: position_ids.to_vec(),
                 metadata: metadata.clone(),
                 state_indices: state_indices.map(<[u32]>::to_vec),
+                lora_slots,
                 real_batch,
             }));
         }
@@ -142,7 +152,6 @@ impl CudaGraphDecodeStep {
             (None, _) => None,
         };
         let pad = batch - real_batch;
-        let (_, q_len) = input_ids.dims2()?;
         let input_ids = if input_ids.dtype() == DType::U32 && input_ids.device().is_cuda() {
             crate::cuda::input_packing::pad_decode_input(input_ids, batch)?
         } else {
@@ -170,6 +179,7 @@ impl CudaGraphDecodeStep {
             position_ids,
             metadata,
             state_indices,
+            lora_slots,
             real_batch,
         }))
     }
@@ -305,6 +315,7 @@ impl CudaGraphDecodeStep {
             position_ids,
             metadata,
             state_indices: self.state_indices.clone(),
+            lora_slots: self.lora_slots.clone(),
             real_batch: self.real_batch,
         }))
     }
@@ -384,6 +395,7 @@ impl CudaGraphPrecaptureInputs {
             metadata: &self.metadata,
             state_indices,
             pad_slot,
+            lora_slots: None,
         }
     }
 }
@@ -433,6 +445,48 @@ fn copy_state_indices(
         host_staging.copy_from_u32_slice("state_indices", *location, host, var)?;
     }
     Ok(())
+}
+
+/// Row slot buffers a captured LoRA forward reads and the execution pinning what its kernels address.
+pub(crate) struct CudaGraphLoraBinding {
+    row_slots: CudaGraphVarMap,
+    execution: Arc<mistralrs_quant::LoraExecution>,
+}
+
+impl CudaGraphLoraBinding {
+    /// Fresh `Var` buffers holding `row_slots`, one per device with adaptable sites.
+    pub(crate) fn new(
+        devices: &[Device],
+        row_slots: &[u32],
+        execution: impl FnOnce(Vec<(DeviceLocation, Tensor)>) -> Arc<mistralrs_quant::LoraExecution>,
+    ) -> candle_core::Result<Self> {
+        let mut vars = CudaGraphVarMap::new();
+        let mut tensors = Vec::with_capacity(devices.len());
+        for device in devices {
+            let var = Var::from_tensor(&Tensor::from_slice(row_slots, row_slots.len(), device)?)?;
+            tensors.push((device.location(), var.as_detached_tensor()));
+            vars.insert(device.location(), var);
+        }
+        Ok(Self {
+            row_slots: vars,
+            execution: execution(tensors),
+        })
+    }
+
+    pub(crate) fn execution(&self) -> &Arc<mistralrs_quant::LoraExecution> {
+        &self.execution
+    }
+
+    fn stage(
+        &self,
+        host: &[u32],
+        host_staging: &mut CudaGraphHostStaging,
+    ) -> candle_core::Result<()> {
+        for (location, var) in &self.row_slots {
+            host_staging.copy_from_u32_slice("lora_slots", *location, host, var)?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct CudaGraphHandle {
@@ -524,6 +578,37 @@ pub(crate) struct CudaDecodeGraphKey {
     full_max_context_len: Option<usize>,
     tensors: Vec<CudaGraphTensorKey>,
     decode_rows: Option<DecodePagedRowsGraphKey>,
+    adapters: CudaGraphAdapterFlavor,
+}
+
+/// Whether a graph captured the base model or the slot-indexed LoRA kernels of one resident epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CudaGraphAdapterFlavor {
+    #[default]
+    Base,
+    Lora {
+        epoch: u64,
+    },
+}
+
+impl CudaGraphAdapterFlavor {
+    fn stale_at(self, current_epoch: u64) -> bool {
+        matches!(self, Self::Lora { epoch } if epoch != current_epoch)
+    }
+
+    const fn replay_reason(self) -> CudaGraphDispatchReason {
+        match self {
+            Self::Base => CudaGraphDispatchReason::CacheHit,
+            Self::Lora { .. } => CudaGraphDispatchReason::AdapterCacheHit,
+        }
+    }
+
+    pub(crate) const fn population_reason(self) -> CudaGraphDispatchReason {
+        match self {
+            Self::Base => CudaGraphDispatchReason::CachePopulation,
+            Self::Lora { .. } => CudaGraphDispatchReason::AdapterCachePopulation,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -552,10 +637,20 @@ pub(crate) struct CudaDecodeGraphCaptureCtx<'a> {
     pub(crate) activation_dtype: DType,
     pub(crate) warmup_logits: &'a Tensor,
     pub(crate) state_indices: Option<CudaGraphVarMap>,
+    pub(crate) lora: Option<CudaGraphLoraBinding>,
     pub(crate) real_batch: usize,
 }
 
 impl CudaDecodeGraphKey {
+    pub(crate) fn with_adapters(mut self, adapters: CudaGraphAdapterFlavor) -> Self {
+        self.adapters = adapters;
+        self
+    }
+
+    pub(crate) fn adapters(&self) -> CudaGraphAdapterFlavor {
+        self.adapters
+    }
+
     fn has_same_spec_state_shape(&self, other: &Self) -> bool {
         self.device == other.device
             && self.input_shape == other.input_shape
@@ -628,6 +723,7 @@ impl CudaDecodeGraphKey {
             full_max_context_len,
             tensors,
             decode_rows,
+            adapters: CudaGraphAdapterFlavor::Base,
         })
     }
 }
@@ -743,6 +839,7 @@ pub(crate) struct CudaDecodeGraphEntry {
     input_ids: Var,
     metadata_buffers: CudaDecodeGraphMetadataBuffers,
     state_indices: Option<CudaGraphVarMap>,
+    lora: Option<CudaGraphLoraBinding>,
     _metadata: PagedAttentionInputMetadata,
     logits: Tensor,
     // Proposer-facing graph outputs refreshed by replay.
@@ -794,7 +891,8 @@ impl CudaDecodeGraphLaunch {
                 .expect("continuation must retain decode rows")
                 .block_size,
             self.key.recurrent_batch_kind,
-        )?;
+        )?
+        .with_adapters(self.key.adapters);
         Ok((key == self.key).then_some(continuation))
     }
 
@@ -887,6 +985,7 @@ impl CudaDecodeGraphEntry {
             input_ids,
             metadata_buffers,
             state_indices,
+            lora,
             _metadata,
             logits,
             spec_state,
@@ -919,6 +1018,7 @@ impl CudaDecodeGraphEntry {
             "state indices",
             &mut release_result,
         );
+        drop_cuda_graph_entry_resource(lora, &stream, "LoRA row slots", &mut release_result);
         drop_cuda_graph_entry_resource(
             metadata_buffers,
             &stream,
@@ -990,6 +1090,8 @@ pub(crate) struct CudaDecodeGraphState {
     suspended: bool,
     eager_retry_blocked: bool,
     recurrent_storage_generation: Option<u64>,
+    adapter_epoch: Option<u64>,
+    lora_capture_blocked: bool,
 }
 
 impl Default for CudaDecodeGraphState {
@@ -1002,6 +1104,8 @@ impl Default for CudaDecodeGraphState {
             suspended: false,
             eager_retry_blocked: false,
             recurrent_storage_generation: None,
+            adapter_epoch: None,
+            lora_capture_blocked: false,
         }
     }
 }
@@ -1062,6 +1166,43 @@ impl CudaDecodeGraphState {
         if previous.is_some_and(|previous| previous != generation) {
             self.clear();
         }
+    }
+
+    /// Drops LoRA graphs of other resident epochs: their slot tables no longer describe the adapters.
+    pub(crate) fn observe_adapter_epoch(&mut self, epoch: u64) {
+        if self.adapter_epoch.replace(epoch) == Some(epoch) {
+            return;
+        }
+        self.lora_capture_blocked = false;
+        self.release_lora_entries(|adapters| adapters.stale_at(epoch));
+    }
+
+    /// Keeps the resident epoch's adapter steps eager after a LoRA capture failed closed.
+    pub(crate) fn block_lora_capture(&mut self) {
+        self.lora_capture_blocked = true;
+        self.release_lora_entries(|adapters| adapters != CudaGraphAdapterFlavor::Base);
+    }
+
+    pub(crate) fn lora_capture_blocked(&self) -> bool {
+        self.lora_capture_blocked
+    }
+
+    fn release_lora_entries(&mut self, stale: impl Fn(CudaGraphAdapterFlavor) -> bool) {
+        let (released, retained): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|entry| stale(entry.key.adapters));
+        self.entries = retained;
+        if released.is_empty() {
+            return;
+        }
+        let evicted = released.len();
+        record_cuda_graph_resident_entries(CudaGraphComponent::Target, self.entries.len());
+        release_cuda_graph_entries(released);
+        record_cuda_graph_evictions(
+            CudaGraphComponent::Target,
+            CudaGraphEvictionReason::AdapterEpoch,
+            evicted,
+        );
     }
 
     pub(crate) fn suspend(&mut self) {
@@ -1125,9 +1266,17 @@ impl CudaDecodeGraphState {
             let (_, seq_len) = step.input_ids.dims2()?;
             let metadata_buffers = &mut entry.metadata_buffers;
             let state_indices = &entry.state_indices;
+            let lora = &entry.lora;
             entry
                 .host_staging
                 .update(|host_staging| {
+                    match (lora, &step.lora_slots) {
+                        (Some(lora), Some(host)) => lora.stage(host, host_staging)?,
+                        (None, None) => {}
+                        _ => candle_core::bail!(
+                            "LoRA row slots changed optional state during CUDA graph replay"
+                        ),
+                    }
                     metadata_buffers.copy_from(
                         &step.metadata,
                         &step.position_ids,
@@ -1208,7 +1357,7 @@ impl CudaDecodeGraphState {
                     record_cuda_graph_dispatch(
                         CudaGraphComponent::Target,
                         CudaGraphDispatchMode::Replay,
-                        CudaGraphDispatchReason::CacheHit,
+                        key.adapters.replay_reason(),
                     );
                     Ok(Some(replay))
                 }
@@ -1228,7 +1377,7 @@ impl CudaDecodeGraphState {
         record_cuda_graph_dispatch(
             CudaGraphComponent::Target,
             CudaGraphDispatchMode::Replay,
-            CudaGraphDispatchReason::CacheHit,
+            key.adapters.replay_reason(),
         );
         Ok(Some(replay))
     }
@@ -1383,6 +1532,7 @@ where
         activation_dtype,
         warmup_logits,
         state_indices,
+        lora,
         real_batch,
     } = ctx;
     let materialized_metadata = metadata
@@ -1479,6 +1629,7 @@ where
         input_ids,
         metadata_buffers,
         state_indices,
+        lora,
         _metadata: metadata,
         logits,
         spec_state: None,

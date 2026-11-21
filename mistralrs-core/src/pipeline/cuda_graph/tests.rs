@@ -427,6 +427,27 @@ fn decode_row_graph_key_is_independent_of_materialization() {
         CudaDecodeGraphKey::new(&input_ids, &next_bucket, 32, RecurrentBatchKind::Decode).unwrap();
     assert_ne!(staged_key, next_bucket_key);
     assert!(staged_key.has_same_spec_state_shape(&next_bucket_key));
+
+    let lora_key = staged_key
+        .clone()
+        .with_adapters(CudaGraphAdapterFlavor::Lora { epoch: 3 });
+    let next_epoch_key = staged_key
+        .clone()
+        .with_adapters(CudaGraphAdapterFlavor::Lora { epoch: 4 });
+    assert_eq!(staged_key.adapters(), CudaGraphAdapterFlavor::Base);
+    assert_ne!(staged_key, lora_key);
+    assert_ne!(lora_key, next_epoch_key);
+    assert!(!CudaGraphAdapterFlavor::Base.stale_at(4));
+    assert!(lora_key.adapters().stale_at(4));
+    assert!(!next_epoch_key.adapters().stale_at(4));
+    assert_eq!(
+        lora_key.adapters().replay_reason(),
+        CudaGraphDispatchReason::AdapterCacheHit
+    );
+    assert_eq!(
+        staged_key.adapters().population_reason(),
+        CudaGraphDispatchReason::CachePopulation
+    );
 }
 
 const DECODE_CONTEXT_TEST_PAGE_SIZE: usize = 32;
@@ -1301,11 +1322,13 @@ fn one_token_continuation_advances_host_decode_state() -> anyhow::Result<()> {
         position_ids: vec![43, 43],
         metadata: rows.build_graph_staged()?,
         state_indices: Some(vec![2, 5]),
+        lora_slots: Some(vec![6, mistralrs_quant::LORA_BASE_SLOT]),
         real_batch: 1,
     };
     let continuation = step
         .one_token_continuation(step.input_ids.clone())?
         .expect("next allocated block should permit one token");
+    assert_eq!(continuation.lora_slots, step.lora_slots);
     let rows = continuation.metadata.decode_rows.as_ref().unwrap();
     assert_eq!(rows.slot_mappings, vec![vec![68], vec![_PAD_SLOT_ID]]);
     assert_eq!(
@@ -1344,6 +1367,7 @@ fn one_token_continuation_requires_an_allocated_boundary_slot() -> anyhow::Resul
         position_ids: vec![4],
         metadata: rows.build_graph_staged()?,
         state_indices: None,
+        lora_slots: None,
         real_batch: 1,
     };
     assert!(step
@@ -1386,6 +1410,7 @@ fn resident_replay_skips_the_host_input_update() -> anyhow::Result<()> {
             activation_dtype: DType::F32,
             warmup_logits: &warmup_logits,
             state_indices: None,
+            lora: None,
             real_batch: 1,
         },
         |input_ids, _| input_ids.to_dtype(DType::F32),
@@ -1401,6 +1426,7 @@ fn resident_replay_skips_the_host_input_update() -> anyhow::Result<()> {
             position_ids: vec![1],
             metadata: metadata.clone(),
             state_indices: None,
+            lora_slots: None,
             real_batch: 1,
         })
     };
@@ -1441,5 +1467,102 @@ fn resident_replay_skips_the_host_input_update() -> anyhow::Result<()> {
         .graph_stream()
         .synchronize()?;
     assert_eq!(lookahead.logits.to_vec2::<f32>()?, vec![vec![7.0]]);
+    Ok(())
+}
+
+#[test]
+fn lora_replay_restages_row_slots_and_follows_the_resident_epoch() -> anyhow::Result<()> {
+    const CAPTURED_SLOT: u32 = 5;
+    const REPLAYED_SLOT: u32 = 9;
+    const CAPTURE_EPOCH: u64 = 3;
+    let device = Device::new_cuda(0)?;
+    let metadata = Arc::new(DecodePagedRows {
+        slot_mappings: vec![vec![0]],
+        block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![vec![0]], 1),
+        context_lens: vec![1],
+        full_context_lens: vec![1],
+        query_len: 1,
+        block_size: 32,
+        use_standard_metadata: false,
+        max_paged_context_len: 32,
+        sliding_window: None,
+        decode_window: 1,
+        devices: vec![device.clone()],
+        num_kv_heads: 1,
+    })
+    .build_materialized()?;
+    let initial_ids = Tensor::from_vec(vec![1u32], (1, 1), &device)?;
+    let base_key =
+        CudaDecodeGraphKey::new(&initial_ids, &metadata, 32, RecurrentBatchKind::Decode)?;
+    let key = base_key
+        .clone()
+        .with_adapters(CudaGraphAdapterFlavor::Lora {
+            epoch: CAPTURE_EPOCH,
+        });
+    let mut staged = None;
+    let lora = CudaGraphLoraBinding::new(
+        std::slice::from_ref(&device),
+        &[CAPTURED_SLOT],
+        |mut buffers| {
+            staged = buffers.pop().map(|(_, buffer)| buffer);
+            Arc::new(mistralrs_quant::LoraExecution::new(
+                mistralrs_quant::LoraLayerRegistry::new().runtime_id(),
+                vec![Some(CAPTURED_SLOT)],
+            ))
+        },
+    )?;
+    let staged = staged.expect("one staged row slot buffer");
+    let forward = |input_ids: &Tensor| {
+        input_ids
+            .to_dtype(DType::F32)?
+            .broadcast_add(&staged.to_dtype(DType::F32)?)
+    };
+    let warmup_logits = forward(&initial_ids)?;
+    let entry = capture_cuda_decode_graph(
+        CudaDecodeGraphCaptureCtx {
+            key: key.clone(),
+            input_ids: &initial_ids,
+            seqlen_offsets: &[0],
+            position_ids: &[1],
+            block_size: 32,
+            kv_cache: &[],
+            metadata: &metadata,
+            model_metadata: None,
+            activation_dtype: DType::F32,
+            warmup_logits: &warmup_logits,
+            state_indices: None,
+            lora: Some(lora),
+            real_batch: 1,
+        },
+        |input_ids, _| forward(input_ids),
+    )?;
+    let mut state = CudaDecodeGraphState::default();
+    state.observe_adapter_epoch(CAPTURE_EPOCH);
+    state.insert(entry);
+
+    let step = CudaGraphDecodeStep {
+        input_ids: Tensor::from_vec(vec![7u32], (1, 1), &device)?,
+        seqlen_offsets: vec![0],
+        context_lens: vec![(0, 1)],
+        position_ids: vec![1],
+        metadata: metadata.clone(),
+        state_indices: None,
+        lora_slots: Some(vec![REPLAYED_SLOT]),
+        real_batch: 1,
+    };
+    assert!(state
+        .replay(&base_key, &step, CudaDecodeGraphReplayInput::Host)?
+        .is_none());
+    let replay = state
+        .replay(&key, &step, CudaDecodeGraphReplayInput::Host)?
+        .expect("captured LoRA graph missing");
+    device.synchronize()?;
+    assert_eq!(replay.logits.to_vec2::<f32>()?, vec![vec![16.0]]);
+    drop(replay);
+
+    state.observe_adapter_epoch(CAPTURE_EPOCH);
+    assert!(state.contains(&key));
+    state.observe_adapter_epoch(CAPTURE_EPOCH + 1);
+    assert!(!state.contains(&key));
     Ok(())
 }

@@ -2,7 +2,6 @@
 use candle_core::DType;
 use candle_core::Result;
 
-pub const ROUTED_LORA_BASE_SLOT: u32 = u32::MAX;
 pub const ROUTED_LORA_BLOCK_SIZE: usize = 16;
 pub const ROUTED_LORA_MAX_RANK: usize = 512;
 pub const ROUTED_LORA_WMMA_RANK_CAP: usize = 128;

@@ -971,7 +971,7 @@ fn persistent_arena_reuses_allocations_and_reconfigures_mapping() -> Result<()> 
     let first_stats = arena.cuda_stats();
     assert_eq!(first_stats.cached_routing_resources, 1);
     assert_eq!(first_stats.weight_table_uploads, 1);
-    assert_eq!(first_stats.token_slot_uploads, 1);
+    assert_eq!(first_stats.row_slot_uploads, 1);
     assert_eq!(first_stats.metadata_builds, 1);
 
     let second_rows = (0..num_tokens)
@@ -985,19 +985,21 @@ fn persistent_arena_reuses_allocations_and_reconfigures_mapping() -> Result<()> 
     check_gate_up_execution(second, &site, &input, &base, &topk_ids, 0.08)?;
     let second_stats = arena.cuda_stats();
     assert_eq!(second_stats.weight_table_uploads, 1);
-    assert_eq!(second_stats.token_slot_uploads, 2);
+    assert_eq!(second_stats.row_slot_uploads, 2);
     assert_eq!(second_stats.metadata_builds, 2);
 
     let replacement_three = Arc::new(make_adapter(101, false)?);
     let replacement_seven = Arc::new(make_adapter(131, false)?);
+    for slot in [3, 7] {
+        let released = arena.resident().adapter(slot).cloned().unwrap();
+        arena.release_adapter(slot, &released);
+    }
     let third = make_execution(second_rows, replacement_three, replacement_seven)?;
     check_gate_up_execution(third, &site, &input, &base, &topk_ids, 0.08)?;
     let third_stats = arena.cuda_stats();
-    assert_eq!(third_stats.cached_routing_resources, 1);
-    assert_eq!(third_stats.cached_weight_tables, 2);
-    assert_eq!(third_stats.weight_table_uploads, 2);
-    assert_eq!(third_stats.token_slot_uploads, 2);
-    assert_eq!(third_stats.metadata_builds, 3);
+    assert_eq!(third_stats.cached_weight_tables, 1);
+    assert_eq!(third_stats.weight_table_uploads, 1);
+    assert_eq!(third_stats.row_slot_uploads, 2);
     Ok(())
 }
 
