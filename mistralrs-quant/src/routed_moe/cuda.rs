@@ -1,6 +1,8 @@
 use candle_core::{DType, Device, Result, Tensor, D};
 
-use super::{Execution, RoutedExperts, RoutedPackedExperts, GROUPED_PREFILL_MIN_TOKENS};
+use super::{
+    Execution, PackedActivation, RoutedExperts, RoutedPackedExperts, GROUPED_PREFILL_MIN_TOKENS,
+};
 use crate::{GluActivationType, LoraExpertInputMode, LoraExpertProjection};
 
 const GROUPED_MMQ_MIN_REUSE: f64 = 1.25;
@@ -558,7 +560,7 @@ impl RoutedPackedExperts<'_> {
         &self,
         xs: &Tensor,
         indices: &Tensor,
-        activate: &dyn Fn(&Tensor) -> Result<Tensor>,
+        activate: PackedActivation<'_>,
     ) -> Result<Option<Tensor>> {
         let Device::Cuda(dev) = xs.device() else {
             return Ok(None);
@@ -613,7 +615,8 @@ impl RoutedPackedExperts<'_> {
             self.num_experts,
             dev,
         )?;
-        let activated = activate(&packed.to_dtype(xs.dtype())?)?;
+        let activated = self.activate(xs, packed.to_dtype(xs.dtype())?, indices, activate)?;
+        let activated = activated.reshape((routes, activated.dim(D::Minus1)?))?;
         let output = crate::grouped_moe_mmq(
             &down,
             &activated,
@@ -626,6 +629,7 @@ impl RoutedPackedExperts<'_> {
             dev,
         )?;
         let hidden = output.dim(D::Minus1)?;
-        Ok(Some(output.reshape((tokens, topk, hidden))?))
+        self.add_down_delta(&activated, output.reshape((tokens, topk, hidden))?, indices)
+            .map(Some)
     }
 }

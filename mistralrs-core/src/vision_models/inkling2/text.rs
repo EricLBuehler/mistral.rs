@@ -8,8 +8,9 @@ use std::{
 use candle_core::{DType, Device, Result, Tensor, D};
 use candle_nn::Linear;
 use mistralrs_quant::{
-    routed_moe::RoutedPackedExperts, GateUpLayout, Nvfp4ActivationMode, Nvfp4LayerParts,
-    QuantMethod, QuantMethodConfig, Shard, ShardedVarBuilder, UnquantLinear,
+    routed_moe::RoutedPackedExperts, GateUpLayout, LoraExpertExecution, LoraExpertProjectionNames,
+    LoraExpertSiteHandle, LoraExpertSiteSpec, LoraGateUpOrder, LoraSiteKey, Nvfp4ActivationMode,
+    Nvfp4LayerParts, QuantMethod, QuantMethodConfig, Shard, ShardedVarBuilder, UnquantLinear,
 };
 
 use super::config::{LayerVisit, TextConfig};
@@ -37,6 +38,8 @@ const ROUTER_NORM_MIN: f32 = 1e-20;
 const NVFP4_VALUES_PER_BYTE: usize = 2;
 const NVFP4_GROUP: usize = 16;
 const MXFP8_GROUP: usize = 32;
+// Per-expert adapter module names (gate, up, down) for adapters that address experts individually.
+const EXPERT_LORA_MODULES: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 // Transient attention logits per query chunk, in f32 elements.
 pub(crate) const ATTENTION_CHUNK_ELEMS: usize = 1 << 28;
 // Queries per fused attention launch in windowed layers; larger chunks compute more masked keys.
@@ -383,6 +386,7 @@ struct Experts {
     layout: GateUpLayout,
     gate_softcap: f32,
     up_softcap: f32,
+    lora_site: Option<Arc<LoraExpertSiteHandle>>,
 }
 
 // One stacked expert projection: its packed checkpoint tensor and its name as a plain linear.
@@ -496,6 +500,40 @@ impl Experts {
     fn new(cfg: &TextConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let (experts, hidden, intermediate) =
             (cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size);
+        let layout = if cfg.expert_gate_up_split {
+            GateUpLayout::Split
+        } else {
+            GateUpLayout::Interleaved
+        };
+        let lora_site = vb
+            .lora_registry()
+            .map(|registry| {
+                let spec = LoraExpertSiteSpec::new(
+                    experts,
+                    hidden,
+                    intermediate,
+                    LoraExpertProjectionNames::new(
+                        EXPERT_LORA_MODULES[0],
+                        EXPERT_LORA_MODULES[1],
+                        EXPERT_LORA_MODULES[2],
+                    ),
+                    Shard::default(),
+                    Shard::default(),
+                )?
+                .with_gate_up_order(match layout {
+                    GateUpLayout::Split => LoraGateUpOrder::Concatenated,
+                    GateUpLayout::Interleaved => LoraGateUpOrder::Interleaved,
+                })
+                // transformers de-interleaves w13_weight into gate_up_proj, so adapters see all gates first.
+                .with_adapter_gate_up_order(LoraGateUpOrder::Concatenated);
+                registry.register_expert(
+                    LoraSiteKey::new(vb.prefix()),
+                    spec,
+                    vb.dtype(),
+                    vb.device().clone(),
+                )
+            })
+            .transpose()?;
         Ok(Self {
             gate_up: load_expert_projection(
                 &vb,
@@ -517,29 +555,32 @@ impl Experts {
                 },
                 experts,
             )?,
-            layout: if cfg.expert_gate_up_split {
-                GateUpLayout::Split
-            } else {
-                GateUpLayout::Interleaved
-            },
+            layout,
             num_experts: experts,
             gate_softcap: cfg.mlp_gate_softcap as f32,
             up_softcap: cfg.mlp_up_softcap as f32,
+            lora_site,
         })
-    }
-
-    fn activate(&self, gate_up: &Tensor) -> Result<Tensor> {
-        mistralrs_quant::softcap_swiglu(gate_up, self.gate_softcap, self.up_softcap, self.layout)
     }
 
     // xs: [tokens, hidden]; returns the weighted expert sum in f32.
     fn forward(&self, xs: &Tensor, weights: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        let lora = self
+            .lora_site
+            .as_ref()
+            .map(LoraExpertExecution::current)
+            .transpose()?
+            .flatten();
         let out = RoutedPackedExperts {
             gate_up: self.gate_up.as_ref(),
             down: self.down.as_ref(),
             num_experts: self.num_experts,
+            layout: self.layout,
+            lora: lora.as_ref(),
         }
-        .forward(xs, ids, &|gate_up| self.activate(gate_up))?
+        .forward(xs, ids, &|gate_up, layout| {
+            mistralrs_quant::softcap_swiglu(gate_up, self.gate_softcap, self.up_softcap, layout)
+        })?
         .to_dtype(DType::F32)?;
         out.broadcast_mul(&weights.unsqueeze(D::Minus1)?)?.sum(1)
     }
@@ -2093,6 +2134,222 @@ mod tests {
                     .unwrap();
                 assert!(max_abs_diff(&next, &full.narrow(1, keep, 1).unwrap()) < TOLERANCE);
             }
+        }
+    }
+
+    const EXPERTS: usize = 3;
+    const MID: usize = 3;
+    const TOPK: usize = 2;
+    const LORA_RANK: usize = 2;
+    const LORA_ALPHA: f64 = 4.0;
+    const LORA_SCALE: f64 = 2.0;
+    const LORA_TOLERANCE: f32 = 1e-3;
+    const LORA_SLOT: mistralrs_quant::LoraSlotId = 1;
+    const EXPERTS_PATH: [&str; 6] = ["model", "llm", "layers", "0", "mlp", "experts"];
+    const ADAPTER_EXPERTS: &str = "base_model.model.model.language_model.layers.0.mlp.experts";
+    const ARCHITECTURE: &str = r#"{"architectures":["Inkling2ForConditionalGeneration"]}"#;
+
+    struct ExpertLoraCase {
+        experts: Experts,
+        execution: Arc<mistralrs_quant::LoraExecution>,
+        // transformers layout, merged with the adapter the way PEFT merges it
+        merged_gate_up: Tensor,
+        merged_down: Tensor,
+    }
+
+    // PEFT ParamWrapper keeps A expert-major and B rank-major: delta = einsum("o r e, e r i -> e o i").
+    fn peft_delta(a: &Tensor, b: &Tensor) -> Tensor {
+        let (outputs, inputs) = (b.dim(0).unwrap(), a.dim(1).unwrap());
+        let a = a.reshape((EXPERTS, LORA_RANK, inputs)).unwrap();
+        let b = b
+            .reshape((outputs, LORA_RANK, EXPERTS))
+            .unwrap()
+            .permute((2, 0, 1))
+            .unwrap()
+            .contiguous()
+            .unwrap();
+        (b.matmul(&a).unwrap() * LORA_SCALE).unwrap()
+    }
+
+    fn expert_lora_case(split: bool, zero_b: bool) -> ExpertLoraCase {
+        use crate::pipeline::{AutoMultimodalLoader, MultimodalModelLoader};
+        use mistralrs_quant::ShardedSafeTensors;
+
+        let cfg: TextConfig = serde_json::from_value(serde_json::json!({
+            "hidden_size": CHANNELS,
+            "num_hidden_layers": 1,
+            "num_attention_heads": HEADS,
+            "n_routed_experts": EXPERTS,
+            "intermediate_size": MID,
+            "_mistralrs_expert_gate_up_split": split,
+        }))
+        .unwrap();
+        let gate_up = random(&[EXPERTS, 2 * MID, CHANNELS]);
+        let down = random(&[EXPERTS, CHANNELS, MID]);
+        let stored_gate_up = if split {
+            gate_up.clone()
+        } else {
+            Tensor::stack(
+                &[
+                    gate_up.narrow(1, 0, MID).unwrap(),
+                    gate_up.narrow(1, MID, MID).unwrap(),
+                ],
+                2,
+            )
+            .unwrap()
+            .reshape((EXPERTS, 2 * MID, CHANNELS))
+            .unwrap()
+        };
+        let prefix = EXPERTS_PATH.join(".");
+        let checkpoint = HashMap::from([
+            (format!("{prefix}.w13_weight"), stored_gate_up),
+            (format!("{prefix}.w2_weight"), down.clone()),
+        ]);
+        let registry = Arc::new(
+            AutoMultimodalLoader
+                .new_lora_registry(ARCHITECTURE)
+                .unwrap(),
+        );
+        let vb = EXPERTS_PATH.iter().fold(
+            ShardedSafeTensors::wrap(checkpoint, DType::F32, Device::Cpu)
+                .with_lora_registry(registry.clone()),
+            |vb, part| vb.pp(part),
+        );
+        let experts = Experts::new(&cfg, vb).unwrap();
+        registry.finalize().unwrap();
+
+        let factor = |rows: usize, cols: usize, zero: bool| {
+            if zero {
+                Tensor::zeros((rows, cols), DType::F32, &Device::Cpu).unwrap()
+            } else {
+                random(&[rows, cols])
+            }
+        };
+        let gate_up_a = factor(EXPERTS * LORA_RANK, CHANNELS, false);
+        let gate_up_b = factor(2 * MID, EXPERTS * LORA_RANK, zero_b);
+        let down_a = factor(EXPERTS * LORA_RANK, MID, false);
+        let down_b = factor(CHANNELS, EXPERTS * LORA_RANK, zero_b);
+        let merged_gate_up = (&gate_up + peft_delta(&gate_up_a, &gate_up_b)).unwrap();
+        let merged_down = (&down + peft_delta(&down_a, &down_b)).unwrap();
+        let adapter = HashMap::from([
+            (
+                format!("{ADAPTER_EXPERTS}.base_layer.lora_A.weight"),
+                gate_up_a,
+            ),
+            (
+                format!("{ADAPTER_EXPERTS}.base_layer.lora_B.weight"),
+                gate_up_b,
+            ),
+            (format!("{ADAPTER_EXPERTS}.lora_A.weight"), down_a),
+            (format!("{ADAPTER_EXPERTS}.lora_B.weight"), down_b),
+        ]);
+        let config: mistralrs_quant::LoraConfig = serde_json::from_value(serde_json::json!({
+            "r": LORA_RANK,
+            "lora_alpha": LORA_ALPHA,
+            "target_parameters": ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"],
+        }))
+        .unwrap();
+        let loaded = mistralrs_quant::load_dynamic_lora_weights(
+            &registry,
+            &config,
+            &ShardedSafeTensors::wrap(adapter, DType::F32, Device::Cpu),
+        )
+        .unwrap();
+        assert_eq!(loaded.experts.len(), 1);
+        let mut execution =
+            mistralrs_quant::LoraExecution::new(registry.runtime_id(), vec![Some(LORA_SLOT); ROWS]);
+        for (site, weights) in loaded.experts {
+            execution.insert_expert(&site, LORA_SLOT, weights).unwrap();
+        }
+        ExpertLoraCase {
+            experts,
+            execution: Arc::new(execution),
+            merged_gate_up,
+            merged_down,
+        }
+    }
+
+    fn expert_routes() -> (Tensor, Tensor, Tensor) {
+        let ids = (0..ROWS)
+            .flat_map(|row| [row % EXPERTS, (row + 1) % EXPERTS])
+            .map(|expert| u32::try_from(expert).unwrap())
+            .collect::<Vec<_>>();
+        (
+            random(&[ROWS, CHANNELS]),
+            random(&[ROWS, TOPK]),
+            Tensor::from_vec(ids, (ROWS, TOPK), &Device::Cpu).unwrap(),
+        )
+    }
+
+    fn dense_experts(case: &ExpertLoraCase, xs: &Tensor, weights: &Tensor, ids: &Tensor) -> Tensor {
+        let ids = ids.flatten_all().unwrap();
+        let xs = xs
+            .unsqueeze(1)
+            .unwrap()
+            .broadcast_as((ROWS, TOPK, CHANNELS))
+            .unwrap()
+            .reshape((ROWS * TOPK, CHANNELS, 1))
+            .unwrap();
+        let gate_up = case
+            .merged_gate_up
+            .index_select(&ids, 0)
+            .unwrap()
+            .matmul(&xs)
+            .unwrap()
+            .squeeze(2)
+            .unwrap();
+        let activated = mistralrs_quant::softcap_swiglu(
+            &gate_up,
+            case.experts.gate_softcap,
+            case.experts.up_softcap,
+            GateUpLayout::Split,
+        )
+        .unwrap();
+        case.merged_down
+            .index_select(&ids, 0)
+            .unwrap()
+            .matmul(&activated.unsqueeze(2).unwrap())
+            .unwrap()
+            .reshape((ROWS, TOPK, CHANNELS))
+            .unwrap()
+            .broadcast_mul(&weights.unsqueeze(2).unwrap())
+            .unwrap()
+            .sum(1)
+            .unwrap()
+    }
+
+    #[test]
+    fn expert_lora_matches_merged_dense_weights_in_both_gate_up_layouts() {
+        for split in [false, true] {
+            let case = expert_lora_case(split, false);
+            let (xs, weights, ids) = expert_routes();
+            let base = case.experts.forward(&xs, &weights, &ids).unwrap();
+            let adapted =
+                mistralrs_quant::with_lora_execution(Some(case.execution.clone()), || {
+                    case.experts.forward(&xs, &weights, &ids).unwrap()
+                });
+            let expected = dense_experts(&case, &xs, &weights, &ids);
+            assert!(max_abs_diff(&base, &expected) > 0.1);
+            let error = max_abs_diff(&adapted, &expected);
+            assert!(error < LORA_TOLERANCE, "split={split}: max error {error}");
+        }
+    }
+
+    #[test]
+    fn expert_lora_with_zero_delta_reproduces_base_output_exactly() {
+        for split in [false, true] {
+            let case = expert_lora_case(split, true);
+            let (xs, weights, ids) = expert_routes();
+            let base = case.experts.forward(&xs, &weights, &ids).unwrap();
+            let adapted =
+                mistralrs_quant::with_lora_execution(Some(case.execution.clone()), || {
+                    case.experts.forward(&xs, &weights, &ids).unwrap()
+                });
+            assert_eq!(
+                base.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                adapted.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                "split={split}"
+            );
         }
     }
 }

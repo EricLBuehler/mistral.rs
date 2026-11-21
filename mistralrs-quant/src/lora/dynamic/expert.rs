@@ -63,6 +63,7 @@ pub struct LoraExpertSiteSpec {
     gate_up_output_shard: Shard,
     down_input_shard: Shard,
     gate_up_order: LoraGateUpOrder,
+    adapter_gate_up_order: LoraGateUpOrder,
 }
 
 impl LoraExpertSiteSpec {
@@ -92,11 +93,20 @@ impl LoraExpertSiteSpec {
             gate_up_output_shard,
             down_input_shard,
             gate_up_order: LoraGateUpOrder::Concatenated,
+            adapter_gate_up_order: LoraGateUpOrder::Concatenated,
         })
     }
 
+    /// Row order of the base gate/up output and of the adapter's fused gate/up factor.
     pub fn with_gate_up_order(mut self, order: LoraGateUpOrder) -> Self {
         self.gate_up_order = order;
+        self.adapter_gate_up_order = order;
+        self
+    }
+
+    /// Row order of the adapter's fused gate/up factor when the stored weights use another one.
+    pub fn with_adapter_gate_up_order(mut self, order: LoraGateUpOrder) -> Self {
+        self.adapter_gate_up_order = order;
         self
     }
 
@@ -135,6 +145,10 @@ impl LoraExpertSiteSpec {
 
     pub fn gate_up_order(&self) -> LoraGateUpOrder {
         self.gate_up_order
+    }
+
+    pub fn adapter_gate_up_order(&self) -> LoraGateUpOrder {
+        self.adapter_gate_up_order
     }
 
     pub(super) fn projection_shape(&self, projection: LoraExpertProjection) -> (usize, usize) {

@@ -1,6 +1,6 @@
 use candle_core::{DType, Result, Tensor};
 
-use super::{topk_weight_reduce, Execution, RoutedExperts, RoutedPackedExperts};
+use super::{topk_weight_reduce, Execution, PackedActivation, RoutedExperts, RoutedPackedExperts};
 use crate::GluActivationType;
 
 const METAL_SORTED_MIN_ROUTED_ROWS: usize = 64;
@@ -43,7 +43,7 @@ impl RoutedPackedExperts<'_> {
         &self,
         xs: &Tensor,
         indices: &Tensor,
-        activate: &dyn Fn(&Tensor) -> Result<Tensor>,
+        activate: PackedActivation<'_>,
     ) -> Result<Option<Tensor>> {
         use crate::{afq_gather_qmm_rhs_sorted, afq_sorted_gather_supported};
 
@@ -76,7 +76,7 @@ impl RoutedPackedExperts<'_> {
             gate_up.bits,
         )?;
         let down_sorted = afq_gather_qmm_rhs_sorted(
-            &activate(&mid)?,
+            &activate(&mid, self.layout)?,
             &down.w_q,
             &down.scales,
             &down.biases,
