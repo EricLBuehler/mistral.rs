@@ -673,7 +673,7 @@ struct Attention {
     paged_attn: Option<PagedAttention>,
 }
 
-enum KvStore<'a> {
+enum VisitKv<'a> {
     Eager(&'a mut KvCache),
     Paged(PagedKv<'a>),
 }
@@ -818,7 +818,7 @@ impl Attention {
     fn forward(
         &self,
         inputs: AttentionInputs<'_>,
-        kv: KvStore<'_>,
+        kv: VisitKv<'_>,
         conv_states: &mut [Tensor],
         scratch: &mut ForwardScratch,
     ) -> Result<Tensor> {
@@ -875,11 +875,11 @@ impl Attention {
             .unsqueeze(D::Minus1)?;
 
         let attended = match kv {
-            KvStore::Eager(kv_cache) => {
+            VisitKv::Eager(kv_cache) => {
                 let (k, v) = kv_cache.append(&k, &v)?;
                 self.attend_fused(&q, &k, &v, &rel, &sinks)?
             }
-            KvStore::Paged(paged) => self.attend_paged(
+            VisitKv::Paged(paged) => self.attend_paged(
                 AttentionTensors {
                     q: &q,
                     k: &k,
@@ -1131,7 +1131,7 @@ const MESSAGE_MLP: usize = 3;
 struct LayerState<'a> {
     normed_blocks: &'a [Tensor],
     messages: Option<&'a Messages>,
-    kv: KvStore<'a>,
+    kv: VisitKv<'a>,
     conv_states: &'a mut [Tensor],
     scratch: &'a mut ForwardScratch,
 }
@@ -1952,7 +1952,7 @@ impl TextModel {
             }
 
             let kv = match paged {
-                Some(((key_cache, value_cache), metadata)) => KvStore::Paged(PagedKv {
+                Some(((key_cache, value_cache), metadata)) => VisitKv::Paged(PagedKv {
                     key_cache,
                     value_cache,
                     metadata,
@@ -1968,7 +1968,7 @@ impl TextModel {
                             visit.cache_slot
                         );
                     };
-                    KvStore::Eager(kv_cache)
+                    VisitKv::Eager(kv_cache)
                 }
             };
             let out = layer.forward(
