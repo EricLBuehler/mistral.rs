@@ -24,6 +24,9 @@ use crate::{
         text_models_inputs_processor::PagedAttentionInputMetadata, EitherCache,
         ModelForwardContext, NormalLoadingMetadata, RecurrentBatchKind,
     },
+    speculative::{
+        hybrid_state::narrow_spec_graph_tensor, SpeculativeCommitRow, SpeculativeGraphState,
+    },
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
@@ -52,7 +55,7 @@ fn unit_weight(size: usize, device: &Device) -> Result<Tensor> {
     Tensor::ones(size, DType::F32, device)
 }
 
-struct Norm {
+pub(super) struct Norm {
     weight: Tensor,
     eps: f64,
 }
@@ -63,7 +66,14 @@ impl Norm {
         Ok(Self { weight, eps })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    pub(super) fn from_weight(weight: &Tensor, eps: f64) -> Result<Self> {
+        Ok(Self {
+            weight: weight.to_dtype(DType::F32)?,
+            eps,
+        })
+    }
+
+    pub(super) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         crate::ops::rms_norm(&xs.to_dtype(DType::F32)?, &self.weight, self.eps as f32)
     }
 }
@@ -305,11 +315,11 @@ impl ShortConv {
         Ok(uvb.to_safetensors())
     }
 
-    // `state` holds the previous `kernel - 1` inputs as [batch, kernel - 1, channels] and is advanced in place.
+    // `state` enters as the previous `kernel - 1` inputs [batch, kernel - 1, channels] and leaves with `xs` appended.
     fn forward(&self, xs: &Tensor, dynamic_input: &Tensor, state: &mut Tensor) -> Result<Tensor> {
         let (batch, seq_len, _) = xs.dims3()?;
         let context = Tensor::cat(&[&*state, &xs.to_dtype(DType::F32)?], 1)?;
-        *state = context.narrow(1, seq_len, self.kernel - 1)?;
+        *state = context.clone();
         let ShortConvKind::Dynamic {
             weight_proj, heads, ..
         } = &self.kind
@@ -893,22 +903,31 @@ impl Attention {
         let Some(block_size) = metadata.block_size else {
             candle_core::bail!("Inkling2 paged attention has no block size");
         };
-        if let (1, Some(context_lens)) = (seq_len, context_lens) {
+        // One table row and context length per query: every row decodes as its own sequence, drafts included.
+        let rows = batch * seq_len;
+        if let Some(context_lens) = context_lens.filter(|lens| lens.elem_count() == rows) {
+            let per_row = |xs: &Tensor| match seq_len {
+                1 => xs.squeeze(2),
+                _ => xs.transpose(1, 2)?.contiguous()?.flatten(0, 1),
+            };
             let decode = mistralrs_quant::PagedRelativeSinkDecode {
-                query: &q.squeeze(2)?,
+                query: &per_row(q)?,
                 key_cache: &key_cache,
                 value_cache: &value_cache,
                 block_tables: tables,
                 context_lens,
-                rel: &rel.squeeze(2)?,
-                sinks: &sinks.reshape((batch, self.heads))?,
+                rel: &per_row(rel)?,
+                sinks: &per_row(sinks)?.reshape((rows, self.heads))?,
                 scale: (self.head_dim as f32).powf(-0.5),
                 window: self.window,
                 // the table capacity bounds every context without reading host lengths
                 max_context: tables.dim(1)? * block_size,
             };
-            if decode.supported() {
-                return decode.forward()?.unsqueeze(2);
+            if tables.dim(0)? == rows && decode.supported() {
+                return decode
+                    .forward()?
+                    .reshape((batch, seq_len, self.heads, self.head_dim))?
+                    .transpose(1, 2);
             }
         }
         // the gather below sizes itself from host lengths, which a captured graph would freeze
@@ -1294,6 +1313,80 @@ impl DecoderLayer {
     }
 }
 
+// Short convolution inputs of one layer visit during a multi-row decode: [batch, kernel - 1 + rows, channels].
+#[derive(Clone)]
+struct ConvHistory {
+    conv_index: usize,
+    packed: Tensor,
+}
+
+// What one forward leaves for the drafter and for rewinding rejected rows; all tensors are batch-first.
+#[derive(Clone, Default)]
+pub(super) struct DrafterDecodeState {
+    // One [batch, rows, hidden] tensor per tap visit plus the final normed state, for the rows with logits.
+    taps: Vec<Tensor>,
+    // Empty unless the forward decoded several rows.
+    histories: Vec<ConvHistory>,
+}
+
+impl SpeculativeGraphState for DrafterDecodeState {
+    fn tensors(&self) -> Vec<Tensor> {
+        self.taps
+            .iter()
+            .chain(self.histories.iter().map(|history| &history.packed))
+            .cloned()
+            .collect()
+    }
+
+    fn with_tensors(&self, tensors: Vec<Tensor>) -> Result<Box<dyn SpeculativeGraphState>> {
+        if tensors.len() != self.taps.len() + self.histories.len() {
+            candle_core::bail!("Inkling2 drafter graph state tensor list has the wrong length");
+        }
+        let mut state = self.clone();
+        let mut tensors = tensors.into_iter();
+        for (slot, tensor) in state
+            .taps
+            .iter_mut()
+            .chain(
+                state
+                    .histories
+                    .iter_mut()
+                    .map(|history| &mut history.packed),
+            )
+            .zip(&mut tensors)
+        {
+            *slot = tensor;
+        }
+        Ok(Box::new(state))
+    }
+
+    fn for_real_batch(&self, real_batch: usize) -> Result<Box<dyn SpeculativeGraphState>> {
+        let mut state = self.clone();
+        for tensor in state.taps.iter_mut().chain(
+            state
+                .histories
+                .iter_mut()
+                .map(|history| &mut history.packed),
+        ) {
+            *tensor = narrow_spec_graph_tensor(tensor, 0, tensor.dim(0)?, real_batch, "drafter")?;
+        }
+        Ok(Box::new(state))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Default)]
+struct DrafterTaps {
+    // Layer visits whose input residual stream the drafter reads; empty while no drafter is attached.
+    visits: Vec<usize>,
+    // One [batch, rows, hidden] tensor per tap visit plus the final normed state, for every prompt row.
+    prefill: Option<Vec<Tensor>>,
+    decode: Option<DrafterDecodeState>,
+}
+
 pub struct TextModel {
     embed: Tensor,
     embed_norm: Norm,
@@ -1318,6 +1411,7 @@ pub struct TextModel {
     cfg: ModelConfigMetadata,
     max_seq_len: usize,
     dtype: DType,
+    drafter_taps: Mutex<DrafterTaps>,
 }
 
 fn kv_cache_index(cache_slot: usize) -> usize {
@@ -1474,6 +1568,7 @@ impl TextModel {
             mapper,
             max_seq_len: cfg.max_position_embeddings,
             dtype,
+            drafter_taps: Mutex::new(DrafterTaps::default()),
         })
     }
 
@@ -1538,6 +1633,119 @@ impl TextModel {
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    pub(super) fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub(super) fn lm_head(&self) -> &Arc<dyn QuantMethod> {
+        &self.lm_head
+    }
+
+    pub(super) fn unpadded_vocab_size(&self) -> usize {
+        self.unpadded_vocab_size
+    }
+
+    pub(super) fn num_visits(&self) -> usize {
+        self.visits.len()
+    }
+
+    pub(super) fn set_drafter_tap_visits(&self, visits: Vec<usize>) {
+        *self.drafter_taps.lock().expect("drafter taps poisoned") = DrafterTaps {
+            visits,
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn prefill_taps(&self) -> Option<Vec<Tensor>> {
+        self.drafter_taps
+            .lock()
+            .expect("drafter taps poisoned")
+            .prefill
+            .take()
+    }
+
+    pub(super) fn decode_taps(&self) -> Option<Vec<Tensor>> {
+        self.drafter_taps
+            .lock()
+            .expect("drafter taps poisoned")
+            .decode
+            .as_ref()
+            .map(|state| state.taps.clone())
+    }
+
+    // Detaches everything the last forward left so a graph capture frees nothing allocated outside it.
+    pub(super) fn take_drafter_state(&self) -> Option<DrafterDecodeState> {
+        let mut taps = self.drafter_taps.lock().expect("drafter taps poisoned");
+        if taps.visits.is_empty() {
+            return None;
+        }
+        taps.prefill = None;
+        Some(taps.decode.take().unwrap_or_default())
+    }
+
+    pub(super) fn install_drafter_state(&self, state: &DrafterDecodeState) {
+        self.drafter_taps
+            .lock()
+            .expect("drafter taps poisoned")
+            .decode = Some(state.clone());
+    }
+
+    // Rewinds the short convolution states of the last multi-row decode to the rows verification kept.
+    pub(super) fn rollback_rejected_rows(&self, rows: &[SpeculativeCommitRow]) -> Result<()> {
+        let histories = self
+            .drafter_taps
+            .lock()
+            .expect("drafter taps poisoned")
+            .decode
+            .as_mut()
+            .map(|state| std::mem::take(&mut state.histories))
+            .unwrap_or_default();
+        if rows.iter().all(|row| row.accepted_all) {
+            return Ok(());
+        }
+        let mut hybrid_cache = self.cache.hybrid();
+        for history in &histories {
+            let (batch, context, _) = history.packed.dims3()?;
+            let mut keep = vec![context + 1 - self.kernel; batch];
+            for row in rows {
+                keep[row.batch_idx] = row.keep_rows;
+            }
+            // A padded graph batch keeps its pad slots behind the live rows.
+            let indices = hybrid_cache
+                .state_indices_for_layer(history.conv_index)?
+                .ok_or_else(|| {
+                    candle_core::Error::msg("Inkling2 is missing recurrent state indices")
+                })?
+                .narrow(0, 0, batch)?;
+            let host_indices = hybrid_cache
+                .state_indices_host()
+                .map(|indices| indices[..batch].to_vec());
+            let states = keep
+                .iter()
+                .enumerate()
+                .map(|(batch_idx, &keep_rows)| {
+                    history
+                        .packed
+                        .narrow(0, batch_idx, 1)?
+                        .narrow(1, keep_rows, self.kernel - 1)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(history.conv_index)
+            else {
+                candle_core::bail!(
+                    "Inkling2 cache slot {} is not a conv state pool",
+                    history.conv_index
+                );
+            };
+            pool.scatter_conv_state_with_host_indices(
+                &indices,
+                host_indices.as_deref(),
+                &Tensor::cat(&states, 0)?.transpose(1, 2)?.contiguous()?,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn cache(&self) -> &EitherCache {
@@ -1625,6 +1833,14 @@ impl TextModel {
         let mut scratch = ForwardScratch {
             log_scale: self.log_scale(ctx, batch, seq_len, decode, input_embeds.device())?,
         };
+        let tap_visits = self
+            .drafter_taps
+            .lock()
+            .expect("drafter taps poisoned")
+            .visits
+            .clone();
+        let mut taps = Vec::with_capacity(tap_visits.len() + 1);
+        let mut conv_histories = (!tap_visits.is_empty() && decode && seq_len > 1).then(Vec::new);
         let mut hybrid_cache = self.cache.hybrid();
 
         let mut xs = input_embeds;
@@ -1634,7 +1850,7 @@ impl TextModel {
         // Sources the next pass reads its messages from.
         let mut previous_pass: Option<(Vec<Tensor>, Tensor)> = None;
 
-        for visit in &self.visits {
+        for (visit_idx, visit) in self.visits.iter().enumerate() {
             let layer = &self.layers[visit.layer];
             if visit.layer == self.loop_range.start {
                 match &pre_loop {
@@ -1646,6 +1862,9 @@ impl TextModel {
                         normed_blocks.truncate(*blocks);
                     }
                 }
+            }
+            if tap_visits.contains(&visit_idx) {
+                taps.push(xs.to_device(&self.device)?);
             }
             xs = self.mapper.map(xs, visit.layer)?;
             let messages = match (&previous_pass, visit.pass) {
@@ -1697,7 +1916,7 @@ impl TextModel {
                     value_cache,
                     metadata,
                     kv_lens: &kv_lens,
-                    decode: decode && seq_len == 1,
+                    decode,
                 }),
                 None => {
                     let Some(HybridLayerCache::Attention(kv_cache)) =
@@ -1725,13 +1944,21 @@ impl TextModel {
             let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(conv_index) else {
                 candle_core::bail!("Inkling2 cache slot {conv_index} is not a conv state pool");
             };
+            let advanced = conv_states
+                .iter()
+                .map(|state| state.narrow(1, seq_len, self.kernel - 1))
+                .collect::<Result<Vec<_>>>()?;
             pool.scatter_conv_state_with_host_indices(
                 &indices,
                 recurrent_metadata.state_indices_host(),
-                &Tensor::cat(&conv_states, 2)?
-                    .transpose(1, 2)?
-                    .contiguous()?,
+                &Tensor::cat(&advanced, 2)?.transpose(1, 2)?.contiguous()?,
             )?;
+            if let Some(histories) = &mut conv_histories {
+                histories.push(ConvHistory {
+                    conv_index,
+                    packed: Tensor::cat(&conv_states, 2)?,
+                });
+            }
 
             if layer.is_block_boundary {
                 normed_blocks.push(unweighted_rms_norm(&xs, &self.ones, BLOCK_RESIDUAL_EPS)?);
@@ -1742,6 +1969,19 @@ impl TextModel {
         let xs = xs.to_device(&self.device)?;
         let xs = self.final_input.single(&normed_blocks, &xs)?;
         let xs = self.norm.forward(&xs)?.to_dtype(self.dtype)?;
+        if !tap_visits.is_empty() {
+            taps.push(xs.clone());
+            let decode_taps = taps
+                .iter()
+                .map(|tap| ctx.logits(tap))
+                .collect::<Result<Vec<_>>>()?;
+            let mut state = self.drafter_taps.lock().expect("drafter taps poisoned");
+            state.prefill = (!decode).then_some(taps);
+            state.decode = Some(DrafterDecodeState {
+                taps: decode_taps,
+                histories: conv_histories.unwrap_or_default(),
+            });
+        }
         let xs = ctx.logits(&xs)?;
         let logits = ctx.lm_head(&*self.lm_head, &xs)?;
         // The unembedding is stored padded to `vocab_size`.
@@ -1751,5 +1991,108 @@ impl TextModel {
             logits
         };
         mistralrs_quant::softcap(&logits, self.logit_softcap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHANNELS: usize = 8;
+    const INPUT: usize = 6;
+    const HEADS: usize = 2;
+    const KERNEL: usize = 4;
+    const ROWS: usize = 7;
+    const TOLERANCE: f32 = 1e-5;
+
+    fn random(shape: &[usize]) -> Tensor {
+        Tensor::randn(0f32, 1f32, shape, &Device::Cpu).unwrap()
+    }
+
+    fn static_conv() -> ShortConv {
+        let weight = random(&[KERNEL, CHANNELS]);
+        let scale = ((KERNEL + 1) as f64).sqrt();
+        ShortConv {
+            taps: fold_taps(&weight, scale).unwrap(),
+            lag_order: lag_order(KERNEL, &Device::Cpu).unwrap(),
+            kind: ShortConvKind::Static(weight),
+            scale,
+            channels: CHANNELS,
+            kernel: KERNEL,
+        }
+    }
+
+    fn dynamic_conv() -> ShortConv {
+        let static_weight = random(&[KERNEL, CHANNELS]);
+        let scale = ((2 * KERNEL + 1) as f64).sqrt();
+        let lag_order = lag_order(KERNEL, &Device::Cpu).unwrap();
+        ShortConv {
+            taps: fold_taps(&static_weight.index_select(&lag_order, 0).unwrap(), scale).unwrap(),
+            lag_order,
+            scale,
+            kind: ShortConvKind::Dynamic {
+                static_weight,
+                weight_proj: Arc::new(
+                    UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(
+                        random(&[HEADS * KERNEL, INPUT]),
+                        None,
+                    )))
+                    .unwrap(),
+                ),
+                heads: HEADS,
+            },
+            channels: CHANNELS,
+            kernel: KERNEL,
+        }
+    }
+
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    // Rewinding a multi-row forward to a kept prefix must leave the state a forward of only that prefix leaves.
+    #[test]
+    fn conv_history_rewinds_to_any_kept_prefix() {
+        for conv in [static_conv(), dynamic_conv()] {
+            let xs = random(&[1, ROWS, CHANNELS]);
+            let dynamic_input = random(&[1, ROWS, INPUT]);
+            let initial = random(&[1, KERNEL - 1, CHANNELS]);
+            let mut history = initial.clone();
+            let full = conv.forward(&xs, &dynamic_input, &mut history).unwrap();
+            assert_eq!(history.dims(), [1, KERNEL - 1 + ROWS, CHANNELS]);
+            for keep in 1..ROWS {
+                let mut prefix = initial.clone();
+                let kept = conv
+                    .forward(
+                        &xs.narrow(1, 0, keep).unwrap(),
+                        &dynamic_input.narrow(1, 0, keep).unwrap(),
+                        &mut prefix,
+                    )
+                    .unwrap();
+                assert!(max_abs_diff(&kept, &full.narrow(1, 0, keep).unwrap()) < TOLERANCE);
+                let rewound = history.narrow(1, keep, KERNEL - 1).unwrap();
+                let advanced = prefix.narrow(1, keep, KERNEL - 1).unwrap();
+                assert!(max_abs_diff(&rewound, &advanced) < TOLERANCE);
+
+                let mut resumed = rewound;
+                let next = conv
+                    .forward(
+                        &xs.narrow(1, keep, 1).unwrap(),
+                        &dynamic_input.narrow(1, keep, 1).unwrap(),
+                        &mut resumed,
+                    )
+                    .unwrap();
+                assert!(max_abs_diff(&next, &full.narrow(1, keep, 1).unwrap()) < TOLERANCE);
+            }
+        }
     }
 }

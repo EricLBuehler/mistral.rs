@@ -27,6 +27,13 @@ pub struct SpeculativeProposePrepareCtx<'a> {
     pub target_rows: &'a [(usize, usize)],
 }
 
+/// A step that decodes without drafting; `target_rows` reads like `SpeculativeProposeBatchCtx::target_rows`.
+pub struct SpeculativeSkipCtx<'a> {
+    pub seq_ids: &'a [usize],
+    pub base_lens: &'a [usize],
+    pub target_rows: &'a [(usize, usize)],
+}
+
 pub enum SpeculativeKvCache<'a> {
     Paged {
         metadata: &'a PagedAttentionMeta,

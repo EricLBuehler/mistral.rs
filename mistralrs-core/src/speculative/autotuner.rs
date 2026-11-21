@@ -31,6 +31,10 @@ const BATCH_KEY_GRANULARITY: usize = 8;
 const SWITCH_MARGIN: f64 = 1.03;
 // Every this many decisions per batch size the stalest neighboring depth is measured once
 const PROBE_INTERVAL: u64 = 32;
+// A batch that stopped drafting only learns acceptance from probes, so it probes more often
+const PLAIN_PROBE_INTERVAL: u64 = 8;
+/// Candidate depth of a step that drafts nothing and decodes one token.
+pub const PLAIN_DEPTH: usize = 0;
 // Sequences not seen for this many decisions are forgotten
 const STALE_DECISIONS: u64 = 4096;
 // Every candidate needs direct samples because graph and kernel boundaries can make costs non-monotonic
@@ -472,8 +476,13 @@ impl SpeculativeAutotuner {
             .filter(|depth| *depth != chosen && samples(*depth) < WARMUP_SAMPLES)
             .min_by_key(|depth| (samples(*depth), depth.abs_diff(chosen), *depth));
         let warmup = undersampled.filter(|_| decisions.is_multiple_of(WARMUP_PROBE_INTERVAL));
+        let probe_interval = if chosen == PLAIN_DEPTH {
+            PLAIN_PROBE_INTERVAL
+        } else {
+            PROBE_INTERVAL
+        };
         let stale = decisions
-            .is_multiple_of(PROBE_INTERVAL)
+            .is_multiple_of(probe_interval)
             .then(|| {
                 neighbors.iter().copied().min_by_key(|depth| {
                     self.step_cost
@@ -511,9 +520,15 @@ impl SpeculativeAutotuner {
         selected
     }
 
+    /// Whether a step that drafts nothing is a candidate, which needs its cost measured.
+    pub fn times_plain_steps(&self) -> bool {
+        self.candidates.first() == Some(&PLAIN_DEPTH)
+    }
+
     /// The sequences in `seq_ids` started drafting `depth` tokens at `started`.
     pub fn begin_step(&mut self, seq_ids: &[usize], depth: usize, started: Instant) {
-        self.boundary = (depth > 0).then(|| StepBoundary {
+        let timed = depth != PLAIN_DEPTH || self.times_plain_steps();
+        self.boundary = timed.then(|| StepBoundary {
             seq_ids: seq_ids.to_vec(),
             depth,
             at: started,
@@ -551,6 +566,27 @@ impl SpeculativeAutotuner {
         }
         for outcome in outcomes {
             self.observe(outcome);
+        }
+    }
+
+    /// The plain decode step these sequences took instead of drafting finished at `decoded_at`.
+    pub fn record_plain_step(&mut self, decoded_at: Instant, seq_ids: &[usize]) {
+        let Some(boundary) = self
+            .boundary
+            .take_if(|boundary| boundary.depth == PLAIN_DEPTH)
+        else {
+            return;
+        };
+        if boundary.seq_ids == seq_ids && boundary.interruptions == interruptions() {
+            let secs = decoded_at
+                .saturating_duration_since(boundary.at)
+                .as_secs_f64();
+            record_cost(
+                &mut self.step_cost,
+                (batch_key(seq_ids.len()), PLAIN_DEPTH),
+                secs,
+                self.clock,
+            );
         }
     }
 
@@ -961,6 +997,52 @@ mod tests {
         }
         assert!(t.calibration(6) < 0.6);
         assert!((t.calibration(3) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn drafting_stops_when_no_depth_beats_a_plain_step() {
+        let mut t = tuner(&[PLAIN_DEPTH, 1, 2, 4]);
+        t.set_costs(1, &[(PLAIN_DEPTH, 1.0), (1, 1.5), (2, 1.75), (4, 2.25)]);
+        t.set_rate(0, 0.2);
+        assert_eq!(t.choose(&[0], 4), PLAIN_DEPTH);
+        let mut t = tuner(&[PLAIN_DEPTH, 1, 2, 4]);
+        t.set_costs(1, &[(PLAIN_DEPTH, 1.0), (1, 1.5), (2, 1.75), (4, 2.25)]);
+        t.set_rate(0, 0.9);
+        assert_eq!(t.choose(&[0], 4), 4);
+    }
+
+    #[test]
+    fn a_batch_that_stopped_drafting_keeps_probing_the_shallowest_draft() {
+        let mut t = tuner(&[PLAIN_DEPTH, 1, 2, 4]);
+        t.set_costs(1, &[(PLAIN_DEPTH, 1.0), (1, 1.5), (2, 1.75), (4, 2.25)]);
+        t.set_rate(0, 0.2);
+        let decisions = (0..PLAIN_PROBE_INTERVAL)
+            .map(|_| t.choose(&[0], 4))
+            .collect::<Vec<_>>();
+        assert!(decisions[..decisions.len() - 1]
+            .iter()
+            .all(|depth| *depth == PLAIN_DEPTH));
+        assert_eq!(decisions[decisions.len() - 1], 1);
+    }
+
+    #[test]
+    fn plain_steps_are_timed_only_as_a_candidate() {
+        let started = Instant::now();
+        let mut t = tuner(&[2, 4]);
+        t.begin_step(&[7], PLAIN_DEPTH, started);
+        t.record_plain_step(started + Duration::from_millis(20), &[7]);
+        assert!(t.step_cost.is_empty());
+        let mut t = tuner(&[PLAIN_DEPTH, 2, 4]);
+        t.begin_step(&[7], PLAIN_DEPTH, started);
+        t.record_plain_step(started + Duration::from_millis(20), &[8]);
+        assert!(t.step_cost.is_empty());
+        t.begin_step(&[7], PLAIN_DEPTH, started);
+        t.record_plain_step(started + Duration::from_millis(20), &[7]);
+        assert!(t.step_cost.contains_key(&(1, PLAIN_DEPTH)));
+        // a drafted step in flight is left for its verification
+        t.begin_step(&[7], 2, started);
+        t.record_plain_step(started + Duration::from_millis(20), &[7]);
+        assert!(t.boundary.is_some());
     }
 
     #[test]

@@ -296,6 +296,25 @@ impl VisionConfig {
     }
 }
 
+// Block drafter shipped next to the checkpoint; target ids index layer visits in execution order.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DrafterConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    #[serde(default = "default_rms_norm_eps")]
+    pub rms_norm_eps: f64,
+    pub rope_theta: f64,
+    pub local_layer_ids: Vec<usize>,
+    pub sliding_window_size: usize,
+    pub block_size: usize,
+    pub markov_rank: usize,
+    pub markov_head_type: String,
+    pub target_layer_ids: Vec<usize>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
     pub text_config: TextConfig,
@@ -304,6 +323,11 @@ pub struct Config {
     pub image_token_id: usize,
     #[serde(default = "default_eos_token_id")]
     pub eos_token_id: usize,
+    pub mtp_config: Option<DrafterConfig>,
+    #[serde(default, rename = "_mistralrs_mtp", skip_serializing)]
+    pub mtp: bool,
+    #[serde(default, rename = "_mistralrs_mtp_weights", skip_serializing)]
+    pub mtp_weights: Option<std::path::PathBuf>,
 }
 
 const PREFILL_ATTENTION_PATH: &str = "fused relative attention (sinks)";

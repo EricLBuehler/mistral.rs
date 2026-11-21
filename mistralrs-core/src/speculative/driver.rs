@@ -13,13 +13,13 @@ use crate::prefix_cacher::PrefixCacheManagerV2;
 use crate::sequence::{Sequence, SequenceState};
 use crate::IntervalLogger;
 
-use super::autotuner::{DraftOutcome, SpeculativeAutotuner};
+use super::autotuner::{DraftOutcome, SpeculativeAutotuner, PLAIN_DEPTH};
 use super::cache::{SpeculativeCacheAccess, SpeculativeCacheGuard, SpeculativeCacheOutcome};
 #[cfg(feature = "cuda")]
 use super::proposer::SpeculativeProposePrepareCtx;
 use super::proposer::{
     SpeculativeCommitRow, SpeculativeProposalDistribution, SpeculativeProposeBatchCtx,
-    SpeculativeProposePreparation, SpeculativeTokens,
+    SpeculativeProposePreparation, SpeculativeSkipCtx, SpeculativeTokens,
 };
 use super::staging::{staged_batch_state, StagedBatchState};
 #[cfg(feature = "cuda")]
@@ -199,11 +199,12 @@ where
             trim_mixed_staged_allocations(seqs, cache)?;
             clear_staged_speculative_tokens(seqs);
             let seq_ids = seqs.iter().map(|seq| *seq.id()).collect::<Vec<_>>();
+            finish_plain_step(target, &seq_ids, logits)?;
             let Some(plan) = plan_speculative_step(target, &seq_ids, depth_hint) else {
                 return Ok(false);
             };
             if plan.proposal_len == 0 {
-                mark_batch_bypassed(target, seqs)?;
+                skip_decoded_batch(target, seqs, &seq_ids)?;
                 return Ok(false);
             }
             bootstrap_staged_batch(
@@ -221,13 +222,14 @@ where
         }
         StagedBatchState::None => {
             let seq_ids = seqs.iter().map(|seq| *seq.id()).collect::<Vec<_>>();
+            finish_plain_step(target, &seq_ids, logits)?;
             let Some(plan) =
                 plan_speculative_step(target, &seq_ids, seqs[0].speculative_depth_hint())
             else {
                 return Ok(false);
             };
             if plan.proposal_len == 0 {
-                mark_batch_bypassed(target, seqs)?;
+                skip_decoded_batch(target, seqs, &seq_ids)?;
                 return Ok(false);
             }
             bootstrap_staged_batch(
@@ -724,9 +726,18 @@ where
     };
     let proposal_len = plan.proposal_len;
     if proposal_len == 0 {
-        target
-            .speculative_model_mut()
-            .speculative_bypass(&seq_ids)?;
+        let target_rows = hidden_rows
+            .iter()
+            .map(|(batch_idx, accepted)| (*batch_idx, accepted + 1))
+            .collect::<Vec<_>>();
+        skip_speculative_step(
+            target,
+            SpeculativeSkipCtx {
+                seq_ids: &seq_ids,
+                base_lens,
+                target_rows: &target_rows,
+            },
+        )?;
         clear_active_staged(seqs, active_indices);
         return Ok(());
     }
@@ -839,12 +850,52 @@ where
     Ok(())
 }
 
-fn mark_batch_bypassed<P>(target: &mut P, seqs: &[&mut Sequence]) -> Result<()>
+// Forwards return before the device finishes; sampling waits for these logits right after anyway.
+fn finish_plain_step<P>(target: &P, seq_ids: &[usize], logits: &[Tensor]) -> Result<()>
 where
     P: SpeculativePipelineExt,
 {
-    let seq_ids = seqs.iter().map(|seq| *seq.id()).collect::<Vec<_>>();
-    target.speculative_model_mut().speculative_bypass(&seq_ids)
+    let mut tuner = target
+        .speculative_autotuner()
+        .lock()
+        .expect("speculative autotuner poisoned");
+    if tuner.times_plain_steps() {
+        logits[0].device().synchronize()?;
+        tuner.record_plain_step(std::time::Instant::now(), seq_ids);
+    }
+    Ok(())
+}
+
+fn skip_speculative_step<P>(target: &mut P, ctx: SpeculativeSkipCtx<'_>) -> Result<()>
+where
+    P: SpeculativePipelineExt,
+{
+    target
+        .speculative_autotuner()
+        .lock()
+        .expect("speculative autotuner poisoned")
+        .begin_step(ctx.seq_ids, PLAIN_DEPTH, std::time::Instant::now());
+    target.speculative_model_mut().speculative_skip_step(ctx)
+}
+
+// Skips drafting after a forward that decoded one token for every sequence.
+fn skip_decoded_batch<P>(target: &mut P, seqs: &[&mut Sequence], seq_ids: &[usize]) -> Result<()>
+where
+    P: SpeculativePipelineExt,
+{
+    let base_lens = seqs
+        .iter()
+        .map(|seq| seq.get_toks().len())
+        .collect::<Vec<_>>();
+    let target_rows = (0..seqs.len()).map(|row| (row, 1)).collect::<Vec<_>>();
+    skip_speculative_step(
+        target,
+        SpeculativeSkipCtx {
+            seq_ids,
+            base_lens: &base_lens,
+            target_rows: &target_rows,
+        },
+    )
 }
 
 fn clear_active_staged(seqs: &mut [&mut Sequence], active_indices: &[usize]) {

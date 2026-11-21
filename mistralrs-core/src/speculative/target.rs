@@ -8,7 +8,7 @@ use super::{
     logging::log_attach, SpeculativeAttachInfo, SpeculativeBatchObservation, SpeculativeBatchPlan,
     SpeculativeCommitRow, SpeculativeConfig, SpeculativeGraphPlan, SpeculativePrefillCtx,
     SpeculativeProposalBatch, SpeculativeProposeBatchCtx, SpeculativeProposePreparation,
-    SpeculativeProposePrepareCtx,
+    SpeculativeProposePrepareCtx, SpeculativeSkipCtx,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -211,6 +211,11 @@ pub trait SpeculativeTargetMixin {
 
     fn speculative_bypass(&mut self, seq_ids: &[usize]) -> Result<()> {
         self.flush_recurrent_speculative_transitions(seq_ids)
+    }
+
+    /// The step decodes without drafting although the last target forward could have been drafted from.
+    fn speculative_skip_step(&mut self, ctx: SpeculativeSkipCtx<'_>) -> Result<()> {
+        self.speculative_bypass(ctx.seq_ids)
     }
 
     fn release_speculative_sequences(&mut self, seq_ids: &[usize]) -> Result<()> {

@@ -430,11 +430,10 @@ impl InputsProcessor for Inkling2ImageProcessor {
                 }),
                 paged_attn_meta,
                 flash_meta,
-                recurrent_batch_kind: if is_prompt {
-                    crate::pipeline::RecurrentBatchKind::Prefill
-                } else {
-                    crate::pipeline::RecurrentBatchKind::Decode
-                },
+                recurrent_batch_kind: crate::pipeline::recurrent_batch_kind_for_input(
+                    is_prompt,
+                    crate::speculative::staging::staged_batch_width(input_seqs).is_some(),
+                ),
                 adapter_leases: crate::vision_models::adapter_leases(input_seqs, &seq_indices),
             }),
             seq_indices,

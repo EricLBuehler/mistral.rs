@@ -1,7 +1,9 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 mod config;
+mod drafter;
 mod inputs_processor;
+mod speculative;
 mod text;
 mod vision;
 
@@ -40,6 +42,7 @@ pub struct Inkling2Model {
     paged_config: Arc<PagedKvConfig>,
     image_token_id: usize,
     encoder_cache: Arc<Mutex<EncoderCacheManager>>,
+    speculation: Option<speculative::Speculation>,
 }
 
 pub struct Inkling2SpecificArgs {
@@ -76,12 +79,24 @@ impl Inkling2Model {
             normal_loading_metadata,
             matches!(attention_mechanism, AttentionImplementation::PagedAttention),
         )?;
+        let speculation = match (&config.mtp_config, &config.mtp_weights) {
+            _ if !config.mtp => None,
+            (Some(drafter_config), Some(weights)) => Some(speculative::Speculation::load(
+                drafter_config,
+                weights,
+                &text,
+            )?),
+            _ => candle_core::bail!(
+                "`--mtp` needs an `mtp_config` and an `mtp.safetensors` next to the Inkling2 config"
+            ),
+        };
         Ok(Self {
             text,
             vision,
             paged_config: Arc::new(PagedKvConfig::new(&config.text_config)),
             image_token_id: config.image_token_id,
             encoder_cache: Arc::new(Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_ENTRIES))),
+            speculation,
         })
     }
 
@@ -202,7 +217,6 @@ impl IsqModel for Inkling2Model {
     }
 }
 
-impl crate::speculative::SpeculativeTargetMixin for Inkling2Model {}
 impl crate::block_diffusion::BlockDiffusionMixin for Inkling2Model {}
 impl AnyMoeBaseModelMixin for Inkling2Model {}
 

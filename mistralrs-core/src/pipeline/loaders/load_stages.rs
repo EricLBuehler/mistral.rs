@@ -45,7 +45,7 @@ pub(crate) fn layered_model_config(layers: ModelConfigLayers<'_>) -> Result<Stri
         None => config,
     };
     if layers.mtp {
-        super::inject_mtp_config_flag(&config)
+        super::inject_mtp_config_flag(&config, layers.paths.get_config_filename())
     } else {
         Ok(config)
     }
