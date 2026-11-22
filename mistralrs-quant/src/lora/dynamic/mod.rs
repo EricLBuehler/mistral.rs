@@ -19,8 +19,9 @@ mod slot_table;
 
 pub use execution::{
     has_active_lora_execution, with_lora_execution, with_lora_execution_repeated_row,
-    with_lora_execution_row_range, LoraAdapterWeights, LoraExecution, LoraExecutionArena,
-    LoraExecutionArenaStats, LoraResidentSet, LoraSlotId, LoraWeights, LORA_BASE_SLOT,
+    with_lora_execution_row_range, without_lora_execution, LoraAdapterWeights, LoraExecution,
+    LoraExecutionArena, LoraExecutionArenaStats, LoraResidentSet, LoraSlotId, LoraWeights,
+    LORA_BASE_SLOT,
 };
 pub use expert::{
     add_expert_delta_reference, DynamicLoraWeights, LoraExpertDelta, LoraExpertExecution,

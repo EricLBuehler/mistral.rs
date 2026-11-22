@@ -1020,9 +1020,9 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
                     .count(),
             )
         });
-        // Adapter steps capture their own graph per batch bucket on first use.
+        // Adapter steps capture their own graph per width and batch bucket on first use.
         let lora_batch_shapes = if self.dynamic_lora.is_some() {
-            runtime_batch_shapes
+            startup_shapes
         } else {
             0
         };
@@ -1726,9 +1726,6 @@ impl<M: CausalModel + ?Sized> Pipeline for CausalPipeline<M> {
         config: crate::speculative::SpeculativeConfig,
         runtime: crate::speculative::MtpRuntimeConfig,
     ) -> candle_core::Result<()> {
-        if self.dynamic_lora.is_some() {
-            candle_core::bail!("dynamic LoRA does not support speculative decoding");
-        }
         if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
             && self.get_metadata().cache_engine.is_none()
         {
@@ -1766,7 +1763,9 @@ impl<M: CausalModel + ?Sized> Pipeline for CausalPipeline<M> {
         chunk: &crate::pipeline::SpeculativePromptChunk,
         metadata: &crate::pipeline::text_models_inputs_processor::PagedAttentionMeta,
     ) -> candle_core::Result<()> {
-        M::speculative_prompt_chunk(self, seqs, chunk, metadata)
+        mistralrs_quant::without_lora_execution(|| {
+            M::speculative_prompt_chunk(self, seqs, chunk, metadata)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

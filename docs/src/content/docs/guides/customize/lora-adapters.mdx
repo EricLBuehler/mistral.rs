@@ -300,7 +300,7 @@ These are rejected when you load them, rather than partly loaded:
 - Adapters that change the embeddings or output head.
 - Adapters initialized with PiSSA, OLoRA, CorDA, LoftQ, or LoRA-GA. Convert these to a plain LoRA for the original base model first.
 
-Adapters can't be combined with speculative decoding.
+Adapters work together with [speculative decoding](/guides/perf/speculative-decoding/). The drafter only knows the base model, so how many drafts are accepted, and with that the speedup, depends on how far the adapter moves the model.
 
 mistral.rs checks that an adapter fits the base model, but it can't tell whether the adapter was trained on that exact base. Pair each adapter with the base model it was trained from.
 

@@ -888,6 +888,26 @@ pub fn with_lora_execution<T>(execution: Option<Arc<LoraExecution>>, f: impl FnO
     f()
 }
 
+struct SuspendedExecutions {
+    executions: Vec<Arc<LoraExecution>>,
+}
+
+impl Drop for SuspendedExecutions {
+    fn drop(&mut self) {
+        LORA_EXECUTIONS.with(|executions| {
+            *executions.borrow_mut() = std::mem::take(&mut self.executions);
+        });
+    }
+}
+
+/// Runs `f` with no execution in scope, for a network that shares layers with the adapted model.
+pub fn without_lora_execution<T>(f: impl FnOnce() -> T) -> T {
+    let executions =
+        LORA_EXECUTIONS.with(|executions| std::mem::take(&mut *executions.borrow_mut()));
+    let _guard = SuspendedExecutions { executions };
+    f()
+}
+
 fn with_remapped_lora_execution<T>(
     remap: LoraRowRemap,
     f: impl FnOnce() -> Result<T>,
@@ -1149,6 +1169,46 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(!called.get());
+    }
+
+    #[test]
+    fn suspension_hides_every_scope_and_restores_them() {
+        let registry = LoraLayerRegistry::new();
+        let outer = Arc::new(LoraExecution::new(registry.runtime_id(), vec![Some(1)]));
+        let inner = Arc::new(LoraExecution::new(registry.runtime_id(), vec![Some(2); 3]));
+        with_lora_execution(Some(outer.clone()), || {
+            with_lora_execution(Some(inner.clone()), || {
+                without_lora_execution(|| {
+                    assert!(!has_active_lora_execution());
+                    assert!(current_lora_execution(registry.runtime_id()).is_none());
+                    with_lora_execution(Some(outer.clone()), || {
+                        let current = current_lora_execution(registry.runtime_id()).unwrap();
+                        assert!(Arc::ptr_eq(&current, &outer));
+                    });
+                    assert!(!has_active_lora_execution());
+                });
+                let current = current_lora_execution(registry.runtime_id()).unwrap();
+                assert!(Arc::ptr_eq(&current, &inner));
+            });
+            let current = current_lora_execution(registry.runtime_id()).unwrap();
+            assert!(Arc::ptr_eq(&current, &outer));
+        });
+        assert!(!has_active_lora_execution());
+    }
+
+    #[test]
+    fn suspension_is_lifted_after_panic() {
+        let registry = LoraLayerRegistry::new();
+        let execution = Arc::new(LoraExecution::new(registry.runtime_id(), vec![Some(1)]));
+        with_lora_execution(Some(execution.clone()), || {
+            let result = std::panic::catch_unwind(|| {
+                without_lora_execution(|| panic!("suspended scope panic"));
+            });
+            assert!(result.is_err());
+            let current = current_lora_execution(registry.runtime_id()).unwrap();
+            assert!(Arc::ptr_eq(&current, &execution));
+        });
+        assert!(!has_active_lora_execution());
     }
 
     #[test]

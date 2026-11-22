@@ -1,5 +1,5 @@
 use mistralrs_core::{
-    LoraAdapterSpec, LoraRuntimeConfig, NormalLoaderBuilder, NormalSpecificConfig,
+    LoraAdapterSpec, LoraRuntimeConfig, MtpConfig, NormalLoaderBuilder, NormalSpecificConfig,
 };
 
 use crate::{
@@ -75,6 +75,11 @@ impl LoraModelBuilder {
 
         maybe_initialize_logging(self.text_model.with_logging);
 
+        let builtin_mtp = self
+            .text_model
+            .mtp_config
+            .as_ref()
+            .is_some_and(MtpConfig::is_builtin);
         let loader = NormalLoaderBuilder::new(
             config,
             self.text_model.chat_template,
@@ -84,6 +89,7 @@ impl LoraModelBuilder {
             self.text_model.jinja_explicit,
         )
         .with_lora(self.adapters, self.runtime_config)
+        .with_mtp(builtin_mtp)
         .build(self.text_model.loader_type)?;
 
         let (pipeline, scheduler_config, add_model_config) =

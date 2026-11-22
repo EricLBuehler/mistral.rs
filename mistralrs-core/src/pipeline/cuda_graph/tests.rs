@@ -1297,6 +1297,203 @@ fn speculative_state_budget_evicts_lru_entries_per_device() {
 }
 
 #[test]
+fn padded_verify_step_routes_every_query_row_and_leaves_pad_rows_on_the_base() -> anyhow::Result<()>
+{
+    const VERIFY_ROWS: usize = 3;
+    const BUCKET: usize = 4;
+    const ADAPTER_SLOT: u32 = 5;
+    const BASE: u32 = mistralrs_quant::LORA_BASE_SLOT;
+    let table = vec![1, 2];
+    let metadata = Arc::new(DecodePagedRows {
+        slot_mappings: vec![vec![37, 38, 39], vec![37, 38, 39]],
+        block_tables: BlockTableSnapshot::from_owned_sequence_tables(
+            vec![table.clone(), table],
+            VERIFY_ROWS,
+        ),
+        context_lens: vec![38, 39, 40, 38, 39, 40],
+        full_context_lens: vec![38, 39, 40, 38, 39, 40],
+        query_len: VERIFY_ROWS,
+        block_size: 32,
+        use_standard_metadata: false,
+        max_paged_context_len: 128,
+        sliding_window: None,
+        decode_window: 1,
+        devices: vec![Device::Cpu],
+        num_kv_heads: 4,
+    })
+    .build_materialized()?;
+    let execution = mistralrs_quant::LoraExecution::from_sequence_slots(
+        mistralrs_quant::LoraLayerRegistry::new().runtime_id(),
+        &[None, Some(ADAPTER_SLOT)],
+        VERIFY_ROWS,
+    );
+    let input_ids = Tensor::zeros((2, VERIFY_ROWS), DType::U32, &Device::Cpu)?;
+    let inputs = |lora_slots| CudaGraphDecodeStepInputs {
+        input_ids: &input_ids,
+        seqlen_offsets: &[37, 37],
+        context_lens: &[(0, VERIFY_ROWS), (0, VERIFY_ROWS)],
+        position_ids: &[40, 40],
+        metadata: &metadata,
+        state_indices: None,
+        pad_slot: None,
+        lora_slots,
+    };
+
+    let exact = CudaGraphDecodeStep::padded(inputs(Some(execution.row_slots())), 2)?
+        .expect("an exact bucket needs no padding");
+    assert_eq!(
+        exact.lora_slots.as_deref(),
+        Some(&[BASE, BASE, BASE, ADAPTER_SLOT, ADAPTER_SLOT, ADAPTER_SLOT][..])
+    );
+
+    let padded = CudaGraphDecodeStep::padded(inputs(Some(execution.row_slots())), BUCKET)?
+        .expect("decode rows permit padding");
+    assert_eq!(padded.real_batch, 2);
+    assert_eq!(padded.input_ids.dims(), &[BUCKET, VERIFY_ROWS]);
+    let slots = padded.lora_slots.as_deref().expect("adapter step");
+    assert_eq!(slots.len(), BUCKET * VERIFY_ROWS);
+    assert_eq!(
+        &slots[..2 * VERIFY_ROWS],
+        exact.lora_slots.as_deref().unwrap()
+    );
+    assert!(slots[2 * VERIFY_ROWS..].iter().all(|slot| *slot == BASE));
+
+    let base = CudaGraphDecodeStep::padded(inputs(None), BUCKET)?.expect("base step");
+    assert!(base.lora_slots.is_none());
+    Ok(())
+}
+
+#[test]
+fn verify_width_lora_graph_restages_every_row_and_retires_without_the_base_graph(
+) -> anyhow::Result<()> {
+    const VERIFY_ROWS: usize = 3;
+    const BATCH: usize = 2;
+    const CAPTURED_SLOT: u32 = 5;
+    const REPLAYED_SLOT: u32 = 9;
+    const EPOCH: u64 = 3;
+    const TOKEN: u32 = 7;
+    let device = Device::new_cuda(0)?;
+    let table = vec![1, 2];
+    let metadata = Arc::new(DecodePagedRows {
+        slot_mappings: vec![vec![37, 38, 39], vec![37, 38, 39]],
+        block_tables: BlockTableSnapshot::from_owned_sequence_tables(
+            vec![table.clone(), table],
+            VERIFY_ROWS,
+        ),
+        context_lens: vec![38, 39, 40, 38, 39, 40],
+        full_context_lens: vec![38, 39, 40, 38, 39, 40],
+        query_len: VERIFY_ROWS,
+        block_size: 32,
+        use_standard_metadata: false,
+        max_paged_context_len: 128,
+        sliding_window: None,
+        decode_window: 1,
+        devices: vec![device.clone()],
+        num_kv_heads: 4,
+    })
+    .build_materialized()?;
+    let initial_ids = Tensor::ones((BATCH, VERIFY_ROWS), DType::U32, &device)?;
+    let base_key = CudaDecodeGraphKey::new(
+        &initial_ids,
+        &metadata,
+        32,
+        RecurrentBatchKind::SpeculativeDecode,
+    )?;
+    let lora_key = base_key
+        .clone()
+        .with_adapters(CudaGraphAdapterFlavor::Lora { epoch: EPOCH });
+    let captured_slots = [CAPTURED_SLOT; BATCH * VERIFY_ROWS];
+    let mut staged = None;
+    let lora = CudaGraphLoraBinding::new(
+        std::slice::from_ref(&device),
+        &captured_slots,
+        |mut buffers| {
+            staged = buffers.pop().map(|(_, buffer)| buffer);
+            Arc::new(mistralrs_quant::LoraExecution::new(
+                mistralrs_quant::LoraLayerRegistry::new().runtime_id(),
+                vec![Some(CAPTURED_SLOT); BATCH * VERIFY_ROWS],
+            ))
+        },
+    )?;
+    let staged = staged.expect("one staged row slot buffer");
+    assert_eq!(staged.dims(), &[BATCH * VERIFY_ROWS]);
+    let base_forward = |input_ids: &Tensor| input_ids.to_dtype(DType::F32);
+    let lora_forward = |input_ids: &Tensor| {
+        let slots = staged.reshape((BATCH, VERIFY_ROWS))?.to_dtype(DType::F32)?;
+        input_ids.to_dtype(DType::F32)?.broadcast_add(&slots)
+    };
+    let capture_ctx = |key: &CudaDecodeGraphKey, warmup_logits, lora| CudaDecodeGraphCaptureCtx {
+        key: key.clone(),
+        input_ids: &initial_ids,
+        seqlen_offsets: &[37, 37],
+        position_ids: &[40, 40],
+        block_size: 32,
+        kv_cache: &[],
+        metadata: &metadata,
+        model_metadata: None,
+        activation_dtype: DType::F32,
+        warmup_logits,
+        state_indices: None,
+        lora,
+        real_batch: BATCH,
+    };
+    let mut state = CudaDecodeGraphState::default();
+    state.observe_adapter_epoch(EPOCH);
+    let base_warmup = base_forward(&initial_ids)?;
+    state.insert(capture_cuda_decode_graph(
+        capture_ctx(&base_key, &base_warmup, None),
+        |input_ids, _| base_forward(input_ids),
+    )?);
+    let lora_warmup = lora_forward(&initial_ids)?;
+    state.insert(capture_cuda_decode_graph(
+        capture_ctx(&lora_key, &lora_warmup, Some(lora)),
+        |input_ids, _| lora_forward(input_ids),
+    )?);
+
+    let step = |lora_slots| -> candle_core::Result<CudaGraphDecodeStep> {
+        Ok(CudaGraphDecodeStep {
+            input_ids: Tensor::full(TOKEN, (BATCH, VERIFY_ROWS), &device)?,
+            seqlen_offsets: vec![37, 37],
+            context_lens: vec![(0, VERIFY_ROWS), (0, VERIFY_ROWS)],
+            position_ids: vec![40, 40],
+            metadata: metadata.clone(),
+            state_indices: None,
+            lora_slots,
+            real_batch: BATCH,
+        })
+    };
+    let mut replayed_slots = vec![REPLAYED_SLOT; VERIFY_ROWS];
+    replayed_slots.extend([CAPTURED_SLOT; VERIFY_ROWS]);
+    let replay = state
+        .replay(
+            &lora_key,
+            &step(Some(replayed_slots))?,
+            CudaDecodeGraphReplayInput::Host,
+        )?
+        .expect("captured LoRA verify graph missing");
+    device.synchronize()?;
+    assert_eq!(
+        replay.logits.to_vec2::<f32>()?,
+        vec![vec![16.0; VERIFY_ROWS], vec![12.0; VERIFY_ROWS]]
+    );
+    drop(replay);
+
+    state.block_lora_capture();
+    assert!(state.lora_capture_blocked());
+    assert!(!state.disabled());
+    assert!(!state.contains(&lora_key));
+    let replay = state
+        .replay(&base_key, &step(None)?, CudaDecodeGraphReplayInput::Host)?
+        .expect("base verify graph must outlive a failed LoRA capture");
+    device.synchronize()?;
+    assert_eq!(
+        replay.logits.to_vec2::<f32>()?,
+        vec![vec![7.0; VERIFY_ROWS]; BATCH]
+    );
+    Ok(())
+}
+
+#[test]
 fn one_token_continuation_advances_host_decode_state() -> anyhow::Result<()> {
     let rows = Arc::new(
         DecodePagedRows {
