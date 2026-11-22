@@ -573,7 +573,40 @@ impl LoraExecution {
         self.row_slots.iter().any(|slot| *slot != LORA_BASE_SLOT)
     }
 
+    // A repeated staged row is a device copy, redone on every scope entry so a capture records it.
+    fn restage_repeated_row(&self, source: &Self, row: usize) -> Result<()> {
+        let source = source
+            .device_row_slots
+            .lock()
+            .expect("LoRA row slot buffers poisoned");
+        let mut repeated = self
+            .device_row_slots
+            .lock()
+            .expect("LoRA row slot buffers poisoned");
+        let rows = self.row_slots.len();
+        for (location, buffer) in source.iter() {
+            let slots = buffer.narrow(0, row, 1)?.broadcast_as(rows)?.contiguous()?;
+            match repeated.get(location) {
+                Some(target) => target.slice_set(&slots, 0, 0)?,
+                None => {
+                    repeated.insert(*location, slots);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn remap_rows(&self, remap: LoraRowRemap) -> Result<Arc<Self>> {
+        let execution = self.cached_remap(remap)?;
+        if let (true, LoraRowRemap::Repeat { row, rows }) = (self.staged_row_slots, remap) {
+            if rows != 0 {
+                execution.restage_repeated_row(self, row)?;
+            }
+        }
+        Ok(execution)
+    }
+
+    fn cached_remap(&self, remap: LoraRowRemap) -> Result<Arc<Self>> {
         if let Some(execution) = self
             .row_remaps
             .lock()

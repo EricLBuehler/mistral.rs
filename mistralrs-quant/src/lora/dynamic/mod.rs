@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "cuda"))]
+mod capture_tests;
 #[cfg(any(feature = "cuda", test))]
 mod cuda;
 #[cfg(feature = "cuda")]

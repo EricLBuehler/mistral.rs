@@ -33,6 +33,7 @@ fn validate_weights(
     Ok(())
 }
 
+/// `base_output` must be the caller's own buffer: the CUDA kernels add the deltas into it.
 pub(crate) fn add_delta(
     execution: &LoraExecution,
     site: &LoraSiteHandle,

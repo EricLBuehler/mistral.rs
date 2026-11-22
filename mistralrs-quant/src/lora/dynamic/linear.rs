@@ -107,7 +107,7 @@ impl QuantMethod for DynamicLoraLinear {
         let Some(execution) = current_lora_execution(self.runtime_id) else {
             return Ok(output);
         };
-        if !execution.site_is_active(&self.site)? {
+        if !execution.site_is_routed(&self.site)? {
             return Ok(output);
         }
         add_delta(&execution, &self.site, input, output)

@@ -4,6 +4,8 @@ use candle_core::DType;
 use super::{LoraExecution, LoraSiteHandle};
 
 const CUDA_EXPAND_WARPS: usize = 8;
+/// Shrink blocks one launch may spread a batch's rank rows over; past it a block walks several rank rows.
+const CUDA_SHRINK_BLOCK_BUDGET: usize = 1 << 12;
 
 /// One slot of a linear site's device table. A zero rank leaves the row untouched.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -34,14 +36,19 @@ struct CudaLayout<'a> {
     input_offset: usize,
 }
 
+// The kernels load half-precision values as aligned pairs.
+fn pair_aligned(dtype: DType, offset: usize) -> bool {
+    dtype == DType::F32 || offset.is_multiple_of(2)
+}
+
 fn plan_cuda(layout: CudaLayout<'_>) -> Option<CudaPlan> {
-    if !matches!(layout.input_dtype, DType::F16 | DType::BF16)
+    if !matches!(layout.input_dtype, DType::F32 | DType::F16 | DType::BF16)
         || layout.output_dtype != layout.input_dtype
         || !layout.input_contiguous
         || !layout.output_contiguous
         || layout.input_dims.len() < 2
         || layout.input_dims.len() != layout.output_dims.len()
-        || !layout.input_offset.is_multiple_of(2)
+        || !pair_aligned(layout.input_dtype, layout.input_offset)
     {
         return None;
     }
@@ -94,7 +101,7 @@ fn adapter_supported(layout: AdapterLayout<'_>, plan: CudaPlan) -> bool {
         || layout.b_dims.len() != 2
         || !layout.a_contiguous
         || !layout.b_contiguous
-        || !layout.a_offset.is_multiple_of(2)
+        || !pair_aligned(plan.dtype, layout.a_offset)
     {
         return false;
     }
@@ -109,31 +116,34 @@ fn adapter_supported(layout: AdapterLayout<'_>, plan: CudaPlan) -> bool {
     (layout.scale as f32).is_finite()
 }
 
-// Both kernels index their grid with an i32 block id.
+/// Shrink blocks per row: one per rank row while the batch fits the budget, so decode latency stays one dot deep.
+fn shrink_rank_blocks(plan: CudaPlan, max_rank: usize) -> usize {
+    (CUDA_SHRINK_BLOCK_BUDGET / plan.rows).clamp(1, max_rank)
+}
+
+// Every kernel indexes its grid with an i32 block id.
 fn grid_supported(plan: CudaPlan, max_rank: usize) -> bool {
-    let output_blocks = plan.output_features.div_ceil(CUDA_EXPAND_WARPS);
-    plan.rows
-        .checked_mul(max_rank)
-        .is_some_and(|v| v <= i32::MAX as usize)
+    let blocks_per_row = plan.output_features.div_ceil(CUDA_EXPAND_WARPS);
+    max_rank <= i32::MAX as usize
         && plan
             .rows
-            .checked_mul(output_blocks)
+            .checked_mul(blocks_per_row)
             .is_some_and(|v| v <= i32::MAX as usize)
 }
 
 #[cfg(feature = "cuda")]
 use candle_core::{
     cuda::{
-        cudarc::driver::{DevicePtr, DevicePtrMut, DeviceRepr},
+        cudarc::driver::{sys::CUstream, DevicePtr, DevicePtrMut, DeviceRepr},
         CudaDType,
     },
-    CudaDevice, CudaStorage, Result, Shape, Storage, Tensor, WithDType,
+    CpuStorage, CudaDevice, CudaStorage, InplaceOp1, Layout, Result, Storage, Tensor, WithDType,
 };
 #[cfg(feature = "cuda")]
 use half::{bf16, f16};
 
 #[cfg(feature = "cuda")]
-use crate::utils::slice_ptr_on_stream;
+use crate::utils::{slice_ptr_mut_on_stream, slice_ptr_on_stream};
 
 #[cfg(feature = "cuda")]
 use super::slot_table::{tensor_ptr, LinearSlotTable};
@@ -141,8 +151,10 @@ use super::slot_table::{tensor_ptr, LinearSlotTable};
 #[cfg(feature = "cuda")]
 unsafe impl DeviceRepr for LoraSlotDescriptor {}
 
+/// Arguments of one shrink and expand launch pair.
 #[cfg(feature = "cuda")]
-struct CudaLaunch {
+#[repr(C)]
+pub(super) struct DynamicLoraLaunch {
     input: u64,
     table: u64,
     row_slots: u64,
@@ -153,12 +165,14 @@ struct CudaLaunch {
     input_features: i32,
     output_features: i32,
     max_rank: i32,
-    stream: candle_core::cuda::cudarc::driver::sys::CUstream,
+    rank_blocks: i32,
 }
 
 #[cfg(feature = "cuda")]
 trait CudaLoraElement: CudaDType + DeviceRepr + WithDType {
-    unsafe fn launch(args: CudaLaunch) -> i32;
+    unsafe fn launch(args: &DynamicLoraLaunch, stream: CUstream) -> i32;
+
+    // The reference math scales in the activation dtype.
     fn rounded_scale(scale: f64) -> f32;
 }
 
@@ -168,20 +182,8 @@ impl CudaLoraElement for f16 {
         <f16 as WithDType>::from_f64(scale).to_f32()
     }
 
-    unsafe fn launch(args: CudaLaunch) -> i32 {
-        super::cuda_ffi::launch_dynamic_lora_f16(
-            args.input as *const f16,
-            args.table as *const LoraSlotDescriptor,
-            args.row_slots as *const u32,
-            args.hidden as *mut f16,
-            args.output as *mut f16,
-            args.rows,
-            args.num_slots,
-            args.input_features,
-            args.output_features,
-            args.max_rank,
-            args.stream,
-        )
+    unsafe fn launch(args: &DynamicLoraLaunch, stream: CUstream) -> i32 {
+        super::cuda_ffi::launch_dynamic_lora_f16(args, stream)
     }
 }
 
@@ -191,20 +193,19 @@ impl CudaLoraElement for bf16 {
         <bf16 as WithDType>::from_f64(scale).to_f32()
     }
 
-    unsafe fn launch(args: CudaLaunch) -> i32 {
-        super::cuda_ffi::launch_dynamic_lora_bf16(
-            args.input as *const bf16,
-            args.table as *const LoraSlotDescriptor,
-            args.row_slots as *const u32,
-            args.hidden as *mut bf16,
-            args.output as *mut bf16,
-            args.rows,
-            args.num_slots,
-            args.input_features,
-            args.output_features,
-            args.max_rank,
-            args.stream,
-        )
+    unsafe fn launch(args: &DynamicLoraLaunch, stream: CUstream) -> i32 {
+        super::cuda_ffi::launch_dynamic_lora_bf16(args, stream)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl CudaLoraElement for f32 {
+    fn rounded_scale(scale: f64) -> f32 {
+        <f32 as WithDType>::from_f64(scale)
+    }
+
+    unsafe fn launch(args: &DynamicLoraLaunch, stream: CUstream) -> i32 {
+        super::cuda_ffi::launch_dynamic_lora_f32(args, stream)
     }
 }
 
@@ -284,41 +285,34 @@ fn build_slot_table<T: CudaLoraElement>(
 }
 
 #[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
 struct CudaRun<'a> {
     device: &'a CudaDevice,
     input: &'a Tensor,
-    base_output: &'a Tensor,
     row_slots: &'a Tensor,
     table: &'a LinearSlotTable,
     plan: CudaPlan,
 }
 
 #[cfg(feature = "cuda")]
-fn run_cuda<T: CudaLoraElement>(run: CudaRun<'_>) -> Result<Tensor> {
+fn run_cuda<T: CudaLoraElement>(
+    run: &CudaRun<'_>,
+    output: &mut CudaStorage,
+    output_layout: &Layout,
+) -> Result<()> {
     let CudaRun {
         device,
         input,
-        base_output,
         row_slots,
         table,
         plan,
-    } = run;
+    } = *run;
     let (input_storage, input_layout) = input.storage_and_layout();
     let Storage::Cuda(input_storage) = &*input_storage else {
         candle_core::bail!("dynamic LoRA CUDA input storage is not CUDA");
     };
     let input_slice = input_storage.as_cuda_slice::<T>()?;
-
-    let (base_storage, base_layout) = base_output.storage_and_layout();
-    let Storage::Cuda(base_storage) = &*base_storage else {
-        candle_core::bail!("dynamic LoRA CUDA output storage is not CUDA");
-    };
-    let base_slice = base_storage.as_cuda_slice::<T>()?;
-    let output_len = base_output.elem_count();
-    let base_view =
-        base_slice.slice(base_layout.start_offset()..base_layout.start_offset() + output_len);
-    let mut output = unsafe { device.alloc::<T>(output_len)? };
-    device.memcpy_dtod(&base_view, &mut output)?;
+    let output_slice = output.as_cuda_slice_mut::<T>()?;
 
     let (slots_storage, slots_layout) = row_slots.storage_and_layout();
     let Storage::Cuda(slots_storage) = &*slots_storage else {
@@ -334,36 +328,83 @@ fn run_cuda<T: CudaLoraElement>(run: CudaRun<'_>) -> Result<Tensor> {
     let (table_ptr, _table_guard) = table.descriptors.device_ptr(&stream);
     let mut hidden = unsafe { device.alloc::<T>(plan.rows * table.max_rank)? };
     let (hidden_ptr, hidden_guard) = hidden.device_ptr_mut(&stream);
-    let (output_ptr, output_guard) = output.device_ptr_mut(&stream);
+    let (output_ptr, output_guard) =
+        slice_ptr_mut_on_stream(output_slice, output_layout.start_offset(), &stream);
     let status = unsafe {
-        T::launch(CudaLaunch {
-            input: input_ptr,
-            table: table_ptr,
-            row_slots: slots_ptr,
-            hidden: hidden_ptr,
-            output: output_ptr,
-            rows: plan.rows as i32,
-            num_slots: table.descriptors.len() as i32,
-            input_features: plan.input_features as i32,
-            output_features: plan.output_features as i32,
-            max_rank: table.max_rank as i32,
-            stream: stream.cu_stream(),
-        })
+        T::launch(
+            &DynamicLoraLaunch {
+                input: input_ptr,
+                table: table_ptr,
+                row_slots: slots_ptr,
+                hidden: hidden_ptr,
+                output: output_ptr,
+                rows: plan.rows as i32,
+                num_slots: table.descriptors.len() as i32,
+                input_features: plan.input_features as i32,
+                output_features: plan.output_features as i32,
+                max_rank: table.max_rank as i32,
+                rank_blocks: shrink_rank_blocks(plan, table.max_rank) as i32,
+            },
+            stream.cu_stream(),
+        )
     };
     drop(hidden_guard);
     drop(output_guard);
     if status != 0 {
         candle_core::bail!("dynamic LoRA CUDA kernel launch failed with CUDA error {status}");
     }
-
-    let storage = CudaStorage::wrap_cuda_slice(output, device.clone());
-    Ok(Tensor::from((
-        Storage::Cuda(storage),
-        Shape::from(base_output.dims()),
-    )))
+    Ok(())
 }
 
-/// Adds every row's adapter delta with one slot-indexed launch, whichever adapters the rows use.
+#[cfg(feature = "cuda")]
+struct LinearLoraInplace<'a>(CudaRun<'a>);
+
+#[cfg(feature = "cuda")]
+impl InplaceOp1 for LinearLoraInplace<'_> {
+    fn name(&self) -> &'static str {
+        "dynamic-lora-inplace"
+    }
+
+    fn cpu_fwd(&self, _storage: &mut CpuStorage, _layout: &Layout) -> Result<()> {
+        candle_core::bail!("dynamic LoRA in-place accumulation requires CUDA storage")
+    }
+
+    fn cuda_fwd(&self, storage: &mut CudaStorage, layout: &Layout) -> Result<()> {
+        match self.0.plan.dtype {
+            DType::F16 => run_cuda::<f16>(&self.0, storage, layout),
+            DType::BF16 => run_cuda::<bf16>(&self.0, storage, layout),
+            _ => run_cuda::<f32>(&self.0, storage, layout),
+        }
+    }
+}
+
+// The in-place launch reads `input` while it writes `output`.
+#[cfg(feature = "cuda")]
+fn buffers_overlap(input: &Tensor, output: &Tensor, device: &CudaDevice) -> Result<bool> {
+    let stream = device.cuda_stream();
+    let (Some(input_ptr), Some(output_ptr)) =
+        (tensor_ptr(input, &stream)?, tensor_ptr(output, &stream)?)
+    else {
+        return Ok(true);
+    };
+    let bytes = |tensor: &Tensor| (tensor.elem_count() * tensor.dtype().size_in_bytes()) as u64;
+    Ok(input_ptr < output_ptr + bytes(output) && output_ptr < input_ptr + bytes(input))
+}
+
+// A view the kernels cannot read directly is copied on the device, which a capture records too.
+#[cfg(feature = "cuda")]
+fn kernel_input(input: &Tensor) -> Result<Tensor> {
+    if !input.is_contiguous() {
+        return input.contiguous();
+    }
+    if pair_aligned(input.dtype(), input.layout().start_offset()) {
+        Ok(input.clone())
+    } else {
+        input.copy()
+    }
+}
+
+/// Adds every row's adapter delta in `base_output`'s own buffer; None leaves it untouched for the reference math.
 #[cfg(feature = "cuda")]
 pub(crate) fn try_add_delta_cuda(
     execution: &LoraExecution,
@@ -371,48 +412,57 @@ pub(crate) fn try_add_delta_cuda(
     input: &Tensor,
     base_output: &Tensor,
 ) -> Result<Option<Tensor>> {
-    if !input.device().is_cuda() || base_output.device().location() != input.device().location() {
+    if !input.device().is_cuda()
+        || base_output.device().location() != input.device().location()
+        || !matches!(input.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        || base_output.dtype() != input.dtype()
+    {
         return Ok(None);
     }
+    let input = &kernel_input(input)?;
+    let output = base_output.contiguous()?;
     let Some(plan) = plan_cuda(CudaLayout {
         input_dtype: input.dtype(),
-        output_dtype: base_output.dtype(),
+        output_dtype: output.dtype(),
         input_dims: input.dims(),
-        output_dims: base_output.dims(),
+        output_dims: output.dims(),
         route_rows: execution.row_slots().len(),
         input_contiguous: input.is_contiguous(),
-        output_contiguous: base_output.is_contiguous(),
+        output_contiguous: output.is_contiguous(),
         input_offset: input.layout().start_offset(),
     }) else {
         return Ok(None);
     };
 
     let device = input.device().as_cuda_device()?;
+    if buffers_overlap(input, &output, device)? {
+        return Ok(None);
+    }
     let table = execution
         .resident()
         .cuda_tables()
         .linear(site.id()?, device, || match plan.dtype {
             DType::F16 => build_slot_table::<f16>(execution, site, plan, device),
-            _ => build_slot_table::<bf16>(execution, site, plan, device),
+            DType::BF16 => build_slot_table::<bf16>(execution, site, plan, device),
+            _ => build_slot_table::<f32>(execution, site, plan, device),
         })?;
     let Some(table) =
         table.filter(|table| table.dtype == plan.dtype && grid_supported(plan, table.max_rank))
     else {
         return Ok(None);
     };
+    if table.max_rank == 0 {
+        return Ok(Some(output));
+    }
     let row_slots = execution.device_row_slots(input.device())?;
-    let run = CudaRun {
+    output.inplace_op1(&LinearLoraInplace(CudaRun {
         device,
         input,
-        base_output,
         row_slots: &row_slots,
         table: &table,
         plan,
-    };
-    match plan.dtype {
-        DType::F16 => run_cuda::<f16>(run).map(Some),
-        _ => run_cuda::<bf16>(run).map(Some),
-    }
+    }))?;
+    Ok(Some(output))
 }
 
 #[cfg(test)]
@@ -445,6 +495,14 @@ mod tests {
         assert_eq!(std::mem::offset_of!(LoraSlotDescriptor, scale), 20);
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn launch_abi_matches_cuda() {
+        assert_eq!(std::mem::size_of::<DynamicLoraLaunch>(), 64);
+        assert_eq!(std::mem::offset_of!(DynamicLoraLaunch, rows), 40);
+        assert_eq!(std::mem::offset_of!(DynamicLoraLaunch, rank_blocks), 60);
+    }
+
     #[test]
     fn cuda_dispatch_accepts_decode_and_prefill_inputs() {
         let rank_two = plan_cuda(cuda_layout(DType::F16, &[4, 4096], &[4, 11008], 4));
@@ -459,11 +517,12 @@ mod tests {
         );
         assert!(plan_cuda(cuda_layout(DType::BF16, &[4, 1, 4096], &[4, 1, 11008], 4,)).is_some());
         assert!(plan_cuda(cuda_layout(DType::F16, &[4, 2, 4096], &[4, 2, 11008], 8,)).is_some());
+        assert!(plan_cuda(cuda_layout(DType::F32, &[4, 4096], &[4, 4096], 4,)).is_some());
     }
 
     #[test]
     fn cuda_dispatch_rejects_dtype_and_layout_mismatches() {
-        assert!(plan_cuda(cuda_layout(DType::F32, &[4, 4096], &[4, 4096], 4,)).is_none());
+        assert!(plan_cuda(cuda_layout(DType::F64, &[4, 4096], &[4, 4096], 4,)).is_none());
         assert!(plan_cuda(cuda_layout(DType::F16, &[4, 4095], &[4, 4096], 4)).is_none());
 
         let mut non_contiguous = cuda_layout(DType::F16, &[4, 4096], &[4, 4096], 4);
@@ -473,6 +532,9 @@ mod tests {
         let mut unaligned = cuda_layout(DType::F16, &[4, 4096], &[4, 4096], 4);
         unaligned.input_offset = 1;
         assert!(plan_cuda(unaligned).is_none());
+        let mut unpaired = cuda_layout(DType::F32, &[4, 4096], &[4, 4096], 4);
+        unpaired.input_offset = 1;
+        assert!(plan_cuda(unpaired).is_some());
         assert!(plan_cuda(cuda_layout(DType::F16, &[4, 4096], &[4, 4096], 3,)).is_none());
     }
 
@@ -528,15 +590,38 @@ mod tests {
     }
 
     #[test]
-    fn grid_is_bounded_by_rows_times_table_rank() {
+    fn grid_does_not_grow_with_the_table_rank() {
         let plan = |rows| {
             plan_cuda(cuda_layout(DType::F16, &[rows, 4096], &[rows, 11008], rows))
                 .expect("valid CUDA layout")
         };
         assert!(grid_supported(plan(4), 4096));
-        assert!(grid_supported(plan(1 << 20), 1024));
-        assert!(!grid_supported(plan(1 << 20), 4096));
+        assert!(grid_supported(plan(1 << 20), 16));
+        assert!(grid_supported(plan(1 << 20), 4096));
         assert!(!grid_supported(plan(1 << 21), 16));
+    }
+
+    #[test]
+    fn shrink_blocks_follow_the_batch_size() {
+        let plan = |rows| {
+            plan_cuda(cuda_layout(
+                DType::BF16,
+                &[rows, 4096],
+                &[rows, 11008],
+                rows,
+            ))
+            .expect("valid CUDA layout")
+        };
+        assert_eq!(shrink_rank_blocks(plan(1), 256), 256);
+        assert_eq!(
+            shrink_rank_blocks(plan(CUDA_SHRINK_BLOCK_BUDGET / 8), 256),
+            8
+        );
+        assert_eq!(shrink_rank_blocks(plan(CUDA_SHRINK_BLOCK_BUDGET / 8), 4), 4);
+        assert_eq!(
+            shrink_rank_blocks(plan(CUDA_SHRINK_BLOCK_BUDGET * 2), 256),
+            1
+        );
     }
 
     #[cfg(feature = "cuda")]
@@ -563,7 +648,55 @@ mod tests {
     #[cfg(feature = "cuda")]
     const TEST_LOW_RANK: usize = 2;
     #[cfg(feature = "cuda")]
-    const TEST_HIGH_RANK: usize = 40;
+    const TEST_HIGH_RANK: usize = 29;
+    // Past one warp of expand lanes.
+    #[cfg(feature = "cuda")]
+    const TEST_WIDE_RANK: usize = 40;
+    #[cfg(feature = "cuda")]
+    const TEST_DTYPES: [DType; 3] = [DType::F16, DType::BF16, DType::F32];
+
+    #[cfg(feature = "cuda")]
+    struct TestShape {
+        input: usize,
+        output: usize,
+    }
+
+    #[cfg(feature = "cuda")]
+    const SMALL_SHAPE: TestShape = TestShape {
+        input: TEST_INPUT,
+        output: TEST_OUTPUT,
+    };
+    // Wide enough that every thread sums several pairs.
+    #[cfg(feature = "cuda")]
+    const WIDE_SHAPE: TestShape = TestShape {
+        input: 1536,
+        output: 197,
+    };
+
+    #[cfg(feature = "cuda")]
+    fn shaped_weights(
+        shape: &TestShape,
+        rank: usize,
+        scale: f64,
+        dtype: DType,
+        device: &candle_core::Device,
+    ) -> candle_core::Result<super::super::LoraWeights> {
+        super::super::LoraWeights::new(
+            cuda_tensor(
+                &ramp(rank * shape.input, 7, 0.125),
+                &[rank, shape.input],
+                dtype,
+                device,
+            )?,
+            cuda_tensor(
+                &ramp(shape.output * rank, 5, 0.25),
+                &[shape.output, rank],
+                dtype,
+                device,
+            )?,
+            scale,
+        )
+    }
 
     #[cfg(feature = "cuda")]
     fn test_weights(
@@ -572,21 +705,16 @@ mod tests {
         dtype: DType,
         device: &candle_core::Device,
     ) -> candle_core::Result<super::super::LoraWeights> {
-        super::super::LoraWeights::new(
-            cuda_tensor(
-                &ramp(rank * TEST_INPUT, 7, 0.125),
-                &[rank, TEST_INPUT],
-                dtype,
-                device,
-            )?,
-            cuda_tensor(
-                &ramp(TEST_OUTPUT * rank, 5, 0.25),
-                &[TEST_OUTPUT, rank],
-                dtype,
-                device,
-            )?,
-            scale,
-        )
+        shaped_weights(&SMALL_SHAPE, rank, scale, dtype, device)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn tolerance(dtype: DType) -> f32 {
+        match dtype {
+            DType::BF16 => 0.03,
+            DType::F16 => 0.01,
+            _ => 1e-4,
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -604,6 +732,18 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    // The kernels add into the buffer they are given, so each run gets its own copy of the base.
+    #[cfg(feature = "cuda")]
+    fn add_delta_cuda(
+        execution: &LoraExecution,
+        site: &LoraSiteHandle,
+        input: &Tensor,
+        base: &Tensor,
+    ) -> candle_core::Result<Tensor> {
+        Ok(try_add_delta_cuda(execution, site, input, &base.copy()?)?
+            .expect("supported CUDA layout"))
     }
 
     // Slots 0 and 1 target the site with different ranks, slot 2 only targets another site.
@@ -628,14 +768,18 @@ mod tests {
         )?;
         registry.finalize()?;
         let sequence_slots = [Some(1), None, Some(0), Some(2), Some(1), None];
-        for sequence_length in [1, 3] {
+        // The longest sequences leave fewer shrink blocks than rank rows.
+        let cases = [1, 3, 16, 160]
+            .into_iter()
+            .flat_map(|length| [TEST_HIGH_RANK, TEST_WIDE_RANK].map(|rank| (length, rank)));
+        for (sequence_length, high_rank) in cases {
             let mut execution = LoraExecution::from_sequence_slots(
                 registry.runtime_id(),
                 &sequence_slots,
                 sequence_length,
             );
             execution.insert(&site, 0, test_weights(TEST_LOW_RANK, 1.0, dtype, device)?)?;
-            execution.insert(&site, 1, test_weights(TEST_HIGH_RANK, 0.5, dtype, device)?)?;
+            execution.insert(&site, 1, test_weights(high_rank, 0.5, dtype, device)?)?;
             execution.insert(
                 &other_site,
                 2,
@@ -656,14 +800,9 @@ mod tests {
                 dtype,
                 device,
             )?;
-            let fast = try_add_delta_cuda(&execution, &site, &input, &base)?
-                .expect("supported CUDA layout");
+            let fast = add_delta_cuda(&execution, &site, &input, &base)?;
             let reference = add_delta_reference(&execution, &site, &input, base.clone())?;
-            assert_close(
-                &fast,
-                &reference,
-                if dtype == DType::BF16 { 0.03 } else { 0.01 },
-            )?;
+            assert_close(&fast, &reference, tolerance(dtype))?;
 
             let fast = fast.to_dtype(DType::F32)?.to_vec3::<f32>()?;
             let base = base.to_dtype(DType::F32)?.to_vec3::<f32>()?;
@@ -686,8 +825,137 @@ mod tests {
         if !device.is_cuda() {
             return Ok(());
         }
-        check_cuda_dtype(DType::F16, &device)?;
-        check_cuda_dtype(DType::BF16, &device)
+        for dtype in TEST_DTYPES {
+            check_cuda_dtype(dtype, &device)?;
+        }
+        Ok(())
+    }
+
+    // One batch whose shrink blocks walk several rank rows against the same rows as one-rank-per-block batches.
+    #[cfg(feature = "cuda")]
+    fn check_tiled_bits(dtype: DType, device: &candle_core::Device) -> candle_core::Result<()> {
+        use super::super::{LoraLayerRegistry, LoraLinearSpec, LoraSiteKey};
+
+        const ROW_SLOTS: [Option<u32>; 5] = [Some(1), None, Some(0), Some(1), Some(2)];
+        let rows = CUDA_SHRINK_BLOCK_BUDGET / 8 + ROW_SLOTS.len();
+        let registry = LoraLayerRegistry::new();
+        let site = registry.register(
+            LoraSiteKey::new("proj"),
+            LoraLinearSpec::replicated(WIDE_SHAPE.input, WIDE_SHAPE.output),
+            dtype,
+            device.clone(),
+        )?;
+        registry.finalize()?;
+        let row_slots = (0..rows)
+            .map(|row| ROW_SLOTS[row % ROW_SLOTS.len()])
+            .collect::<Vec<_>>();
+        let execution_for = |row_slots: Vec<Option<u32>>| -> candle_core::Result<LoraExecution> {
+            let mut execution = LoraExecution::new(registry.runtime_id(), row_slots);
+            let weights = |rank, scale| shaped_weights(&WIDE_SHAPE, rank, scale, dtype, device);
+            execution.insert(&site, 0, weights(TEST_LOW_RANK, 1.0)?)?;
+            execution.insert(&site, 1, weights(TEST_HIGH_RANK, 0.37)?)?;
+            Ok(execution)
+        };
+        let input = cuda_tensor(
+            &ramp(rows * WIDE_SHAPE.input, 13, 0.0625),
+            &[rows, WIDE_SHAPE.input],
+            dtype,
+            device,
+        )?;
+        let base = cuda_tensor(
+            &ramp(rows * WIDE_SHAPE.output, 11, 0.5),
+            &[rows, WIDE_SHAPE.output],
+            dtype,
+            device,
+        )?;
+        let tiled = add_delta_cuda(&execution_for(row_slots.clone())?, &site, &input, &base)?
+            .to_dtype(DType::F32)?
+            .to_vec2::<f32>()?;
+        let mut per_rank = Vec::with_capacity(rows);
+        for start in (0..rows).step_by(ROW_SLOTS.len()) {
+            let rows = ROW_SLOTS.len().min(rows - start);
+            let execution = execution_for(row_slots[start..start + rows].to_vec())?;
+            let output = add_delta_cuda(
+                &execution,
+                &site,
+                &input.narrow(0, start, rows)?,
+                &base.narrow(0, start, rows)?,
+            )?;
+            per_rank.extend(output.to_dtype(DType::F32)?.to_vec2::<f32>()?);
+        }
+        let bits = |rows: &[Vec<f32>]| {
+            rows.iter()
+                .flatten()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&tiled), bits(&per_rank), "{dtype:?}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn rank_tiled_shrink_matches_the_per_rank_bits() -> candle_core::Result<()> {
+        let device = candle_core::Device::cuda_if_available(0)?;
+        if !device.is_cuda() {
+            return Ok(());
+        }
+        for dtype in TEST_DTYPES {
+            check_tiled_bits(dtype, &device)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn delta_is_added_into_the_base_buffer() -> candle_core::Result<()> {
+        use super::super::{LoraLayerRegistry, LoraLinearSpec, LoraSiteKey};
+
+        let device = candle_core::Device::cuda_if_available(0)?;
+        if !device.is_cuda() {
+            return Ok(());
+        }
+        let dtype = DType::BF16;
+        let registry = LoraLayerRegistry::new();
+        let site = registry.register(
+            LoraSiteKey::new("proj"),
+            LoraLinearSpec::replicated(TEST_INPUT, TEST_INPUT),
+            dtype,
+            device.clone(),
+        )?;
+        registry.finalize()?;
+        let mut execution = LoraExecution::new(registry.runtime_id(), vec![Some(0), None]);
+        let square = TestShape {
+            input: TEST_INPUT,
+            output: TEST_INPUT,
+        };
+        execution.insert(
+            &site,
+            0,
+            shaped_weights(&square, TEST_LOW_RANK, 1.0, dtype, &device)?,
+        )?;
+        let input = cuda_tensor(
+            &ramp(2 * TEST_INPUT, 9, 0.5),
+            &[2, TEST_INPUT],
+            dtype,
+            &device,
+        )?;
+        let base = cuda_tensor(
+            &ramp(2 * TEST_INPUT, 4, 0.5),
+            &[2, TEST_INPUT],
+            dtype,
+            &device,
+        )?;
+        let before = base.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+        let alias = base.clone();
+        assert!(try_add_delta_cuda(&execution, &site, &input, &base)?.is_some());
+        let after = alias.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+        assert_ne!(before[0], after[0]);
+        assert_eq!(before[1], after[1]);
+
+        // A base output sharing the input's buffer has to take the copying reference path.
+        assert!(try_add_delta_cuda(&execution, &site, &input, &input)?.is_none());
+        Ok(())
     }
 
     #[cfg(feature = "cuda")]
@@ -736,8 +1004,7 @@ mod tests {
                 vec![Some(slot), None],
                 arena.clone(),
             );
-            Ok(try_add_delta_cuda(&execution, &site, &input, &base)?
-                .expect("supported CUDA layout"))
+            add_delta_cuda(&execution, &site, &input, &base)
         };
 
         let low_rank = adapter(TEST_LOW_RANK, 1.0)?;
@@ -798,9 +1065,8 @@ mod tests {
         let mut offset = LoraExecution::new(registry.runtime_id(), vec![Some(0)]);
         offset.insert(&site, 0, LoraWeights::new(offset_a, b, 1.0)?)?;
 
-        let fast = try_add_delta_cuda(&aligned, &site, &input, &base)?
-            .expect("aligned BF16 input uses the CUDA path");
-        assert!(try_add_delta_cuda(&offset, &site, &input, &base)?.is_none());
+        let fast = add_delta_cuda(&aligned, &site, &input, &base)?;
+        assert!(try_add_delta_cuda(&offset, &site, &input, &base.copy()?)?.is_none());
         let fallback = super::super::reference::add_delta(&offset, &site, &input, base)?;
         let fast = fast.to_dtype(DType::F32)?.to_vec2::<f32>()?;
         let fallback = fallback.to_dtype(DType::F32)?.to_vec2::<f32>()?;
