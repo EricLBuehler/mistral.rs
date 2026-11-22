@@ -269,8 +269,7 @@ pub(super) async fn submit_paged_step<P: Pipeline + ?Sized>(
                                     seq.prefix_cache_len(),
                                     chunk_size,
                                     block_align,
-                                    prefix_policy
-                                        .replay_for(crate::scheduler::modality_signature(seq)),
+                                    prefix_policy.replay(),
                                     seq.mm_features(),
                                 )
                             })
@@ -606,7 +605,7 @@ fn chunked_prompt_inputs<P: Pipeline + ?Sized>(
                 tokens.len(),
                 *prefix_len,
                 hybrid_recurrent.then_some(block_size),
-                prefix_policy.replay_for(crate::scheduler::modality_signature(seq)),
+                prefix_policy.replay(),
                 seq.mm_features(),
             )
         })

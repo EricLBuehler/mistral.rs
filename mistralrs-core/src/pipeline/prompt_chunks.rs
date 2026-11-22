@@ -702,6 +702,29 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_boundary_counts_media_rows_like_text_rows() {
+        let replay = SpeculativePrefixReplay::NotRequired;
+        let image = [feature(20, 30, MultimodalAttentionPolicy::Causal)];
+        assert_eq!(
+            recurrent_checkpoint_boundary(70, 0, Some(8), replay, &image),
+            recurrent_checkpoint_boundary(70, 0, Some(8), replay, &[])
+        );
+        assert_eq!(
+            effective_recurrent_prefix_boundary(64, 0, 8, replay, &image),
+            Some(64)
+        );
+        // a hit ending inside the image keeps only the blocks in front of it
+        assert_eq!(
+            effective_recurrent_prefix_boundary(40, 0, 8, replay, &image),
+            Some(16)
+        );
+        assert_eq!(
+            effective_recurrent_prefix_boundary(64, 0, 8, SpeculativePrefixReplay::Full, &image),
+            None
+        );
+    }
+
+    #[test]
     fn reusable_prefix_boundary_stays_outside_atomic_media() {
         let chunks = build_prompt_chunk_plan(
             64,

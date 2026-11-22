@@ -523,6 +523,57 @@ fn sequence_cache_admission_excludes_paged_attention() {
     assert!(!PrefixCacheManagerV2::new(1, false, true).accepts_sequence_cache());
 }
 
+fn image_prompt_block_hashes(image_hash: u64) -> Vec<BlockHash> {
+    const IMAGE_TOKEN: u32 = 99;
+    let tokens = [[1, 2], [IMAGE_TOKEN; 2], [IMAGE_TOKEN; 2], [3, 4]].concat();
+    let image = MultiModalFeature {
+        kind: MultimodalKind::Image,
+        item_range: 0..1,
+        hashes: vec![image_hash],
+        offset: 2,
+        length: 4,
+        attention_policy: MultimodalAttentionPolicy::Causal,
+        splittable: false,
+    };
+    compute_block_hashes(&tokens, 2, &[image], &[])
+}
+
+#[test]
+fn auxiliary_checkpoint_of_an_image_prompt_misses_for_a_different_image() -> candle_core::Result<()>
+{
+    let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, true);
+    let cached = image_prompt_block_hashes(11);
+    let owner = *cached.last().unwrap();
+    prefix_cacher.add_paged_recurrent_prefix(
+        owner,
+        cached.clone(),
+        vec![make_recurrent_snapshot()?],
+        Some(Arc::new(TestAuxiliaryPrefixState {
+            bytes: 64,
+            drops: Arc::new(AtomicUsize::new(0)),
+        })),
+    );
+
+    let same_image = image_prompt_block_hashes(11);
+    assert!(prefix_cacher
+        .peek_paged_recurrent_prefix(&same_image)
+        .is_some_and(|checkpoint| checkpoint.auxiliary.is_some()));
+
+    let other_image = image_prompt_block_hashes(22);
+    assert_eq!(other_image[0], cached[0]);
+    assert!(other_image[1..]
+        .iter()
+        .zip(&cached[1..])
+        .all(|(other, cached)| other != cached));
+    assert!(prefix_cacher
+        .peek_paged_recurrent_prefix(&other_image)
+        .is_none());
+    assert!(prefix_cacher
+        .peek_longest_paged_recurrent_prefix(&other_image, other_image.len())
+        .is_none());
+    Ok(())
+}
+
 #[test]
 fn auxiliary_checkpoint_bytes_and_lifetime_follow_lru_entries() -> candle_core::Result<()> {
     let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, true);

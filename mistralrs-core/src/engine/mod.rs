@@ -14,8 +14,8 @@ use crate::{
     },
     prefix_cacher::{PagedPrefixCheckpoint, PrefixCacheManagerV2},
     scheduler::{
-        modality_signature, DefaultSchedulerMethod, DefaultSchedulerOutput,
-        PagedPrefixCacheValidation, PagedPrefixCacheValidator, Scheduler, SchedulerOutput,
+        DefaultSchedulerMethod, DefaultSchedulerOutput, PagedPrefixCacheValidation,
+        PagedPrefixCacheValidator, Scheduler, SchedulerOutput,
     },
     search::{self, rag::SearchPipeline},
     sequence::{SeqStepType, StopReason},
@@ -438,13 +438,13 @@ impl PagedPrefixCacheValidator for HybridPagedPrefixValidator {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             pipeline.speculative_prefix_checkpoint_policy()
         };
-        let uses_auxiliary_state = prefix_policy.uses_auxiliary_state(modality_signature(seq));
+        let uses_auxiliary_state = prefix_policy.uses_auxiliary_state();
         if uses_auxiliary_state {
             if let Some(boundary) = effective_recurrent_prefix_boundary(
                 cached_tokens,
                 0,
                 block_size,
-                prefix_policy.replay_for(modality_signature(seq)),
+                prefix_policy.replay(),
                 seq.mm_features(),
             ) {
                 let n_blocks = boundary / block_size;
@@ -479,7 +479,7 @@ impl PagedPrefixCacheValidator for HybridPagedPrefixValidator {
         let replay = if record_auxiliary_miss {
             prefix_policy.fallback_replay()
         } else {
-            prefix_policy.replay_for(modality_signature(seq))
+            prefix_policy.replay()
         };
         let Some(cached_tokens) = effective_recurrent_prefix_boundary(
             cached_tokens,
@@ -1753,7 +1753,7 @@ impl Engine {
                 {
                     for seq in guards_mut.iter() {
                         if matches!(
-                            prefix_policy.replay_for(modality_signature(seq)),
+                            prefix_policy.replay(),
                             crate::speculative::SpeculativePrefixReplay::Full
                         ) {
                             continue;

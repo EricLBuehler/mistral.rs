@@ -77,6 +77,57 @@ impl Speculation {
     fn auto_depths(&self) -> Vec<usize> {
         depths_up_to(&AUTO_DEPTHS, self.drafts)
     }
+
+    // A chunk that does not continue the context leaves the sequence undrafted.
+    fn prefill_chunk(&mut self, seq_id: usize, start: usize, rows: &[Tensor]) -> Result<()> {
+        if start == 0 {
+            self.contexts.insert(seq_id, self.drafter.new_context());
+        }
+        let Some(context) = self
+            .contexts
+            .get_mut(&seq_id)
+            .filter(|context| context.len() == start)
+        else {
+            self.contexts.remove(&seq_id);
+            return Ok(());
+        };
+        self.drafter.append(context, rows)
+    }
+
+    // Rows count prompt positions, so media placeholder rows are covered like text rows.
+    fn checkpoint(
+        &self,
+        seq_id: usize,
+        cached_tokens: usize,
+    ) -> Result<Option<DrafterPrefixState>> {
+        let context = self
+            .contexts
+            .get(&seq_id)
+            .filter(|context| self.drafts > 0 && context.len() == cached_tokens);
+        context
+            .map(|context| {
+                Ok(DrafterPrefixState {
+                    context: context.duplicate()?,
+                })
+            })
+            .transpose()
+    }
+
+    fn restore(
+        &mut self,
+        seq_id: usize,
+        cached_tokens: usize,
+        state: &DrafterPrefixState,
+    ) -> Result<()> {
+        if state.context.len() != cached_tokens {
+            candle_core::bail!(
+                "Inkling2 drafter checkpoint covers {} tokens, expected {cached_tokens}",
+                state.context.len()
+            );
+        }
+        self.contexts.insert(seq_id, state.context.duplicate()?);
+        Ok(())
+    }
 }
 
 impl Speculation {
@@ -186,18 +237,12 @@ impl SpeculativeTargetMixin for Inkling2Model {
         sequence_id: usize,
         cached_tokens: usize,
     ) -> Result<Option<Arc<dyn PagedAuxiliaryPrefixState>>> {
-        let context = self
-            .speculation
-            .as_ref()
-            .filter(|speculation| speculation.drafts > 0)
-            .and_then(|speculation| speculation.contexts.get(&sequence_id))
-            .filter(|context| context.len() == cached_tokens);
-        let Some(context) = context else {
+        let Some(speculation) = &self.speculation else {
             return Ok(None);
         };
-        Ok(Some(Arc::new(DrafterPrefixState {
-            context: context.duplicate()?,
-        })))
+        Ok(speculation
+            .checkpoint(sequence_id, cached_tokens)?
+            .map(|state| Arc::new(state) as Arc<dyn PagedAuxiliaryPrefixState>))
     }
 
     fn restore_paged_auxiliary_prefix_state(
@@ -210,19 +255,10 @@ impl SpeculativeTargetMixin for Inkling2Model {
             .as_any()
             .downcast_ref::<DrafterPrefixState>()
             .ok_or_else(|| candle_core::Error::msg("foreign prefix checkpoint for Inkling2"))?;
-        if state.context.len() != cached_tokens {
-            candle_core::bail!(
-                "Inkling2 drafter checkpoint covers {} tokens, expected {cached_tokens}",
-                state.context.len()
-            );
-        }
         let Some(speculation) = &mut self.speculation else {
             candle_core::bail!("Inkling2 drafter checkpoint restored without a drafter");
         };
-        speculation
-            .contexts
-            .insert(sequence_id, state.context.duplicate()?);
-        Ok(())
+        speculation.restore(sequence_id, cached_tokens, state)
     }
 
     fn speculative_plan(&self, _batch_size: usize) -> Option<SpeculativeBatchPlan> {
@@ -296,23 +332,8 @@ impl SpeculativeTargetMixin for Inkling2Model {
             .zip(ctx.batch_indices)
             .zip(ctx.chunk_ranges)
         {
-            if start == 0 {
-                speculation
-                    .contexts
-                    .insert(*seq_id, speculation.drafter.new_context());
-            }
-            // A chunk that does not continue the context leaves the sequence undrafted.
-            let Some(context) = speculation
-                .contexts
-                .get_mut(seq_id)
-                .filter(|context| context.len() == start)
-            else {
-                speculation.contexts.remove(seq_id);
-                continue;
-            };
-            speculation
-                .drafter
-                .append(context, &tap_rows(&taps, batch_idx, 0, end - start)?)?;
+            let rows = tap_rows(&taps, batch_idx, 0, end - start)?;
+            speculation.prefill_chunk(*seq_id, start, &rows)?;
         }
         Ok(())
     }
@@ -404,6 +425,93 @@ impl SpeculativeTargetMixin for Inkling2Model {
                 candle_core::Error::msg("foreign speculative graph state for Inkling2")
             })?;
         self.text.install_drafter_state(state);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::drafter::tests::{drafter, lm_head, random, rows, weights, BLOCK, HIDDEN},
+        *,
+    };
+    use candle_core::Device;
+
+    const TAPS: usize = 4;
+    const IMAGE_ROWS: usize = 7;
+    const TEXT_ROWS: usize = 5;
+    const BOUNDARY: usize = IMAGE_ROWS + TEXT_ROWS;
+    const SUFFIX_ROWS: usize = 3;
+    const CACHED_SEQ: usize = 1;
+    const RESUMED_SEQ: usize = 2;
+    const ANCHOR: u32 = 5;
+
+    fn prompt_taps() -> Vec<Tensor> {
+        (0..TAPS)
+            .map(|_| random(&[BOUNDARY + SUFFIX_ROWS, HIDDEN]))
+            .collect()
+    }
+
+    #[test]
+    fn a_checkpoint_over_image_rows_resumes_like_a_full_replay() -> Result<()> {
+        let tensors = weights();
+        let head = lm_head();
+        let mut speculation = Speculation {
+            drafter: drafter(&tensors, &head),
+            contexts: HashMap::new(),
+            drafts: BLOCK - 1,
+            auto_depth: false,
+        };
+        let taps = prompt_taps();
+
+        speculation.prefill_chunk(CACHED_SEQ, 0, &rows(&taps, 0, IMAGE_ROWS))?;
+        assert!(speculation.checkpoint(CACHED_SEQ, BOUNDARY)?.is_none());
+        speculation.prefill_chunk(CACHED_SEQ, IMAGE_ROWS, &rows(&taps, IMAGE_ROWS, TEXT_ROWS))?;
+        let checkpoint = speculation
+            .checkpoint(CACHED_SEQ, BOUNDARY)?
+            .expect("the context ends at the boundary");
+        assert_eq!(checkpoint.context.len(), BOUNDARY);
+        speculation.prefill_chunk(CACHED_SEQ, BOUNDARY, &rows(&taps, BOUNDARY, SUFFIX_ROWS))?;
+
+        assert!(speculation
+            .restore(RESUMED_SEQ, BOUNDARY - 1, &checkpoint)
+            .is_err());
+        speculation.restore(RESUMED_SEQ, BOUNDARY, &checkpoint)?;
+        speculation.prefill_chunk(RESUMED_SEQ, BOUNDARY, &rows(&taps, BOUNDARY, SUFFIX_ROWS))?;
+
+        let anchor = Tensor::new(&[ANCHOR], &Device::Cpu)?;
+        let anchor_embed = random(&[1, 1, HIDDEN]);
+        let draft = |seq_id: usize| {
+            speculation
+                .drafter
+                .draft(
+                    &[&speculation.contexts[&seq_id]],
+                    &anchor,
+                    &anchor_embed,
+                    &head,
+                    BLOCK - 1,
+                )?
+                .to_vec2::<u32>()
+        };
+        assert_eq!(draft(CACHED_SEQ)?, draft(RESUMED_SEQ)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_suffix_without_its_checkpoint_leaves_the_sequence_undrafted() -> Result<()> {
+        let tensors = weights();
+        let head = lm_head();
+        let mut speculation = Speculation {
+            drafter: drafter(&tensors, &head),
+            contexts: HashMap::new(),
+            drafts: BLOCK - 1,
+            auto_depth: false,
+        };
+        let taps = prompt_taps();
+
+        speculation.prefill_chunk(RESUMED_SEQ, BOUNDARY, &rows(&taps, BOUNDARY, SUFFIX_ROWS))?;
+        assert!(!speculation.contexts.contains_key(&RESUMED_SEQ));
+        assert!(speculation.checkpoint(RESUMED_SEQ, BOUNDARY)?.is_none());
         Ok(())
     }
 }

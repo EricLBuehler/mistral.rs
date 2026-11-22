@@ -655,16 +655,16 @@ impl Drafter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    const HIDDEN: usize = 16;
+    pub(in super::super) const HIDDEN: usize = 16;
     const HEADS: usize = 4;
     const KV_HEADS: usize = 2;
     const HEAD_DIM: usize = 4;
     const LAYERS: usize = 3;
     const WINDOW: usize = 3;
-    const BLOCK: usize = 4;
+    pub(in super::super) const BLOCK: usize = 4;
     const RANK: usize = 4;
     const VOCAB: usize = 11;
     const UNPADDED_VOCAB: usize = 10;
@@ -692,11 +692,11 @@ mod tests {
         }
     }
 
-    fn random(shape: &[usize]) -> Tensor {
+    pub(in super::super) fn random(shape: &[usize]) -> Tensor {
         Tensor::randn(0f32, 1f32, shape, &Device::Cpu).unwrap()
     }
 
-    fn weights() -> HashMap<String, Tensor> {
+    pub(in super::super) fn weights() -> HashMap<String, Tensor> {
         let mut tensors = HashMap::new();
         let mut add = |name: String, shape: &[usize]| {
             tensors.insert(name, random(shape));
@@ -735,7 +735,7 @@ mod tests {
         tensors
     }
 
-    fn lm_head() -> Arc<dyn QuantMethod> {
+    pub(in super::super) fn lm_head() -> Arc<dyn QuantMethod> {
         Arc::new(
             UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(
                 random(&[VOCAB, HIDDEN]),
@@ -745,7 +745,10 @@ mod tests {
         )
     }
 
-    fn drafter(tensors: &HashMap<String, Tensor>, lm_head: &Arc<dyn QuantMethod>) -> Drafter {
+    pub(in super::super) fn drafter(
+        tensors: &HashMap<String, Tensor>,
+        lm_head: &Arc<dyn QuantMethod>,
+    ) -> Drafter {
         Drafter::new(
             &config(),
             tensors,
@@ -931,7 +934,7 @@ mod tests {
             .unwrap()
     }
 
-    fn rows(taps: &[Tensor], start: usize, len: usize) -> Vec<Tensor> {
+    pub(in super::super) fn rows(taps: &[Tensor], start: usize, len: usize) -> Vec<Tensor> {
         taps.iter()
             .map(|tap| tap.narrow(0, start, len).unwrap())
             .collect()
