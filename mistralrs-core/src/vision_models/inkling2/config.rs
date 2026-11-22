@@ -330,7 +330,8 @@ pub struct Config {
     pub mtp_weights: Option<std::path::PathBuf>,
 }
 
-const PREFILL_ATTENTION_PATH: &str = "fused relative attention (sinks)";
+const PREFILL_ATTENTION_PATH: &str =
+    "in-place paged relative attention kernel, else fused relative attention (sinks)";
 const DECODE_ATTENTION_PATH: &str = "paged relative attention kernel";
 
 // One paged KV cache per cache slot: looped layers keep a separate cache for every pass.

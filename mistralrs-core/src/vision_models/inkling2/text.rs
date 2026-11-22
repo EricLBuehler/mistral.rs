@@ -644,6 +644,47 @@ impl Moe {
 pub(super) struct ForwardScratch {
     // [batch, seq, 1, 1] query scale for the log-scaled layers, absent while every position is below the floor
     log_scale: Option<Tensor>,
+    // query blocks of this prefill per cache device, shared by every layer visit
+    prefill_plans: HashMap<(candle_core::DeviceLocation, usize), mistralrs_quant::PagedPrefillPlan>,
+}
+
+impl ForwardScratch {
+    fn prefill_plan(
+        &mut self,
+        kv_lens: &[usize],
+        seq_len: usize,
+        group: usize,
+        device: &Device,
+    ) -> Result<&mistralrs_quant::PagedPrefillPlan> {
+        match self.prefill_plans.entry((device.location(), group)) {
+            std::collections::hash_map::Entry::Occupied(plan) => Ok(plan.into_mut()),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let sequences = kv_lens
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &kv_len)| mistralrs_quant::PagedPrefillSequence {
+                        first_token: row * seq_len,
+                        queries: seq_len,
+                        context: kv_len - seq_len,
+                        table_row: row,
+                    })
+                    .collect::<Vec<_>>();
+                Ok(slot.insert(mistralrs_quant::PagedPrefillPlan::new(
+                    &sequences, group, device,
+                )?))
+            }
+        }
+    }
+}
+
+fn cache_block_tables(
+    metadata: &PagedAttentionInputMetadata,
+    location: candle_core::DeviceLocation,
+) -> Result<&Tensor> {
+    [&metadata.full_block_tables, &metadata.block_tables]
+        .into_iter()
+        .find_map(|tables| tables.as_ref()?.get(&location))
+        .ok_or_else(|| candle_core::Error::msg("Inkling2 paged attention has no block tables"))
 }
 
 struct Attention {
@@ -687,6 +728,24 @@ struct PagedKv<'a> {
     decode: bool,
 }
 
+// The paged cache of one prefill visit once its new keys and values are written.
+struct CachedKv<'a> {
+    key_cache: &'a Tensor,
+    value_cache: &'a Tensor,
+    metadata: &'a PagedAttentionInputMetadata,
+    kv_lens: &'a [usize],
+}
+
+fn note_in_place_prefill_declined() {
+    static DECLINED: std::sync::Once = std::sync::Once::new();
+    DECLINED.call_once(|| {
+        tracing::info!(
+            "Inkling2 prefill attention: no in-place paged kernel covers this device and cache, gathering instead."
+        );
+    });
+}
+
+#[derive(Clone, Copy)]
 struct AttentionTensors<'a> {
     q: &'a Tensor,
     k: &'a Tensor,
@@ -720,6 +779,22 @@ impl Attention {
             path.get_with_hints_dtype(shape, name, Default::default(), DType::F32)
         };
         let kv_dim = kv_heads * head_dim;
+        #[cfg(cuda_cutile)]
+        if paged && vb.device().is_cuda() {
+            mistralrs_quant::cutile::register_paged_prefill_shape(
+                mistralrs_quant::cutile::PagedPrefillShape {
+                    dtype: vb.dtype(),
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    block_size: crate::paged_attention::DEFAULT_PAGED_ATTENTION_BLOCK_SIZE,
+                    layout: mistralrs_quant::PagedKvLayout::Standard,
+                    window: sliding.then_some(cfg.sliding_window_size),
+                    extent,
+                    sinks: true,
+                },
+            );
+        }
         let (k_conv, v_conv) = if sliding {
             (
                 ShortConv::new_static(kv_dim, cfg.sconv_kernel_size, vb.pp("k_sconv"))?,
@@ -888,6 +963,7 @@ impl Attention {
                     sinks: &sinks,
                 },
                 paged,
+                scratch,
             )?,
         };
         let attended =
@@ -905,6 +981,7 @@ impl Attention {
         &self,
         tensors: AttentionTensors<'_>,
         paged: PagedKv<'a>,
+        scratch: &mut ForwardScratch,
     ) -> Result<Tensor> {
         let AttentionTensors {
             q,
@@ -926,19 +1003,26 @@ impl Attention {
             &mut value_cache,
             paged.metadata,
         )?;
-        if !paged.decode && paged.kv_lens.iter().all(|&len| len == seq_len) {
-            return self.attend_fused(q, k, v, rel, sinks);
+        if !paged.decode {
+            let cached = CachedKv {
+                key_cache: &key_cache,
+                value_cache: &value_cache,
+                metadata: paged.metadata,
+                kv_lens: paged.kv_lens,
+            };
+            if let Some(attended) = self.attend_in_place(&tensors, cached, scratch)? {
+                return Ok(attended);
+            }
+            if paged.kv_lens.iter().all(|&len| len == seq_len) {
+                return self.attend_fused(q, k, v, rel, sinks);
+            }
         }
         let location = cache_device.location();
         let metadata = paged.metadata;
         let on_cache_device = |maps: &'a Option<HashMap<candle_core::DeviceLocation, Tensor>>| {
             maps.as_ref()?.get(&location)
         };
-        let tables = on_cache_device(&metadata.full_block_tables)
-            .or_else(|| on_cache_device(&metadata.block_tables))
-            .ok_or_else(|| {
-                candle_core::Error::msg("Inkling2 paged attention has no block tables")
-            })?;
+        let tables = cache_block_tables(metadata, location)?;
         let context_lens = on_cache_device(&metadata.full_context_lens)
             .or_else(|| on_cache_device(&metadata.context_lens));
         let Some(block_size) = metadata.block_size else {
@@ -1017,6 +1101,54 @@ impl Attention {
             1 => Ok(outputs.remove(0)),
             _ => Tensor::cat(&outputs, 0),
         }
+    }
+
+    // One launch reads cached and new keys in place from the blocks; `None` when no kernel covers the visit.
+    fn attend_in_place(
+        &self,
+        tensors: &AttentionTensors<'_>,
+        cached: CachedKv<'_>,
+        scratch: &mut ForwardScratch,
+    ) -> Result<Option<Tensor>> {
+        let device = cached.key_cache.device();
+        if !mistralrs_quant::PagedPrefillPlan::available(device) {
+            if device.is_cuda() {
+                note_in_place_prefill_declined();
+            }
+            return Ok(None);
+        }
+        let (batch, _, seq_len, _) = tensors.q.dims4()?;
+        let tables = cache_block_tables(cached.metadata, device.location())?;
+        if tables.dim(0)? != batch || !tensors.q.device().same_device(device) {
+            return Ok(None);
+        }
+        let plan =
+            scratch.prefill_plan(cached.kv_lens, seq_len, self.heads / self.kv_heads, device)?;
+        let per_token = |xs: &Tensor| xs.transpose(1, 2)?.flatten(0, 1);
+        let query = per_token(tensors.q)?;
+        let rel = per_token(tensors.rel)?;
+        let sinks = per_token(tensors.sinks)?.squeeze(D::Minus1)?;
+        let attention = mistralrs_quant::PagedPrefillAttention {
+            query: &query,
+            key_cache: cached.key_cache,
+            value_cache: cached.value_cache,
+            layout: mistralrs_quant::PagedKvLayout::Standard,
+            block_tables: tables,
+            plan,
+            rel: Some(&rel),
+            sinks: Some(&sinks),
+            scale: (self.head_dim as f32).powf(-0.5),
+            window: self.window,
+        };
+        if !attention.supported() {
+            note_in_place_prefill_declined();
+            return Ok(None);
+        }
+        attention
+            .forward()?
+            .reshape((batch, seq_len, self.heads, self.head_dim))?
+            .transpose(1, 2)
+            .map(Some)
     }
 
     // Bias, mask, sink and softmax run as one pass over the raw query-key products.
@@ -1873,6 +2005,7 @@ impl TextModel {
         };
         let mut scratch = ForwardScratch {
             log_scale: self.log_scale(ctx, batch, seq_len, decode, input_embeds.device())?,
+            prefill_plans: HashMap::new(),
         };
         let tap_visits = self
             .drafter_taps
