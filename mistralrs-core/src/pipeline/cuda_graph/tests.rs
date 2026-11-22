@@ -1,5 +1,33 @@
 use super::*;
 
+static CUDA_TEST_LOCK: Mutex<()> = Mutex::new(());
+const CONTEXT_BARRIER_CAPTURE_HOLD: std::time::Duration = std::time::Duration::from_millis(100);
+
+// The memory pool and graph allocator are per device, and dropping a CUDA device invalidates other threads' captures.
+fn exclusive_cuda() -> std::sync::MutexGuard<'static, ()> {
+    CUDA_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// A thread exiting with a capture still open crashes in the driver, so a failed recording ends the capture.
+fn capture_test_graph<T>(
+    stream: &Arc<CudaStream>,
+    record: impl FnOnce() -> candle_core::Result<T>,
+) -> anyhow::Result<(CudaGraphHandle, T)> {
+    let restore_event_tracking = disable_event_tracking_for_capture(stream);
+    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+    let recorded = record();
+    if recorded.is_err() {
+        end_cuda_capture_discard(stream);
+    }
+    let captured = recorded.and_then(|output| Ok((CudaGraphHandle::end_capture(stream)?, output)));
+    restore_event_tracking_after_capture(stream, restore_event_tracking);
+    let (graph, output) = captured?;
+    let graph = graph.ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
+    Ok((graph, output))
+}
+
 #[test]
 fn decode_graphs_support_standard_sliding_attention_and_sinks() {
     use crate::paged_attention::{
@@ -787,6 +815,7 @@ fn graph_rope_positions_expand_adjusted_ends_for_verification() {
 
 #[test]
 fn graph_metadata_replay_updates_persistent_cuda_buffers() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let rows = |table: Vec<usize>, context_len: usize| -> anyhow::Result<_> {
         Ok(Arc::new(DecodePagedRows {
@@ -857,6 +886,7 @@ fn graph_metadata_replay_updates_persistent_cuda_buffers() -> anyhow::Result<()>
 
 #[test]
 fn graph_staging_orders_secondary_streams_both_directions() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let graph_stream = device.as_cuda_device()?.cuda_stream();
     let copy_stream = graph_stream.fork()?;
@@ -879,6 +909,7 @@ fn graph_staging_orders_secondary_streams_both_directions() -> anyhow::Result<()
 
 #[test]
 fn graph_memory_pool_scope_restores_release_threshold() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let stream = device.as_cuda_device()?.cuda_stream();
     let pool = cuda_memory_pool(&stream)?;
@@ -895,7 +926,42 @@ fn graph_memory_pool_scope_restores_release_threshold() -> anyhow::Result<()> {
 }
 
 #[test]
+fn context_synchronization_waits_for_captures_on_other_threads() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
+    let device = Device::new_cuda(0)?;
+    let stream = device.as_cuda_device()?.cuda_stream();
+    let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
+    let guard = prepare_cuda_graph_memory_pool(&stream)?;
+    let synchronized = std::sync::atomic::AtomicBool::new(false);
+    let (started, barrier_started) = std::sync::mpsc::channel();
+    let (graph, output) = std::thread::scope(|scope| {
+        let barrier = scope.spawn(|| {
+            started.send(()).expect("capturing thread exited early");
+            let result = crate::MemoryUsage.synchronize_cuda_context(&device);
+            synchronized.store(true, Ordering::SeqCst);
+            result
+        });
+        let captured = capture_test_graph(&stream, || {
+            barrier_started.recv().map_err(candle_core::Error::wrap)?;
+            std::thread::sleep(CONTEXT_BARRIER_CAPTURE_HOLD);
+            input.as_detached_tensor().affine(2.0, 1.0)
+        });
+        let waited = !synchronized.load(Ordering::SeqCst);
+        drop(guard);
+        assert!(barrier.join().expect("context barrier thread panicked")?);
+        assert!(waited);
+        captured
+    })?;
+    graph.upload()?;
+    graph.launch()?;
+    stream.synchronize()?;
+    assert_eq!(output.to_vec1::<f32>()?, vec![3.0, 5.0]);
+    Ok(())
+}
+
+#[test]
 fn engine_memory_pool_retention_coordinates_nested_graph_scopes() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let alias = Device::new_cuda(0)?;
     let stream = device.as_cuda_device()?.cuda_stream();
@@ -948,6 +1014,7 @@ fn engine_memory_pool_retention_coordinates_nested_graph_scopes() -> anyhow::Res
 
 #[test]
 fn graph_memory_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let stream = device.as_cuda_device()?.cuda_stream();
     let used_attribute = sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT;
@@ -961,12 +1028,8 @@ fn graph_memory_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()> {
     let retention = retain_cuda_memory_pool(&stream)?;
     let guard = prepare_cuda_graph_memory_pool(&stream)?;
     let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-    let output = input.as_detached_tensor().affine(2.0, 1.0)?;
-    let graph = CudaGraphHandle::end_capture(&stream)?
-        .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let (graph, output) =
+        capture_test_graph(&stream, || input.as_detached_tensor().affine(2.0, 1.0))?;
     graph.upload()?;
     graph.launch()?;
     stream.synchronize()?;
@@ -993,6 +1056,7 @@ fn graph_memory_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()> {
 
 #[test]
 fn unlaunched_graph_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let stream = device.as_cuda_device()?.cuda_stream();
     let used_attribute = sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT;
@@ -1003,12 +1067,8 @@ fn unlaunched_graph_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()
 
     let guard = prepare_cuda_graph_memory_pool(&stream)?;
     let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-    let logits = input.as_detached_tensor().affine(2.0, 1.0)?;
-    let graph = CudaGraphHandle::end_capture(&stream)?
-        .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let (graph, logits) =
+        capture_test_graph(&stream, || input.as_detached_tensor().affine(2.0, 1.0))?;
     graph.upload()?;
 
     let mut release_result = Ok(());
@@ -1031,6 +1091,7 @@ fn unlaunched_graph_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()
 
 #[test]
 fn graph_replay_retains_captured_output_storage() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let cuda_device = device.as_cuda_device()?;
     let stream = cuda_device.cuda_stream();
@@ -1041,12 +1102,8 @@ fn graph_replay_retains_captured_output_storage() -> anyhow::Result<()> {
     device.synchronize()?;
     drop(warmup);
 
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-    let output = input.as_detached_tensor().affine(2.0, 1.0)?;
-    let graph = CudaGraphHandle::end_capture(&stream)?
-        .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let (graph, output) =
+        capture_test_graph(&stream, || input.as_detached_tensor().affine(2.0, 1.0))?;
     graph.upload()?;
 
     for (values, expected) in [
@@ -1067,17 +1124,14 @@ fn graph_replay_retains_captured_output_storage() -> anyhow::Result<()> {
 
 #[test]
 fn replayed_graph_output_releases_without_driver_error() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let stream = device.as_cuda_device()?.cuda_stream();
     let _memory_pool_guard = prepare_cuda_graph_memory_pool(&stream)?;
     let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
 
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-    let output = input.as_detached_tensor().affine(2.0, 1.0)?;
-    let graph = CudaGraphHandle::end_capture(&stream)?
-        .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let (graph, output) =
+        capture_test_graph(&stream, || input.as_detached_tensor().affine(2.0, 1.0))?;
     graph.upload()?;
     graph.launch()?;
     stream.synchronize()?;
@@ -1091,6 +1145,7 @@ fn replayed_graph_output_releases_without_driver_error() -> anyhow::Result<()> {
 
 #[test]
 fn graph_copy_supports_dense_row_source() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let cuda_device = device.as_cuda_device()?;
     let stream = cuda_device.cuda_stream();
@@ -1105,12 +1160,9 @@ fn graph_copy_supports_dense_row_source() -> anyhow::Result<()> {
     let source = input.as_detached_tensor().narrow(2, 1, 2)?;
     assert!(!source.is_contiguous());
 
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-    crate::cuda::graph::copy_tensor(&source, &output.as_detached_tensor())?;
-    let graph = CudaGraphHandle::end_capture(&stream)?
-        .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let (graph, ()) = capture_test_graph(&stream, || {
+        crate::cuda::graph::copy_tensor(&source, &output.as_detached_tensor())
+    })?;
     graph.upload()?;
 
     graph.launch()?;
@@ -1575,6 +1627,7 @@ fn one_token_continuation_requires_an_allocated_boundary_slot() -> anyhow::Resul
 
 #[test]
 fn resident_replay_skips_the_host_input_update() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let metadata = Arc::new(DecodePagedRows {
         slot_mappings: vec![vec![0]],
@@ -1672,6 +1725,7 @@ fn lora_replay_restages_row_slots_and_follows_the_resident_epoch() -> anyhow::Re
     const CAPTURED_SLOT: u32 = 5;
     const REPLAYED_SLOT: u32 = 9;
     const CAPTURE_EPOCH: u64 = 3;
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let metadata = Arc::new(DecodePagedRows {
         slot_mappings: vec![vec![0]],

@@ -1,3 +1,5 @@
+use std::{cell::Cell, marker::PhantomData, sync::Condvar};
+
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -358,10 +360,80 @@ pub(super) struct MemoryPoolScopeState {
     pub(super) release_threshold: u64,
 }
 
+#[derive(Default)]
+pub(super) struct CudaCaptureGate {
+    captures: Mutex<HashMap<usize, usize>>,
+    idle: Condvar,
+}
+
+thread_local! {
+    static THREAD_CAPTURE_SCOPES: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) struct CudaCaptureScope {
+    ordinal: usize,
+    _thread_bound: PhantomData<*const ()>,
+}
+
+impl CudaCaptureScope {
+    fn enter(stream: &CudaStream) -> Self {
+        let ordinal = stream.context().ordinal();
+        let gate = CUDA_CAPTURE_GATE.get_or_init(Default::default);
+        *gate
+            .captures
+            .lock()
+            .expect("CUDA capture gate poisoned")
+            .entry(ordinal)
+            .or_default() += 1;
+        THREAD_CAPTURE_SCOPES.with(|scopes| scopes.set(scopes.get() + 1));
+        Self {
+            ordinal,
+            _thread_bound: PhantomData,
+        }
+    }
+}
+
+impl Drop for CudaCaptureScope {
+    fn drop(&mut self) {
+        let gate = CUDA_CAPTURE_GATE.get_or_init(Default::default);
+        let mut captures = gate.captures.lock().expect("CUDA capture gate poisoned");
+        let active = captures
+            .get_mut(&self.ordinal)
+            .expect("CUDA capture scope disappeared before release");
+        *active -= 1;
+        if *active == 0 {
+            captures.remove(&self.ordinal);
+        }
+        drop(captures);
+        THREAD_CAPTURE_SCOPES.with(|scopes| scopes.set(scopes.get() - 1));
+        gate.idle.notify_all();
+    }
+}
+
+/// Synchronizes the context once no other thread is capturing; the driver invalidates captures it interrupts.
+pub(crate) fn synchronize_cuda_context(stream: &CudaStream) -> candle_core::Result<()> {
+    let ordinal = stream.context().ordinal();
+    let gate = CUDA_CAPTURE_GATE.get_or_init(Default::default);
+    let captures = gate.captures.lock().expect("CUDA capture gate poisoned");
+    // Held across the synchronize so no capture starts under it; a capturing thread must not wait on itself.
+    let _captures = if THREAD_CAPTURE_SCOPES.get() == 0 {
+        gate.idle
+            .wait_while(captures, |captures| captures.contains_key(&ordinal))
+            .expect("CUDA capture gate poisoned")
+    } else {
+        captures
+    };
+    stream
+        .context()
+        .synchronize()
+        .map_err(candle_core::Error::wrap)
+}
+
 #[must_use]
 pub(crate) struct CudaGraphMemoryPoolGuard {
     pub(super) stream: Arc<CudaStream>,
     pub(super) pool: Option<usize>,
+    _capture: CudaCaptureScope,
 }
 
 impl Drop for CudaGraphMemoryPoolGuard {
@@ -656,10 +728,12 @@ pub(crate) fn prepare_cuda_graph_memory_pool(
     stream: &Arc<CudaStream>,
 ) -> candle_core::Result<CudaGraphMemoryPoolGuard> {
     CUDA_GRAPH_CAPTURES.fetch_add(1, Ordering::Relaxed);
+    let capture = CudaCaptureScope::enter(stream);
     if !stream.context().has_async_alloc() {
         return Ok(CudaGraphMemoryPoolGuard {
             stream: stream.clone(),
             pool: None,
+            _capture: capture,
         });
     }
 
@@ -679,6 +753,7 @@ pub(crate) fn prepare_cuda_graph_memory_pool(
     let guard = CudaGraphMemoryPoolGuard {
         stream: stream.clone(),
         pool: Some(pool_key),
+        _capture: capture,
     };
     for attr in [
         sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_REUSE_FOLLOW_EVENT_DEPENDENCIES,

@@ -365,11 +365,7 @@ impl MemoryUsage {
         let Device::Cuda(device) = device else {
             return Ok(false);
         };
-        device
-            .cuda_stream()
-            .context()
-            .synchronize()
-            .map_err(candle_core::Error::wrap)?;
+        crate::pipeline::cuda_graph::synchronize_cuda_context(&device.cuda_stream())?;
         Ok(true)
     }
 }

@@ -75,6 +75,7 @@ const CUDA_GRAPH_RESIDENT_ENTRIES_METRIC: &str = "mistralrs_cuda_graph_resident_
 static NEXT_CUDA_DECODE_GRAPH_GENERATION: AtomicU64 = AtomicU64::new(1);
 static CUDA_GRAPH_MEMORY_POOL_SCOPES: OnceLock<Mutex<HashMap<usize, MemoryPoolScopeState>>> =
     OnceLock::new();
+static CUDA_CAPTURE_GATE: OnceLock<CudaCaptureGate> = OnceLock::new();
 static CUDA_PHASE_TIMINGS_ENABLED: OnceLock<bool> = OnceLock::new();
 const CAPTURE_RECLAIM_BATCH_SIZE: usize = 1;
 

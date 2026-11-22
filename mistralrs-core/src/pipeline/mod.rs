@@ -210,7 +210,7 @@ pub(crate) fn synchronize_cuda_contexts(primary: &Device, mapper: &dyn DeviceMap
     }
     for device in devices {
         if let Device::Cuda(cuda) = device {
-            cuda.cuda_stream().context().synchronize()?;
+            cuda_graph::synchronize_cuda_context(&cuda.cuda_stream())?;
         }
     }
     Ok(())
