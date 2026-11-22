@@ -4,7 +4,7 @@ static CUDA_TEST_LOCK: Mutex<()> = Mutex::new(());
 const CONTEXT_BARRIER_CAPTURE_HOLD: std::time::Duration = std::time::Duration::from_millis(100);
 
 // The memory pool and graph allocator are per device, and dropping a CUDA device invalidates other threads' captures.
-fn exclusive_cuda() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn exclusive_cuda() -> std::sync::MutexGuard<'static, ()> {
     CUDA_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1420,6 +1420,7 @@ fn verify_width_lora_graph_restages_every_row_and_retires_without_the_base_graph
 ) -> anyhow::Result<()> {
     const VERIFY_ROWS: usize = 3;
     const BATCH: usize = 2;
+    let _exclusive = exclusive_cuda();
     const CAPTURED_SLOT: u32 = 5;
     const REPLAYED_SLOT: u32 = 9;
     const EPOCH: u64 = 3;
@@ -1816,4 +1817,16 @@ fn lora_replay_restages_row_slots_and_follows_the_resident_epoch() -> anyhow::Re
     state.observe_adapter_epoch(CAPTURE_EPOCH + 1);
     assert!(!state.contains(&key));
     Ok(())
+}
+
+#[test]
+fn invalidated_captures_retry_eagerly_until_they_keep_failing() {
+    let mut state = CudaDecodeGraphState::default();
+    let invalidated = candle_core::Error::msg(CAPTURE_INVALIDATED_ERROR);
+    assert!(!state.absorb_invalidated_capture(&candle_core::Error::msg("launch failed")));
+    for _ in 0..MAX_CONSECUTIVE_INVALIDATED_CAPTURES {
+        assert!(state.absorb_invalidated_capture(&invalidated));
+    }
+    assert!(!state.absorb_invalidated_capture(&invalidated));
+    assert!(!state.disabled());
 }

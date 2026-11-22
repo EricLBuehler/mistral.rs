@@ -62,6 +62,7 @@ fn identity_runtime(
 #[test]
 fn unload_without_traffic_frees_the_adapter_its_graphs_pinned() -> anyhow::Result<()> {
     const TOKEN: u16 = 7;
+    let _exclusive = super::tests::exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let (runtime, layer) = identity_runtime(&device)?;
     let adapter_dir = tempfile::tempdir()?;

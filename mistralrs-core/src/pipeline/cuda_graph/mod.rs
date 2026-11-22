@@ -61,6 +61,8 @@ const CUDA_GRAPH_BATCH_BUCKET_GRANULARITY: usize = 8;
 const CUDA_GRAPH_COARSE_EXACT_BATCH_BUCKETS: usize = 8;
 const TARGET_SINGLE_TOKEN_EXACT_BATCH_BUCKETS: usize = 16;
 pub(crate) const CUDA_GRAPH_MAX_BATCH_BUCKET: usize = 128;
+const CAPTURE_INVALIDATED_ERROR: &str = "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED";
+const MAX_CONSECUTIVE_INVALIDATED_CAPTURES: u32 = 8;
 pub(crate) const CUDA_GRAPH_PRECAPTURE_MAX_BATCH: usize = CUDA_GRAPH_MAX_BATCH_BUCKET;
 const CUDA_GRAPH_SPEC_STATE_BUDGET_FLOOR_PERCENT: usize = 4;
 const CUDA_GRAPH_SPEC_STATE_BUDGET_CEILING_PERCENT: usize = 8;
@@ -1092,6 +1094,7 @@ pub(crate) struct CudaDecodeGraphState {
     recurrent_storage_generation: Option<u64>,
     adapter_epoch: Option<u64>,
     lora_capture_blocked: bool,
+    invalidated_captures: u32,
 }
 
 impl Default for CudaDecodeGraphState {
@@ -1106,6 +1109,7 @@ impl Default for CudaDecodeGraphState {
             recurrent_storage_generation: None,
             adapter_epoch: None,
             lora_capture_blocked: false,
+            invalidated_captures: 0,
         }
     }
 }
@@ -1128,6 +1132,15 @@ impl CudaDecodeGraphState {
     pub(crate) fn disable(&mut self) {
         self.disabled = true;
         self.clear();
+    }
+
+    /// True when `err` is a capture another thread invalidated and the step should just retry eagerly.
+    pub(crate) fn absorb_invalidated_capture(&mut self, err: &candle_core::Error) -> bool {
+        if self.eager_retry_blocked || !format!("{err:?}").contains(CAPTURE_INVALIDATED_ERROR) {
+            return false;
+        }
+        self.invalidated_captures += 1;
+        self.invalidated_captures <= MAX_CONSECUTIVE_INVALIDATED_CAPTURES
     }
 
     pub(crate) fn take_eager_retry_allowed(&mut self) -> bool {
@@ -1436,6 +1449,7 @@ impl CudaDecodeGraphState {
             release_cuda_graph_entries(vec![evicted]);
         }
         entry.generation = self.allocate_generation();
+        self.invalidated_captures = 0;
         self.entries.push(entry);
         record_cuda_graph_resident_entries(CudaGraphComponent::Target, self.entries.len());
     }

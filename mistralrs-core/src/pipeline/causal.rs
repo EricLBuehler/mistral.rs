@@ -1419,6 +1419,20 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
         eager_retry_allowed
     }
 
+    fn absorb_invalidated_cuda_capture(&self, err: &candle_core::Error) -> bool {
+        let absorbed = self
+            .cuda_decode_graph
+            .lock()
+            .expect("CUDA graph mutex poisoned")
+            .absorb_invalidated_capture(err);
+        if absorbed {
+            tracing::info!(
+                "CUDA graph capture was invalidated by another thread, running this step eagerly."
+            );
+        }
+        absorbed
+    }
+
     // A failed LoRA capture keeps adapter steps eager but leaves the base graphs in service.
     fn retire_lora_cuda_decode_graphs(&self, err: &candle_core::Error) -> bool {
         let mut state = self
@@ -1628,7 +1642,9 @@ impl<M: CausalModel + ?Sized> Pipeline for CausalPipeline<M> {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    let eager_retry_allowed = if lora_execution.is_some() {
+                    let eager_retry_allowed = if self.absorb_invalidated_cuda_capture(&err) {
+                        true
+                    } else if lora_execution.is_some() {
                         self.retire_lora_cuda_decode_graphs(&err)
                     } else {
                         self.disable_cuda_decode_graph(&err)
