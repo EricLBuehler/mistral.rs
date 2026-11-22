@@ -54,6 +54,8 @@ pub mod moe;
 mod mxfp4;
 mod mxfp8;
 pub mod nvfp4;
+#[cfg(all(test, any(cuda_cutile, feature = "metal")))]
+mod paged_prefill_reference;
 mod pending_layer;
 mod pertensor_fp8;
 mod relative_attention;

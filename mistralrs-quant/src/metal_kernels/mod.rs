@@ -16,6 +16,8 @@ use std::{collections::HashMap, sync::OnceLock};
 pub(crate) mod fp8;
 mod prepare;
 pub(crate) use prepare::{prepare_afq, prepare_dense, prepare_gguf};
+mod relative_prefill;
+pub use relative_prefill::{call_paged_relative_prefill, PagedRelativePrefillCall};
 
 pub mod utils;
 use utils::{

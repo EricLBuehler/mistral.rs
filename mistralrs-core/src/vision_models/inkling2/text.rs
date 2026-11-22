@@ -1132,7 +1132,7 @@ impl Attention {
             query: &query,
             key_cache: cached.key_cache,
             value_cache: cached.value_cache,
-            layout: mistralrs_quant::PagedKvLayout::Standard,
+            layout: mistralrs_quant::PagedKvLayout::of_key_cache(cached.key_cache),
             block_tables: tables,
             plan,
             rel: Some(&rel),

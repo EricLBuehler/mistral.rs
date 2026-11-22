@@ -327,6 +327,46 @@ impl PagedRelativeSinkDecode<'_> {
 pub const PAGED_PREFILL_BLOCK_ROWS: usize = 64;
 const PAGED_PREFILL_PLAN_FIELDS: usize = 4;
 const STANDARD_KEY_CHUNK_BYTES: usize = 16;
+// PAGED_RELATIVE_PREFILL_THREADS and PAGED_RELATIVE_PREFILL_ROWS of relative_attention.metal.
+#[cfg(any(feature = "metal", test))]
+pub(crate) const METAL_PREFILL_THREADS: usize = 128;
+#[cfg(any(feature = "metal", test))]
+const METAL_PREFILL_TILE_ROWS: usize = 32;
+#[cfg(feature = "metal")]
+const METAL_PREFILL_HEAD_DIMS: [usize; 2] = [64, 128];
+
+/// `PagedRelativePrefillParams` of relative_attention.metal.
+#[cfg(any(feature = "metal", test))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MetalPrefillParams {
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub block_size: u32,
+    pub table_stride: u32,
+    pub block_rows: u32,
+    pub extent: u32,
+    pub window: u32,
+    pub has_sinks: u32,
+    pub scale: f32,
+}
+
+#[cfg(any(feature = "metal", test))]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<MetalPrefillParams>() == 36);
+    assert!(offset_of!(MetalPrefillParams, heads) == 0);
+    assert!(offset_of!(MetalPrefillParams, kv_heads) == 4);
+    assert!(offset_of!(MetalPrefillParams, block_size) == 8);
+    assert!(offset_of!(MetalPrefillParams, table_stride) == 12);
+    assert!(offset_of!(MetalPrefillParams, block_rows) == 16);
+    assert!(offset_of!(MetalPrefillParams, extent) == 20);
+    assert!(offset_of!(MetalPrefillParams, window) == 24);
+    assert!(offset_of!(MetalPrefillParams, has_sinks) == 28);
+    assert!(offset_of!(MetalPrefillParams, scale) == 32);
+    assert!(PAGED_PREFILL_BLOCK_ROWS.is_multiple_of(METAL_PREFILL_TILE_ROWS));
+    assert!(size_of::<i32>() * PAGED_PREFILL_PLAN_FIELDS == 16);
+};
 
 /// How a paged KV cache orders the elements of one block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,6 +381,15 @@ impl PagedKvLayout {
     /// Key elements the standard layout packs per chunk.
     pub fn standard_key_chunk(dtype: DType) -> usize {
         STANDARD_KEY_CHUNK_BYTES / dtype.size_in_bytes()
+    }
+
+    /// The layout a key cache of this rank uses.
+    pub fn of_key_cache(key_cache: &Tensor) -> Self {
+        if key_cache.rank() == METAL_KEY_CACHE_RANK {
+            Self::Hnd
+        } else {
+            Self::Standard
+        }
     }
 }
 
@@ -400,8 +449,13 @@ impl PagedPrefillPlan {
         if let Device::Cuda(dev) = device {
             return crate::cutile::jit_available(dev);
         }
-        let _ = device;
-        false
+        cfg!(feature = "metal") && device.is_metal()
+    }
+
+    // Threadgroups along x of the Metal kernel: every block splits into tiles of its rows.
+    #[cfg(any(feature = "metal", test))]
+    fn metal_tiles(&self) -> Result<usize> {
+        Ok(self.blocks.dim(0)? * (PAGED_PREFILL_BLOCK_ROWS / METAL_PREFILL_TILE_ROWS))
     }
 
     /// `[blocks, 4]` i32 rows of first token, queries, first position and table row.
@@ -436,6 +490,10 @@ impl PagedPrefillAttention<'_> {
         if let Device::Cuda(dev) = self.query.device() {
             return crate::cutile::paged_prefill_supported(self, dev);
         }
+        #[cfg(feature = "metal")]
+        if self.query.device().is_metal() {
+            return self.metal_supported();
+        }
         false
     }
 
@@ -445,10 +503,141 @@ impl PagedPrefillAttention<'_> {
         if let Device::Cuda(dev) = self.query.device() {
             return crate::cutile::cutile_paged_prefill(self, dev);
         }
+        #[cfg(feature = "metal")]
+        if self.query.device().is_metal() {
+            return self.forward_metal();
+        }
         candle_core::bail!(
             "paged_prefill_attention has no kernel for {:?}",
             self.query.device().location()
         )
+    }
+
+    #[cfg(any(feature = "metal", test))]
+    fn metal_params(&self) -> Result<MetalPrefillParams> {
+        let (_, heads, _) = self.query.dims3()?;
+        let (_, kv_heads, block_size, _) = self.key_cache.dims4()?;
+        let field = |value: usize| u32::try_from(value).map_err(candle_core::Error::wrap);
+        Ok(MetalPrefillParams {
+            heads: field(heads)?,
+            kv_heads: field(kv_heads)?,
+            block_size: field(block_size)?,
+            table_stride: field(self.block_tables.dim(1)?)?,
+            block_rows: field(PAGED_PREFILL_BLOCK_ROWS)?,
+            extent: field(
+                self.rel
+                    .map_or(Ok(0), |rel| rel.dim(candle_core::D::Minus1))?,
+            )?,
+            window: field(self.window.unwrap_or(0))?,
+            has_sinks: u32::from(self.sinks.is_some()),
+            scale: self.scale,
+        })
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_supported(&self) -> bool {
+        let (Ok((_, heads, head_dim)), Ok((_, kv_heads, _, value_dim))) =
+            (self.query.dims3(), self.value_cache.dims4())
+        else {
+            return false;
+        };
+        let dtype = self.query.dtype();
+        let group = heads / kv_heads.max(1);
+        let on_device = |tensor: &Tensor| tensor.device().same_device(self.query.device());
+        let f32_on_device = |tensor: Option<&Tensor>| {
+            tensor.is_none_or(|t| t.dtype() == DType::F32 && on_device(t))
+        };
+        self.layout == PagedKvLayout::Hnd
+            && matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+            && METAL_PREFILL_HEAD_DIMS.contains(&head_dim)
+            && value_dim == head_dim
+            && kv_heads > 0
+            && heads == group * kv_heads
+            && group <= PAGED_PREFILL_BLOCK_ROWS
+            && self.plan.block_queries() == PagedPrefillPlan::block_queries_for(group)
+            && self.key_cache.dims() == self.value_cache.dims()
+            && self.key_cache.dtype() == dtype
+            && self.value_cache.dtype() == dtype
+            && self.block_tables.dtype() == DType::U32
+            && self.block_tables.rank() == 2
+            && f32_on_device(self.rel)
+            && f32_on_device(self.sinks)
+            && [
+                self.key_cache,
+                self.value_cache,
+                self.block_tables,
+                self.plan.blocks(),
+            ]
+            .into_iter()
+            .all(on_device)
+    }
+
+    #[cfg(feature = "metal")]
+    fn forward_metal(&self) -> Result<Tensor> {
+        use candle_core::{MetalStorage, Storage};
+        let (_, _, head_dim) = self.query.dims3()?;
+        let dtype = self.query.dtype();
+        let query = self.query.contiguous()?;
+        let rel = self.rel.map(Tensor::contiguous).transpose()?;
+        let sinks = self.sinks.map(Tensor::contiguous).transpose()?;
+        let tables = self.block_tables.contiguous()?;
+        // absent operands alias the query: a zero extent and has_sinks keep the kernel off them
+        let rel = rel.as_ref().unwrap_or(&query);
+        let sinks = sinks.as_ref().unwrap_or(&query);
+        // Binds a buffer with its byte offset and keeps the storage lock alive.
+        macro_rules! bind {
+            ($buffer:ident, $tensor:expr) => {
+                let (storage, layout) = $tensor.storage_and_layout();
+                let Storage::Metal(storage) = &*storage else {
+                    candle_core::bail!("paged_prefill_attention: tensors must live on Metal");
+                };
+                let $buffer = (
+                    storage.buffer(),
+                    layout.start_offset() * storage.dtype().size_in_bytes(),
+                );
+            };
+        }
+        bind!(query_buffer, query);
+        bind!(key_buffer, self.key_cache);
+        bind!(value_buffer, self.value_cache);
+        bind!(tables_buffer, tables);
+        bind!(plan_buffer, self.plan.blocks());
+        bind!(rel_buffer, rel);
+        bind!(sinks_buffer, sinks);
+        let device = query.device().as_metal_device()?.clone();
+        let elems = query.elem_count();
+        let output = device.new_buffer(elems, dtype, "paged-relative-prefill-output")?;
+        let tiles = self.plan.metal_tiles()?;
+        if tiles > 0 {
+            let encoder = device.command_encoder()?;
+            encoder.set_label("paged-relative-prefill");
+            crate::metal_kernels::call_paged_relative_prefill(
+                device.device(),
+                &encoder,
+                crate::metal_kernels::Kernels::global(),
+                crate::metal_kernels::PagedRelativePrefillCall {
+                    ty: dtype,
+                    head_dim,
+                    params: self.metal_params()?,
+                    query: query_buffer,
+                    key_cache: key_buffer,
+                    value_cache: value_buffer,
+                    block_tables: tables_buffer,
+                    plan: plan_buffer,
+                    rel: rel_buffer,
+                    sinks: sinks_buffer,
+                    output: &output,
+                    tiles,
+                },
+            )
+            .map_err(candle_core::Error::wrap)?;
+        }
+        Ok(Tensor::from_storage(
+            Storage::Metal(MetalStorage::new(output, device.clone(), elems, dtype)),
+            query.shape().clone(),
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
     }
 }
 
@@ -899,5 +1088,284 @@ mod tests {
         let device = Device::new_cuda(0)?;
         check(&device, None)?;
         check(&device, Some(3))
+    }
+
+    const METAL_SHADER: &str = include_str!("metal_kernels/relative_attention.metal");
+    const MODEL_SEQUENCES: [(usize, usize); 3] = [(37, 0), (37, 96), (21, 1501)];
+
+    fn shader_define(name: &str) -> usize {
+        METAL_SHADER
+            .lines()
+            .find_map(|line| {
+                let value = line.strip_prefix("#define ")?.strip_prefix(name)?;
+                value.trim().parse().ok()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn metal_prefill_shader_matches_host() {
+        assert_eq!(
+            shader_define("PAGED_RELATIVE_PREFILL_THREADS"),
+            METAL_PREFILL_THREADS
+        );
+        assert_eq!(
+            shader_define("PAGED_RELATIVE_PREFILL_ROWS"),
+            METAL_PREFILL_TILE_ROWS
+        );
+        let (_, body) = METAL_SHADER
+            .split_once("struct PagedRelativePrefillParams {")
+            .unwrap();
+        let fields: Vec<&str> = body
+            .split_once('}')
+            .unwrap()
+            .0
+            .split(';')
+            .map(str::trim)
+            .filter(|field| !field.is_empty())
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "uint heads",
+                "uint kv_heads",
+                "uint block_size",
+                "uint table_stride",
+                "uint block_rows",
+                "uint extent",
+                "uint window",
+                "uint has_sinks",
+                "float scale",
+            ]
+        );
+    }
+
+    #[test]
+    fn metal_prefill_layout() -> Result<()> {
+        let device = Device::Cpu;
+        let (heads, kv_heads, head_dim, block_size, max_blocks, extent) =
+            (24, 8, 128, 32, 51, 1024);
+        let stride = 37;
+        let sequences: Vec<PagedPrefillSequence> = MODEL_SEQUENCES
+            .iter()
+            .enumerate()
+            .map(|(seq, &(queries, context))| PagedPrefillSequence {
+                first_token: seq * stride,
+                queries,
+                context,
+                table_row: seq,
+            })
+            .collect();
+        let plan = PagedPrefillPlan::new(&sequences, heads / kv_heads, &device)?;
+        assert_eq!(
+            plan.blocks().to_vec2::<i32>()?,
+            [
+                [0, 21, 0, 0],
+                [21, 16, 21, 0],
+                [37, 21, 96, 1],
+                [58, 16, 117, 1],
+                [74, 21, 1501, 2],
+            ]
+        );
+        assert_eq!(plan.metal_tiles()?, 10);
+        let tokens = sequences.len() * stride;
+        let cache = Tensor::zeros((1, kv_heads, block_size, head_dim), DType::BF16, &device)?;
+        assert_eq!(PagedKvLayout::of_key_cache(&cache), PagedKvLayout::Hnd);
+        let rel = Tensor::zeros((tokens, heads, extent), DType::F32, &device)?;
+        let sinks = Tensor::zeros((tokens, heads), DType::F32, &device)?;
+        let attention = PagedPrefillAttention {
+            query: &Tensor::zeros((tokens, heads, head_dim), DType::BF16, &device)?,
+            key_cache: &cache,
+            value_cache: &cache,
+            layout: PagedKvLayout::Hnd,
+            block_tables: &Tensor::zeros((sequences.len(), max_blocks), DType::U32, &device)?,
+            plan: &plan,
+            rel: Some(&rel),
+            sinks: Some(&sinks),
+            scale: 0.11,
+            window: None,
+        };
+        assert_eq!(
+            attention.metal_params()?,
+            MetalPrefillParams {
+                heads: 24,
+                kv_heads: 8,
+                block_size: 32,
+                table_stride: 51,
+                block_rows: 64,
+                extent: 1024,
+                window: 0,
+                has_sinks: 1,
+                scale: 0.11,
+            }
+        );
+        let plain = PagedPrefillAttention {
+            rel: None,
+            sinks: None,
+            window: Some(1024),
+            ..attention
+        };
+        let params = plain.metal_params()?;
+        assert_eq!(
+            (params.extent, params.has_sinks, params.window),
+            (0, 0, 1024)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    mod metal_paged_prefill {
+        use super::*;
+        use crate::paged_prefill_reference::{check, Geometry};
+
+        const DTYPES: [DType; 3] = [DType::BF16, DType::F16, DType::F32];
+
+        fn model(dtype: DType, window: Option<usize>) -> Geometry {
+            Geometry {
+                dtype,
+                heads: 24,
+                kv_heads: 8,
+                head_dim: 128,
+                block_size: 32,
+                layout: PagedKvLayout::Hnd,
+                window,
+                extent: 1024,
+                sinks: true,
+            }
+        }
+
+        #[test]
+        fn full_attention_matches_reference() -> Result<()> {
+            let device = Device::new_metal(0)?;
+            for dtype in DTYPES {
+                check(&device, model(dtype, None), &[(37, 0)], 1)?;
+                check(&device, model(dtype, None), &[(53, 96)], 2)?;
+                check(&device, model(dtype, None), &MODEL_SEQUENCES, 3)?;
+                check(&device, model(dtype, None), &[(1, 0), (1, 255)], 14)?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn sliding_window_matches_reference() -> Result<()> {
+            let device = Device::new_metal(0)?;
+            for dtype in DTYPES {
+                let sliding = model(dtype, Some(1024));
+                check(&device, sliding, &[(37, 0)], 4)?;
+                check(&device, sliding, &[(45, 3000), (45, 64), (13, 999)], 5)?;
+                check(&device, sliding, &[(1100, 517)], 6)?;
+                check(&device, sliding, &[(64, 1024), (32, 2048)], 15)?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn plain_causal_attention_matches_reference() -> Result<()> {
+            let device = Device::new_metal(0)?;
+            let plain = Geometry {
+                extent: 0,
+                sinks: false,
+                ..model(DType::BF16, None)
+            };
+            check(&device, plain, &[(33, 0), (33, 77)], 7)?;
+            let windowed = Geometry {
+                window: Some(40),
+                ..plain
+            };
+            check(&device, windowed, &[(51, 0), (51, 333), (7, 64)], 8)
+        }
+
+        #[test]
+        fn other_head_groups_match_reference() -> Result<()> {
+            let device = Device::new_metal(0)?;
+            let pairs = Geometry {
+                dtype: DType::BF16,
+                heads: 8,
+                kv_heads: 4,
+                head_dim: 64,
+                block_size: 16,
+                layout: PagedKvLayout::Hnd,
+                window: Some(100),
+                extent: 50,
+                sinks: false,
+            };
+            check(&device, pairs, &[(29, 0), (29, 211), (5, 48)], 9)?;
+            let ungrouped = Geometry {
+                dtype: DType::F16,
+                heads: 4,
+                kv_heads: 4,
+                head_dim: 128,
+                block_size: 32,
+                layout: PagedKvLayout::Hnd,
+                window: None,
+                extent: 0,
+                sinks: true,
+            };
+            check(&device, ungrouped, &[(19, 0), (19, 130)], 10)?;
+            let biased = Geometry {
+                extent: 300,
+                block_size: 64,
+                ..ungrouped
+            };
+            check(&device, biased, &[(67, 201)], 11)?;
+            let fives = Geometry {
+                heads: 10,
+                kv_heads: 2,
+                window: Some(77),
+                extent: 33,
+                sinks: true,
+                ..pairs
+            };
+            check(&device, fives, &[(27, 0), (41, 190)], 16)?;
+            let single_kv_head = Geometry {
+                dtype: DType::F16,
+                heads: 64,
+                kv_heads: 1,
+                window: None,
+                extent: 9,
+                sinks: true,
+                ..pairs
+            };
+            check(&device, single_kv_head, &[(3, 20)], 17)
+        }
+
+        #[test]
+        fn long_context_matches_reference() -> Result<()> {
+            let device = Device::new_metal(0)?;
+            let long = Geometry {
+                heads: 6,
+                kv_heads: 2,
+                ..model(DType::BF16, None)
+            };
+            check(&device, long, &[(37, 8211), (37, 0)], 12)?;
+            let sliding = Geometry {
+                window: Some(1024),
+                ..long
+            };
+            check(&device, sliding, &[(37, 8211)], 13)
+        }
+
+        #[test]
+        fn uncovered_shapes_are_declined() -> Result<()> {
+            let device = Device::new_metal(0)?;
+            let plan = PagedPrefillPlan::new(&[], 1, &device)?;
+            let query = Tensor::zeros((1, 4, 256), DType::F16, &device)?;
+            let cache = Tensor::zeros((1, 4, 32, 256), DType::F16, &device)?;
+            let attention = PagedPrefillAttention {
+                query: &query,
+                key_cache: &cache,
+                value_cache: &cache,
+                layout: PagedKvLayout::Hnd,
+                block_tables: &Tensor::zeros((1, 1), DType::U32, &device)?,
+                plan: &plan,
+                rel: None,
+                sinks: None,
+                scale: 1.0,
+                window: None,
+            };
+            assert!(PagedPrefillPlan::available(&device));
+            assert!(!attention.supported());
+            Ok(())
+        }
     }
 }
