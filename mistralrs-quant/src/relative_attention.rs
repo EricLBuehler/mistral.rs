@@ -323,6 +323,135 @@ impl PagedRelativeSinkDecode<'_> {
     }
 }
 
+/// Rows of one paged prefill kernel block: its queries times the query heads sharing a kv head.
+pub const PAGED_PREFILL_BLOCK_ROWS: usize = 64;
+const PAGED_PREFILL_PLAN_FIELDS: usize = 4;
+const STANDARD_KEY_CHUNK_BYTES: usize = 16;
+
+/// How a paged KV cache orders the elements of one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagedKvLayout {
+    /// Keys `[blocks, kv_heads, head_dim / x, block_size, x]`, values `[blocks, kv_heads, head_dim, block_size]`.
+    Standard,
+    /// Keys and values `[blocks, kv_heads, block_size, head_dim]`.
+    Hnd,
+}
+
+impl PagedKvLayout {
+    /// Key elements the standard layout packs per chunk.
+    pub fn standard_key_chunk(dtype: DType) -> usize {
+        STANDARD_KEY_CHUNK_BYTES / dtype.size_in_bytes()
+    }
+}
+
+/// The new tokens of one sequence in a paged prefill batch.
+#[derive(Clone, Copy, Debug)]
+pub struct PagedPrefillSequence {
+    /// Row of its first query in the `[tokens, ..]` operands.
+    pub first_token: usize,
+    pub queries: usize,
+    /// Keys already cached ahead of the first query.
+    pub context: usize,
+    pub table_row: usize,
+}
+
+/// Query blocks of one prefill batch: build it once per forward and share it across layers.
+pub struct PagedPrefillPlan {
+    blocks: Tensor,
+    block_queries: usize,
+}
+
+impl PagedPrefillPlan {
+    /// `group` is the number of query heads per kv head of the layers this plan serves.
+    pub fn new(sequences: &[PagedPrefillSequence], group: usize, device: &Device) -> Result<Self> {
+        let block_queries = Self::block_queries_for(group);
+        let mut rows = Vec::new();
+        for sequence in sequences {
+            for start in (0..sequence.queries).step_by(block_queries) {
+                for field in [
+                    sequence.first_token + start,
+                    block_queries.min(sequence.queries - start),
+                    sequence.context + start,
+                    sequence.table_row,
+                ] {
+                    rows.push(i32::try_from(field).map_err(candle_core::Error::wrap)?);
+                }
+            }
+        }
+        let blocks = rows.len() / PAGED_PREFILL_PLAN_FIELDS;
+        Ok(Self {
+            blocks: Tensor::from_vec(rows, (blocks, PAGED_PREFILL_PLAN_FIELDS), device)?,
+            block_queries,
+        })
+    }
+
+    /// Queries per block for `group` query heads per kv head.
+    pub fn block_queries_for(group: usize) -> usize {
+        (PAGED_PREFILL_BLOCK_ROWS / group).max(1)
+    }
+
+    pub fn block_queries(&self) -> usize {
+        self.block_queries
+    }
+
+    /// Whether any in-place prefill kernel exists for `device`; plans are only worth building then.
+    pub fn available(device: &Device) -> bool {
+        #[cfg(cuda_cutile)]
+        if let Device::Cuda(dev) = device {
+            return crate::cutile::jit_available(dev);
+        }
+        let _ = device;
+        false
+    }
+
+    /// `[blocks, 4]` i32 rows of first token, queries, first position and table row.
+    pub fn blocks(&self) -> &Tensor {
+        &self.blocks
+    }
+}
+
+/// Prefill queries attending in place over a paged KV cache that already holds their own keys.
+pub struct PagedPrefillAttention<'a> {
+    /// `[tokens, heads, head_dim]`
+    pub query: &'a Tensor,
+    pub key_cache: &'a Tensor,
+    pub value_cache: &'a Tensor,
+    pub layout: PagedKvLayout,
+    /// `[sequences, max_blocks]` u32
+    pub block_tables: &'a Tensor,
+    pub plan: &'a PagedPrefillPlan,
+    /// `[tokens, heads, extent]` f32 biases by backward distance; farther keys get none
+    pub rel: Option<&'a Tensor>,
+    /// `[tokens, heads]` f32 logits that join the softmax denominator without a value
+    pub sinks: Option<&'a Tensor>,
+    pub scale: f32,
+    /// Number of most recent positions a query may attend to, itself included.
+    pub window: Option<usize>,
+}
+
+impl PagedPrefillAttention<'_> {
+    /// Whether the fused kernel covers these tensors; otherwise gather the cache and attend densely.
+    pub fn supported(&self) -> bool {
+        #[cfg(cuda_cutile)]
+        if let Device::Cuda(dev) = self.query.device() {
+            return crate::cutile::paged_prefill_supported(self, dev);
+        }
+        false
+    }
+
+    /// Attention output `[tokens, heads, head_dim]`; rows no plan block covers are unset.
+    pub fn forward(&self) -> Result<Tensor> {
+        #[cfg(cuda_cutile)]
+        if let Device::Cuda(dev) = self.query.device() {
+            return crate::cutile::cutile_paged_prefill(self, dev);
+        }
+        candle_core::bail!(
+            "paged_prefill_attention has no kernel for {:?}",
+            self.query.device().location()
+        )
+    }
+}
+
 /// Geometry of one attention block whose keys end at or after its queries.
 #[derive(Clone, Copy, Debug)]
 pub struct RelativeSinkSoftmax {

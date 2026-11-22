@@ -60,7 +60,7 @@ pub(super) trait CutileKernel {
 }
 
 /// Every cuTile kernel to warm; add a line per new kernel.
-fn registered() -> [&'static dyn CutileKernel; 10] {
+fn registered() -> [&'static dyn CutileKernel; 11] {
     [
         &super::fused_moe::FUSED_MOE,
         &super::fused_moe_fp8::FUSED_MOE_FP8,
@@ -72,6 +72,7 @@ fn registered() -> [&'static dyn CutileKernel; 10] {
         &super::gdn_prefill::GDN_PREFILL,
         &super::qsa::QSA,
         &super::hyper_connection::HYPER_CONNECTION,
+        &super::paged_prefill::PAGED_PREFILL,
     ]
 }
 

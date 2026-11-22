@@ -14,6 +14,7 @@ mod nvfp4_gemv;
 mod nvfp4_glu;
 mod nvfp4_matmul;
 mod nvfp4_tune;
+mod paged_prefill;
 mod qsa;
 mod qsa_decode;
 mod routed_lora;
@@ -49,6 +50,9 @@ pub(crate) use nvfp4::{
 };
 pub(crate) use nvfp4_gemv::geometry as nvfp4_gemv_geometry;
 pub(crate) use nvfp4_glu::{launch as cutile_nvfp4_glu, GluQuantArgs};
+pub use paged_prefill::{
+    cutile_paged_prefill, paged_prefill_supported, register_paged_prefill_shape, PagedPrefillShape,
+};
 pub use qsa::{
     cutile_qsa_attention, cutile_qsa_score, register_qsa_shape, QsaAttentionArgs, QsaPaged,
     QsaScoreArgs, QsaWarmShape, QSA_ATTN_HEAD_DIM, QSA_INDEX_DIM, QSA_INDEX_HEADS,
