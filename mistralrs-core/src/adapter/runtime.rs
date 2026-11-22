@@ -666,6 +666,11 @@ impl DynamicLoraRuntime {
         self.execution_arena.epoch()
     }
 
+    /// Wakes one waiter after the resident epoch changes, keeping a permit if nobody waits yet.
+    pub(crate) fn resident_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.budget.changed()
+    }
+
     /// An execution for a captured forward: it reads row slots only from the restaged buffers.
     #[cfg(feature = "cuda")]
     pub(crate) fn graph_execution(

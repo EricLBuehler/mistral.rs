@@ -492,6 +492,15 @@ impl<M: CausalModel + ?Sized> MetadataMixin for CausalPipeline<M> {
             0
         }
     }
+    fn retire_stale_adapter_cuda_graphs(&self) {
+        #[cfg(feature = "cuda")]
+        if let Some(runtime) = self.dynamic_lora.as_deref() {
+            self.cuda_decode_graph
+                .lock()
+                .expect("CUDA graph mutex poisoned")
+                .observe_adapter_epoch(runtime.resident_epoch());
+        }
+    }
     fn precapture_cuda_decode_graphs(&self, ctx: &DecodeGraphPrecaptureCtx) {
         #[cfg(feature = "cuda")]
         {

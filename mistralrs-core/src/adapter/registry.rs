@@ -6,6 +6,7 @@ use std::{
 
 use mistralrs_quant::{LoraAdapterWeights, LoraExecutionArena, LoraRuntimeId, LoraSlotId};
 use thiserror::Error;
+use tokio::sync::Notify;
 
 use super::{AdapterGenerationId, LoraAdapterInfo, LoraResidentGenerationInfo};
 
@@ -13,6 +14,7 @@ use super::{AdapterGenerationId, LoraAdapterInfo, LoraResidentGenerationInfo};
 pub(crate) struct ResidentBudget {
     limits: super::LoraRuntimeConfig,
     state: Mutex<ResidentBudgetState>,
+    changed: Arc<Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -26,7 +28,13 @@ impl ResidentBudget {
         Self {
             limits,
             state: Mutex::new(ResidentBudgetState::default()),
+            changed: Arc::new(Notify::new()),
         }
+    }
+
+    /// Notified after a generation becomes resident or stops being resident.
+    pub(crate) fn changed(&self) -> Arc<Notify> {
+        self.changed.clone()
     }
 
     pub(crate) fn reserve(
@@ -158,6 +166,7 @@ impl ResidentAdapterGeneration {
         assert_eq!(reservation.bytes, bytes, "LoRA reservation size mismatch");
         arena.install_adapter(slot, weights.clone())?;
         let budget = reservation.commit();
+        budget.changed.notify_one();
         Ok(Self {
             runtime_id,
             generation,
@@ -195,6 +204,7 @@ impl Drop for ResidentAdapterGeneration {
     fn drop(&mut self) {
         self.arena.release_adapter(self.slot, &self.weights);
         self.budget.release(self.bytes);
+        self.budget.changed.notify_one();
     }
 }
 

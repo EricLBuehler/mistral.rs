@@ -315,6 +315,9 @@ impl MetadataMixin for AnyMoePipeline {
     fn reclaim_cuda_graph_memory(&self, max_entries: usize) -> usize {
         get_mut_arcmutex!(self.target).reclaim_cuda_graph_memory(max_entries)
     }
+    fn retire_stale_adapter_cuda_graphs(&self) {
+        get_mut_arcmutex!(self.target).retire_stale_adapter_cuda_graphs()
+    }
     fn generation_defaults(&self) -> Option<crate::ModelGenerationDefaults> {
         get_mut_arcmutex!(self.target).generation_defaults()
     }

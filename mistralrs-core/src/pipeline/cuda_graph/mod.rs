@@ -524,7 +524,6 @@ impl CudaGraphHandle {
         if graph.is_null() {
             return Ok(None);
         }
-
         let mut exec = std::ptr::null_mut();
         let result = unsafe {
             sys::cuGraphInstantiateWithFlags(&mut exec, graph, CUDA_GRAPH_INSTANTIATE_FLAGS)
@@ -1220,6 +1219,14 @@ impl CudaDecodeGraphState {
         self.entries.iter().any(|entry| entry.key == *key)
     }
 
+    #[cfg(test)]
+    pub(crate) fn lora_entries(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.key.adapters != CudaGraphAdapterFlavor::Base)
+            .count()
+    }
+
     pub(crate) fn replay(
         &mut self,
         key: &CudaDecodeGraphKey,
@@ -1695,5 +1702,7 @@ pub(crate) fn end_cuda_capture_discard(stream: &Arc<CudaStream>) {
     }
 }
 
+#[cfg(test)]
+mod lora_tests;
 #[cfg(test)]
 mod tests;

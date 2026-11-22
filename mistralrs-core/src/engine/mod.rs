@@ -2013,6 +2013,14 @@ impl Engine {
                         }
                     }
                 }
+                // An unload with no traffic must not leave its adapter pinned by idle decode graphs.
+                let adapters_changed = {
+                    let pipeline = get_mut_arcmutex!(self.pipeline);
+                    pipeline.retire_stale_adapter_cuda_graphs();
+                    pipeline
+                        .adapter_runtime()
+                        .map(|runtime| runtime.resident_changed())
+                };
                 if channel_disconnected {
                     break 'lp;
                 }
@@ -2031,10 +2039,18 @@ impl Engine {
                 tokio::pin!(wait_for_request);
                 let wait_for_wake = self.pending_notify.notified();
                 tokio::pin!(wait_for_wake);
+                let wait_for_adapters = async {
+                    match &adapters_changed {
+                        Some(changed) => changed.notified().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::pin!(wait_for_adapters);
 
                 let event = select! {
                     res = &mut wait_for_request => WaitEvent::Request(res),
                     _ = &mut wait_for_wake => WaitEvent::Wake,
+                    _ = &mut wait_for_adapters => WaitEvent::Wake,
                 };
 
                 match event {

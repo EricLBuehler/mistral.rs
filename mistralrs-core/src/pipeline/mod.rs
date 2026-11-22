@@ -1490,6 +1490,8 @@ pub trait MetadataMixin {
     fn reclaim_cuda_graph_memory(&self, _max_entries: usize) -> usize {
         0
     }
+    /// Drop decode graphs of adapters that stopped being resident; engine thread only, no replay in flight.
+    fn retire_stale_adapter_cuda_graphs(&self) {}
     /// Capture the decode graphs for the common batch sizes up front, so live requests never pay for
     /// an eager step plus a capture when the batch composition changes.
     fn precapture_cuda_decode_graphs(&self, _ctx: &DecodeGraphPrecaptureCtx) {}
