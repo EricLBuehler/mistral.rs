@@ -567,6 +567,32 @@ impl LoraExpertExecution {
         self.add_gate_up_delta_inner(input, base_gate_up, topk_ids, true)
     }
 
+    /// Like `add_gate_up_delta_combined_owned`, but the result may keep the site's own gate/up order.
+    #[doc(hidden)]
+    pub fn add_gate_up_delta_packed_owned(
+        &self,
+        input: &Tensor,
+        base_gate_up: Tensor,
+        topk_ids: &Tensor,
+    ) -> Result<(Tensor, LoraGateUpOrder)> {
+        #[cfg(feature = "cuda")]
+        if let Some(output) = super::expert_cuda::try_add_gate_up_delta_packed(
+            &self.execution,
+            &self.site,
+            super::expert_cuda::GateUpRun {
+                input,
+                base_gate_up: &base_gate_up,
+                topk_ids,
+                in_place: true,
+                keep_order: true,
+            },
+        )? {
+            return Ok(output);
+        }
+        let gate_up = self.add_gate_up_delta_combined_owned(input, base_gate_up, topk_ids)?;
+        Ok((gate_up, LoraGateUpOrder::Concatenated))
+    }
+
     #[doc(hidden)]
     pub fn add_gate_up_delta_combined_owned(
         &self,

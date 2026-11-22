@@ -2,7 +2,7 @@ use candle_core::{DType, Module, Result, Tensor, D};
 
 use crate::{
     GateUpLayout, GluActivationType, LoraExpertExecution, LoraExpertInputMode,
-    LoraExpertProjection, QuantMethod,
+    LoraExpertProjection, LoraGateUpOrder, QuantMethod,
 };
 
 #[cfg(feature = "cuda")]
@@ -256,8 +256,12 @@ impl RoutedPackedExperts<'_> {
         };
         let dtype = lora.site().activation_dtype();
         if gate_up.dtype() == dtype {
-            let gate_up = lora.add_gate_up_delta_combined_owned(xs, gate_up, indices)?;
-            return activate(&gate_up, GateUpLayout::Split);
+            let (gate_up, order) = lora.add_gate_up_delta_packed_owned(xs, gate_up, indices)?;
+            let layout = match order {
+                LoraGateUpOrder::Concatenated => GateUpLayout::Split,
+                LoraGateUpOrder::Interleaved => GateUpLayout::Interleaved,
+            };
+            return activate(&gate_up, layout);
         }
         // A base output wider than the activation dtype keeps its precision: only the delta is narrowed.
         let (tokens, topk) = indices.dims2()?;

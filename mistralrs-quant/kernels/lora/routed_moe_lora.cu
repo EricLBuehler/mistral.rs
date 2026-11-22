@@ -293,7 +293,8 @@ fused_direct(const T *__restrict__ input, T *__restrict__ output,
              const float *__restrict__ route_output_scales, int num_routes,
              int top_k, int num_experts, int num_adapter_slots, int num_slices,
              int input_features, int output_features, int output_row_stride,
-             int output_slice_stride, int input_mode, int output_splits) {
+             int output_slice_stride, int output_column_stride, int input_mode,
+             int output_splits) {
   const uint32_t route = static_cast<uint32_t>(blockIdx.x);
   const int slice = static_cast<int>(blockIdx.y);
   const int output_split = static_cast<int>(blockIdx.z);
@@ -375,9 +376,10 @@ fused_direct(const T *__restrict__ input, T *__restrict__ output,
     }
     sum = subgroup_sum(sum, subgroup_width, subgroup_mask);
     if (subgroup_lane == 0) {
-      const float base = ElementOps<T>::to_float(output_row_ptr[output_col]);
-      output_row_ptr[output_col] =
-          ElementOps<T>::from_float(base + routed_scale * sum);
+      T *target = output_row_ptr +
+                  static_cast<size_t>(output_col) * output_column_stride;
+      *target = ElementOps<T>::from_float(ElementOps<T>::to_float(*target) +
+                                          routed_scale * sum);
     }
   }
 }
@@ -854,14 +856,16 @@ int launch_direct(const T *input, T *output, const AdapterWeight *weights,
                   const float *route_output_scales, int num_tokens, int top_k,
                   int num_experts, int num_adapter_slots, int num_slices,
                   int input_features, int output_features,
-                  int output_row_stride, int output_slice_stride, int max_rank,
-                  int input_mode, int output_splits, cudaStream_t stream) {
+                  int output_row_stride, int output_slice_stride,
+                  int output_column_stride, int max_rank, int input_mode,
+                  int output_splits, cudaStream_t stream) {
   if (input == nullptr || output == nullptr || weights == nullptr ||
       topk_expert_ids == nullptr ||
       (token_adapter_slots == nullptr && num_adapter_slots != 1) ||
       num_tokens <= 0 || top_k <= 0 || num_experts <= 0 ||
       num_adapter_slots <= 0 || num_slices <= 0 || input_features <= 0 ||
       output_features <= 0 || output_row_stride < output_features ||
+      output_column_stride <= 0 ||
       max_rank <= 0 || max_rank > kMaxRank || input_mode < 0 ||
       input_mode > 1 || output_splits <= 0 || output_splits > 65535) {
     return status_code(cudaErrorInvalidValue);
@@ -877,7 +881,7 @@ int launch_direct(const T *input, T *output, const AdapterWeight *weights,
       route_input_rows, route_output_rows, route_output_scales,
       static_cast<int>(num_routes_i64), top_k, num_experts, num_adapter_slots,
       num_slices, input_features, output_features, output_row_stride,
-      output_slice_stride, input_mode, output_splits);
+      output_slice_stride, output_column_stride, input_mode, output_splits);
   return status_code(cudaGetLastError());
 }
 
@@ -1018,14 +1022,14 @@ extern "C" size_t routed_lora_metadata_workspace_size(int num_experts,
       const float *route_output_scales, int num_tokens, int top_k,             \
       int num_experts, int num_adapter_slots, int num_slices,                  \
       int input_features, int output_features, int output_row_stride,          \
-      int output_slice_stride, int max_rank, int input_mode,                   \
-      int output_splits, cudaStream_t stream) {                                \
+      int output_slice_stride, int output_column_stride, int max_rank,         \
+      int input_mode, int output_splits, cudaStream_t stream) {                \
     return mistralrs_routed_lora::launch_direct(                               \
         input, output, weights, token_adapter_slots, topk_expert_ids,          \
         route_input_rows, route_output_rows, route_output_scales, num_tokens,  \
         top_k, num_experts, num_adapter_slots, num_slices, input_features,     \
-        output_features, output_row_stride, output_slice_stride, max_rank,     \
-        input_mode, output_splits, stream);                                    \
+        output_features, output_row_stride, output_slice_stride,               \
+        output_column_stride, max_rank, input_mode, output_splits, stream);    \
   }                                                                            \
   extern "C" int launch_routed_lora_grouped_shrink_##SUFFIX(                   \
       const TYPE *input, const mistralrs_routed_lora::AdapterWeight *weights,  \

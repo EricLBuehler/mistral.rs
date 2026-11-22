@@ -7,7 +7,7 @@ use std::{
 
 use candle_core::{
     cuda::{
-        cudarc::driver::{CudaSlice, DevicePtr, DeviceRepr},
+        cudarc::driver::{CudaSlice, DeviceRepr},
         CudaDType,
     },
     CpuStorage, CudaDevice, CudaStorage, DType, DeviceLocation, InplaceOp1, Layout, Result,
@@ -520,6 +520,8 @@ struct ProjectionRun<'a> {
     output_features: usize,
     output_row_stride: usize,
     output_slice_stride: usize,
+    // Only the direct kernel strides its output columns, so anything but 1 needs a decode-sized batch.
+    output_column_stride: usize,
     num_slices: usize,
     max_rank: usize,
     weight_slice_offset: usize,
@@ -571,10 +573,8 @@ fn launch_projection<T: RoutedLoraElement>(
         candle_core::bail!("routed LoRA row slots are not CUDA");
     };
     let slots_slice = slots_storage.as_cuda_slice::<u32>()?;
-    if slots_layout.start_offset() != 0 {
-        candle_core::bail!("routed LoRA row slots must start their device buffer");
-    }
-    let (token_slots_ptr, _token_slots_guard) = slots_slice.device_ptr(&stream);
+    let (token_slots_ptr, _token_slots_guard) =
+        slice_ptr_on_stream(slots_slice, slots_layout.start_offset(), &stream);
     let (topk_storage, topk_layout) = prepared.topk_ids.storage_and_layout();
     let Storage::Cuda(topk_storage) = &*topk_storage else {
         candle_core::bail!("normalized routed LoRA topk IDs are not CUDA");
@@ -624,7 +624,7 @@ fn launch_projection<T: RoutedLoraElement>(
                 crate::cutile::try_cutile_routed_lora_no_sort(
                     device,
                     metadata_layout,
-                    Some(slots_slice),
+                    Some((slots_slice, slots_layout.start_offset())),
                     topk_slice,
                     topk_layout.start_offset(),
                     table,
@@ -685,6 +685,7 @@ fn launch_projection<T: RoutedLoraElement>(
                     projection: projection_layout,
                     weight_slice_offset: run.weight_slice_offset,
                     output_splits: None,
+                    output_column_stride: run.output_column_stride,
                 };
                 launch_routed_lora_direct(table, launch)?;
             } else {
@@ -806,24 +807,27 @@ pub(super) fn try_add_delta(
         routed_weights,
         input_mode,
     } = delta;
-    if *projection != LoraExpertProjection::Down
-        || !validate_launch(
-            site,
-            input,
-            base_output,
-            topk_ids,
-            *projection,
-            *input_mode,
-            *routed_weights,
-        )?
-    {
+    if !validate_launch(
+        site,
+        input,
+        base_output,
+        topk_ids,
+        *projection,
+        *input_mode,
+        *routed_weights,
+    )? {
         return Ok(None);
     }
     let (_, output_features) = site.spec().projection_shape(*projection);
     let Some(prepared) = prepare_site(execution, site, topk_ids, input.dtype())? else {
         return Ok(None);
     };
-    if prepared.table.down_rank == 0 {
+    let (max_rank, weight_slice_offset) = match projection {
+        LoraExpertProjection::Gate => (prepared.table.gate_up_rank, 0),
+        LoraExpertProjection::Up => (prepared.table.gate_up_rank, 1),
+        LoraExpertProjection::Down => (prepared.table.down_rank, 2),
+    };
+    if max_rank == 0 {
         return Ok(Some(base_output.clone()));
     }
     run_projection(
@@ -838,9 +842,10 @@ pub(super) fn try_add_delta(
             output_features,
             output_row_stride: output_features,
             output_slice_stride: 0,
+            output_column_stride: 1,
             num_slices: 1,
-            max_rank: prepared.table.down_rank,
-            weight_slice_offset: 2,
+            max_rank,
+            weight_slice_offset,
             in_place,
         },
     )
@@ -898,6 +903,42 @@ pub(super) fn try_add_gate_up_delta_combined(
     topk_ids: &Tensor,
     in_place: bool,
 ) -> Result<Option<Tensor>> {
+    let output = try_add_gate_up_delta_packed(
+        execution,
+        site,
+        GateUpRun {
+            input,
+            base_gate_up,
+            topk_ids,
+            in_place,
+            keep_order: false,
+        },
+    )?;
+    Ok(output.map(|(gate_up, _)| gate_up))
+}
+
+pub(super) struct GateUpRun<'a> {
+    pub(super) input: &'a Tensor,
+    pub(super) base_gate_up: &'a Tensor,
+    pub(super) topk_ids: &'a Tensor,
+    pub(super) in_place: bool,
+    /// Lets the result stay in the site's own gate/up order when that saves reordering it.
+    pub(super) keep_order: bool,
+}
+
+/// The gate/up values with their deltas added, and the order they come back in.
+pub(super) fn try_add_gate_up_delta_packed(
+    execution: &LoraExecution,
+    site: &LoraExpertSiteHandle,
+    run: GateUpRun<'_>,
+) -> Result<Option<(Tensor, LoraGateUpOrder)>> {
+    let GateUpRun {
+        input,
+        base_gate_up,
+        topk_ids,
+        in_place,
+        keep_order,
+    } = run;
     let intermediate = site.spec().local_intermediate_size();
     let expected = topk_ids.elem_count() * intermediate * 2;
     if input.dims2()? != (topk_ids.dim(0)?, site.spec().hidden_size())
@@ -917,11 +958,20 @@ pub(super) fn try_add_gate_up_delta_combined(
     let Some(prepared) = prepare_site(execution, site, topk_ids, input.dtype())? else {
         return Ok(None);
     };
-    let base_gate_up = gate_up_for_kernel(site, base_gate_up, topk_ids)?;
-    if prepared.table.gate_up_rank == 0 {
-        return Ok(Some(base_gate_up));
+    let max_rank = prepared.table.gate_up_rank;
+    let interleaved = keep_order
+        && site.spec().gate_up_order() == LoraGateUpOrder::Interleaved
+        && (max_rank == 0 || prefer_small_batch_direct(prepared.layout, max_rank));
+    let (base_gate_up, order, output_slice_stride, output_column_stride) = if interleaved {
+        (base_gate_up.clone(), LoraGateUpOrder::Interleaved, 1, 2)
+    } else {
+        let base_gate_up = gate_up_for_kernel(site, base_gate_up, topk_ids)?;
+        (base_gate_up, LoraGateUpOrder::Concatenated, intermediate, 1)
+    };
+    if max_rank == 0 {
+        return Ok(Some((base_gate_up, order)));
     }
-    run_projection(
+    let output = run_projection(
         &prepared,
         LoraExpertProjection::Gate,
         ProjectionRun {
@@ -932,14 +982,15 @@ pub(super) fn try_add_gate_up_delta_combined(
             input_features: site.spec().hidden_size(),
             output_features: intermediate,
             output_row_stride: intermediate * 2,
-            output_slice_stride: intermediate,
+            output_slice_stride,
+            output_column_stride,
             num_slices: 2,
-            max_rank: prepared.table.gate_up_rank,
+            max_rank,
             weight_slice_offset: 0,
             in_place,
         },
-    )
-    .map(Some)
+    )?;
+    Ok(Some((output, order)))
 }
 
 pub(super) fn try_add_gate_up_delta(

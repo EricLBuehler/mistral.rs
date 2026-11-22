@@ -544,7 +544,7 @@ fn check_no_sort_rank(dev: &CudaDevice, rank: usize, allow_platform_skip: bool) 
         try_cutile_routed_lora_no_sort(
             dev,
             metadata_layout,
-            Some(&token_slots_device),
+            Some((&token_slots_device, 0)),
             &expert_ids_device,
             0,
             &gate_table,
@@ -636,7 +636,7 @@ fn check_no_sort_rank(dev: &CudaDevice, rank: usize, allow_platform_skip: bool) 
         try_cutile_routed_lora_no_sort(
             dev,
             metadata_layout,
-            Some(&token_slots_device),
+            Some((&token_slots_device, 0)),
             &expert_ids_device,
             0,
             &down_table,
