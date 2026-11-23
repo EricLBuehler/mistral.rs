@@ -88,16 +88,13 @@ fn add_raw_weight(uvb: &UnVarBuilder, name: &str, layer: &Arc<dyn QuantMethod>) 
 }
 
 fn l2_clip(xs: &Tensor, threshold: f64) -> Result<Tensor> {
-    let norm = xs.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
-    let factor = ((norm + L2_CLIP_EPS)?.recip()? * threshold)?.minimum(1f32)?;
-    xs.broadcast_mul(&factor)
+    mistralrs_quant::l2_clip(xs, threshold, L2_CLIP_EPS)
 }
 
 // Mixes a set of residual blocks into one state per learned query.
 struct BlockResidual {
     // [num_queries, hidden]
     query: Tensor,
-    ones: Tensor,
 }
 
 impl BlockResidual {
@@ -107,25 +104,30 @@ impl BlockResidual {
             _ => query,
         };
         Ok(Self {
-            ones: unit_weight(query.dim(D::Minus1)?, query.device())?,
             query: query.to_dtype(DType::F32)?,
         })
     }
 
-    // `normed_blocks` are already RMS normalized; returns [batch, seq, num_queries, hidden] in f32.
+    // `normed_blocks` are RMS normalized, `partial` is normalized by the mix; returns [batch, seq, queries, hidden].
     fn forward(&self, normed_blocks: &[Tensor], partial: &Tensor) -> Result<Tensor> {
-        let partial = unweighted_rms_norm(partial, &self.ones, BLOCK_RESIDUAL_EPS)?;
-        let mut sources = Vec::with_capacity(normed_blocks.len() + 1);
+        let partial = partial.to_dtype(DType::F32)?;
+        let mut sources = Vec::with_capacity(normed_blocks.len());
         for block in normed_blocks {
             sources.push(block.to_device(partial.device())?);
         }
-        sources.push(partial);
-        let stacked = Tensor::stack(&sources, 2)?;
-        let hidden = stacked.dim(D::Minus1)?;
-        let query = self.query.to_device(stacked.device())?;
-        let logits = (stacked.broadcast_matmul(&query.t()?)? * (hidden as f64).powf(-0.5))?;
-        let weights = candle_nn::ops::softmax(&logits, 2)?;
-        weights.transpose(2, 3)?.matmul(&stacked)
+        let stacked = match sources.len() {
+            0 => None,
+            _ => Some(Tensor::stack(&sources, 2)?),
+        };
+        let hidden = partial.dim(D::Minus1)?;
+        let query = self.query.to_device(partial.device())?;
+        mistralrs_quant::query_mix(
+            stacked.as_ref(),
+            &partial,
+            &query,
+            (hidden as f64).powf(-0.5),
+            BLOCK_RESIDUAL_EPS,
+        )
     }
 
     fn single(&self, normed_blocks: &[Tensor], partial: &Tensor) -> Result<Tensor> {
@@ -134,9 +136,8 @@ impl BlockResidual {
 }
 
 struct MessageGate {
-    down: Arc<dyn QuantMethod>,
-    // [rank, 2 * hidden]: forget columns, then gain columns
-    forget_gain: Tensor,
+    // [2, rank, 2 * hidden] in f32: the down projection, then the forget and gain columns
+    weights: Tensor,
     hidden: usize,
     dtype: DType,
 }
@@ -144,17 +145,17 @@ struct MessageGate {
 impl MessageGate {
     fn new(cfg: &TextConfig, rank: usize, vb: ShardedVarBuilder) -> Result<Self> {
         let hidden = cfg.hidden_size;
-        let down = vb.get((rank, 2 * hidden), "down_weight")?;
+        let down = vb
+            .get((rank, 2 * hidden), "down_weight")?
+            .to_dtype(DType::F32)?;
         let load = |name: &str| {
             vb.get_with_hints_dtype((hidden, rank), name, Default::default(), DType::F32)?
                 .t()?
                 .contiguous()
         };
+        let forget_gain = Tensor::cat(&[load("forget_weight")?, load("gain_weight")?], 1)?;
         Ok(Self {
-            down: Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
-                Linear::new(down, None),
-            ))?),
-            forget_gain: Tensor::cat(&[load("forget_weight")?, load("gain_weight")?], 1)?,
+            weights: Tensor::stack(&[down, forget_gain], 0)?,
             hidden,
             dtype: vb.dtype(),
         })
@@ -162,47 +163,25 @@ impl MessageGate {
 
     fn residual_tensors(&self) -> Result<Vec<(String, Tensor)>> {
         let uvb = UnVarBuilder::new();
-        add_raw_weight(&uvb, "down_weight", &self.down);
+        uvb.add_tensor("down_weight", self.weights.get(0)?.to_dtype(self.dtype)?);
+        let forget_gain = self.weights.get(1)?;
         for (index, name) in ["forget_weight", "gain_weight"].into_iter().enumerate() {
-            let weight = self
-                .forget_gain
-                .narrow(1, index * self.hidden, self.hidden)?;
+            let weight = forget_gain.narrow(1, index * self.hidden, self.hidden)?;
             uvb.add_tensor(name, weight.t()?.contiguous()?);
         }
         Ok(uvb.to_safetensors())
     }
 
-    // `hidden` is f32; `normed` and `message.1` are the unweighted RMS norms of `hidden` and `message.0`.
+    // `hidden` is f32; `messages` holds the messages of one loop layer, [batch, seq, 4, hidden] in f32.
     fn forward(
         &self,
         hidden: &Tensor,
-        normed: &Tensor,
-        message: &(Tensor, Tensor),
+        messages: &Tensor,
+        index: usize,
+        eps: f64,
     ) -> Result<Tensor> {
-        let pair = Tensor::cat(&[normed, &message.1], D::Minus1)?;
-        let low_rank = self
-            .down
-            .forward(&pair.to_dtype(self.dtype)?)?
-            .to_dtype(DType::F32)?;
-        let gates = low_rank.broadcast_matmul(&self.forget_gain)?.tanh()?;
-        let forget = gates.narrow(D::Minus1, 0, self.hidden)?;
-        let gain = gates.narrow(D::Minus1, self.hidden, self.hidden)?;
-        (hidden - forget * hidden)? + gain * &message.0
-    }
-}
-
-// Messages of one loop layer, [batch, seq, 4, hidden] in f32, raw and RMS normalized.
-struct Messages {
-    raw: Tensor,
-    normed: Tensor,
-}
-
-impl Messages {
-    fn stream(&self, index: usize) -> Result<(Tensor, Tensor)> {
-        Ok((
-            self.raw.narrow(2, index, 1)?.squeeze(2)?,
-            self.normed.narrow(2, index, 1)?.squeeze(2)?,
-        ))
+        let message = messages.narrow(2, index, 1)?.squeeze(2)?;
+        mistralrs_quant::message_gate(hidden, &message, &self.weights, eps)
     }
 }
 
@@ -1229,14 +1208,7 @@ struct LoopGates {
     k: MessageGate,
     v: MessageGate,
     mlp: MessageGate,
-    ones: Tensor,
     eps: f64,
-}
-
-impl LoopGates {
-    fn normalize(&self, hidden: &Tensor) -> Result<Tensor> {
-        unweighted_rms_norm(hidden, &self.ones, self.eps)
-    }
 }
 
 struct DecoderLayer {
@@ -1262,7 +1234,7 @@ const MESSAGE_MLP: usize = 3;
 
 struct LayerState<'a> {
     normed_blocks: &'a [Tensor],
-    messages: Option<&'a Messages>,
+    messages: Option<&'a Tensor>,
     kv: VisitKv<'a>,
     conv_states: &'a mut [Tensor],
     scratch: &'a mut ForwardScratch,
@@ -1310,7 +1282,6 @@ impl DecoderLayer {
                     k: gate("k")?,
                     v: gate("v")?,
                     mlp: gate("mlp")?,
-                    ones: unit_weight(hidden, vb.device())?,
                     eps: cfg.rms_norm_eps,
                 })
             }
@@ -1404,9 +1375,8 @@ impl DecoderLayer {
             }
             (InputNorms::Shared(norm), Some((gates, messages))) => {
                 let hidden = stream(0)?;
-                let normed = gates.normalize(&hidden)?;
                 let gated = |gate: &MessageGate, index: usize| {
-                    norm.forward(&gate.forward(&hidden, &normed, &messages.stream(index)?)?)
+                    norm.forward(&gate.forward(&hidden, messages, index, gates.eps)?)
                 };
                 (
                     gated(&gates.q, MESSAGE_QUERY)?,
@@ -1421,9 +1391,7 @@ impl DecoderLayer {
             ),
             (InputNorms::PerStream { q, k, v }, Some((gates, messages))) => {
                 let gated = |norm: &Norm, gate: &MessageGate, index: usize| {
-                    let hidden = stream(index)?;
-                    let normed = gates.normalize(&hidden)?;
-                    norm.forward(&gate.forward(&hidden, &normed, &messages.stream(index)?)?)
+                    norm.forward(&gate.forward(&stream(index)?, messages, index, gates.eps)?)
                 };
                 (
                     gated(q, &gates.q, MESSAGE_QUERY)?,
@@ -1471,10 +1439,9 @@ impl DecoderLayer {
         let hidden = {
             let mut hidden = self.mlp_input.single(normed_blocks, &residual)?;
             if let (Some(gates), Some(messages)) = (&self.gates, state.messages) {
-                let normed = gates.normalize(&hidden)?;
                 hidden = gates
                     .mlp
-                    .forward(&hidden, &normed, &messages.stream(MESSAGE_MLP)?)?;
+                    .forward(&hidden, messages, MESSAGE_MLP, gates.eps)?;
             }
             self.mlp_norm.forward(&hidden)?.to_dtype(self.dtype)?
         };
@@ -1568,7 +1535,6 @@ pub struct TextModel {
     // [loop layers, 4, hidden]
     message_queries: Option<Tensor>,
     ones: Tensor,
-    rms_norm_eps: f64,
     final_input: BlockResidual,
     norm: Norm,
     lm_head: Arc<dyn QuantMethod>,
@@ -1715,7 +1681,6 @@ impl TextModel {
             visits,
             message_queries,
             ones: unit_weight(hidden, &normal_loading_metadata.real_device)?,
-            rms_norm_eps: cfg.rms_norm_eps,
             final_input,
             norm,
             lm_head,
@@ -1968,7 +1933,7 @@ impl TextModel {
         loop_layer: usize,
         normed_blocks: &[Tensor],
         previous_hidden: &Tensor,
-    ) -> Result<Option<Messages>> {
+    ) -> Result<Option<Tensor>> {
         let Some(queries) = &self.message_queries else {
             return Ok(None);
         };
@@ -1976,11 +1941,8 @@ impl TextModel {
             query: queries
                 .get(loop_layer)?
                 .to_device(previous_hidden.device())?,
-            ones: self.ones.clone(),
         };
-        let raw = residual.forward(normed_blocks, previous_hidden)?;
-        let normed = unweighted_rms_norm(&raw, &self.ones, self.rms_norm_eps)?;
-        Ok(Some(Messages { raw, normed }))
+        residual.forward(normed_blocks, previous_hidden).map(Some)
     }
 
     pub fn forward_embeds(

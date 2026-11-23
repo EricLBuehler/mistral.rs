@@ -46,9 +46,11 @@ mod gptq;
 mod hqq;
 mod imatrix;
 mod isq_executor;
+mod l2_clip;
 mod lfm3_conv;
 pub mod lfm3_spatial_conv;
 mod lora;
+mod message_gate;
 #[cfg(feature = "cuda")]
 pub mod moe;
 mod mxfp4;
@@ -58,6 +60,7 @@ pub mod nvfp4;
 mod paged_prefill_reference;
 mod pending_layer;
 mod pertensor_fp8;
+mod query_mix;
 mod relative_attention;
 pub mod rotary;
 mod routed_gemv;
@@ -266,6 +269,7 @@ pub use isq_executor::{
     ggml_output_bytes, plan_weight_isq, tensor_bytes, IsqConsumer, IsqExecutor, IsqExecutorConfig,
     IsqJobOutput, IsqKernelKind, IsqPlanParams, IsqRequest, IsqResourceEstimate,
 };
+pub use l2_clip::l2_clip;
 pub use lora::{
     add_expert_delta_reference, apply_dynamic_lora_delta, has_active_lora_execution,
     is_dynamic_lora_site_active, linear_no_bias_static_lora, load_dynamic_lora_weights,
@@ -286,11 +290,13 @@ pub use lora::{
     launch_routed_lora_direct, launch_routed_lora_grouped, RoutedLoraCudaMetadata,
     RoutedLoraCudaWeightTable, RoutedLoraDirectLaunch, RoutedLoraGroupedLaunch,
 };
+pub use message_gate::message_gate;
 pub use mxfp4::MXFP4Layer;
 pub use mxfp8::mxfp8_expert_linear;
 pub use nvfp4::{nvfp4_linear_on, Nvfp4Layer, Nvfp4LayerParts};
 pub use pending_layer::{pending_isq_channel, PendingIsqLayer};
 pub use pertensor_fp8::{fp8_w8a16_linear, fp8_w8a8_linear, Fp8W8A8LinearArgs, PerTensorFP8Linear};
+pub use query_mix::query_mix;
 pub use relative_attention::{
     relative_sink_softmax, PagedKvLayout, PagedPrefillAttention, PagedPrefillPlan,
     PagedPrefillSequence, PagedRelativeSinkDecode, RelativeSinkSoftmax, PAGED_PREFILL_BLOCK_ROWS,
