@@ -159,6 +159,147 @@ fn cuda_gguf_biases_are_preserved_in_decode_and_prefill() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 #[test]
+fn cuda_gguf_gather_serves_routes_sharing_experts() -> Result<()> {
+    use crate::GgufMatMul;
+    use candle_core::quantized::{GgmlDType, QTensor};
+
+    const SHARED_EXPERTS: usize = 9;
+    const ROWS: usize = 17;
+    const COLUMNS: usize = 256;
+    const ROUTES: [[usize; 2]; 7] = [[2, 8], [3, 3], [4, 8], [5, 1], [7, 8], [16, 8], [17, 8]];
+    const TOLERANCE: f32 = 3e-2;
+    // Same quantized operands as the one-token kernel, summed in a different order.
+    const ALONE_TOLERANCE: f32 = 1e-3;
+    let device = Device::new_cuda(0)?;
+    for dtype in [GgmlDType::Q8_0, GgmlDType::Q4K] {
+        let dense = Tensor::randn(0f32, 1.0, (SHARED_EXPERTS, ROWS, COLUMNS), &Device::Cpu)?;
+        let weights = Arc::new(QTensor::quantize_onto(&dense, dtype, &device)?);
+        let dense = weights.dequantize(&device)?;
+        let layer = GgufMatMul::new(QuantMethodConfig::Gguf {
+            q_weight: weights,
+            b: None,
+        })?;
+        for [tokens, topk] in ROUTES {
+            let indices = Tensor::rand(0f32, SHARED_EXPERTS as f32, (tokens, topk), &device)?
+                .floor()?
+                .to_dtype(DType::U32)?;
+            for input_routes in [1, topk] {
+                let xs = Tensor::randn(0f32, 1.0, (tokens, input_routes, COLUMNS), &device)?;
+                let shared = layer.gather_forward(&xs, &indices)?;
+                let reference = xs
+                    .broadcast_as((tokens, topk, COLUMNS))?
+                    .contiguous()?
+                    .unsqueeze(2)?
+                    .matmul(
+                        &dense
+                            .index_select(&indices.flatten_all()?, 0)?
+                            .reshape((tokens, topk, ROWS, COLUMNS))?
+                            .transpose(2, 3)?
+                            .contiguous()?,
+                    )?
+                    .squeeze(2)?;
+                let error = ((&shared - &reference)?
+                    .sqr()?
+                    .sum_all()?
+                    .to_scalar::<f32>()?
+                    / reference.sqr()?.sum_all()?.to_scalar::<f32>()?)
+                .sqrt();
+                assert!(
+                    error < TOLERANCE,
+                    "{dtype:?} tokens={tokens} topk={topk} inputs={input_routes}: {error}"
+                );
+                for token in 0..tokens {
+                    let alone = layer.gather_forward(
+                        &xs.narrow(0, token, 1)?.force_contiguous()?,
+                        &indices.narrow(0, token, 1)?.force_contiguous()?,
+                    )?;
+                    let drift = (shared.narrow(0, token, 1)? - alone)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar::<f32>()?;
+                    assert!(
+                        drift < ALONE_TOLERANCE,
+                        "{dtype:?} tokens={tokens} topk={topk} token={token}: {drift}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_gguf_fused_decode_serves_routes_sharing_experts() -> Result<()> {
+    use crate::GgufMatMul;
+    use candle_core::quantized::{GgmlDType, QTensor};
+
+    const SHARED_EXPERTS: usize = 5;
+    const HIDDEN: usize = 64;
+    const MID: usize = 96;
+    const TOPK: usize = 3;
+    const TOLERANCE: f32 = 1e-3;
+    let device = Device::new_cuda(0)?;
+    let projection = |rows: usize, columns: usize| -> Result<Arc<dyn QuantMethod>> {
+        let weights = Tensor::randn(0f32, 0.2, (SHARED_EXPERTS, rows, columns), &Device::Cpu)?;
+        Ok(Arc::new(GgufMatMul::new(QuantMethodConfig::Gguf {
+            q_weight: Arc::new(QTensor::quantize_onto(&weights, GgmlDType::Q8_0, &device)?),
+            b: None,
+        })?))
+    };
+    let gate = projection(MID, HIDDEN)?;
+    let up = projection(MID, HIDDEN)?;
+    let down = projection(HIDDEN, MID)?;
+    let experts = RoutedExperts {
+        gate: &*gate,
+        up: &*up,
+        down: &*down,
+        num_experts: SHARED_EXPERTS,
+    };
+    let run = |xs: &Tensor, indices: &Tensor, routing: &Tensor| {
+        experts.forward(
+            RoutedInput {
+                xs,
+                indices,
+                routing,
+                output_dtype: DType::F32,
+                lora: None,
+            },
+            RoutedActivation {
+                fused: Some(GluActivationType::Silu),
+                fallback: &candle_nn::Activation::Silu,
+            },
+        )
+    };
+    for tokens in [2, 3, 5, 7, 16] {
+        let xs = Tensor::randn(0f32, 1.0, (tokens, HIDDEN), &device)?;
+        let indices = Tensor::rand(0f32, SHARED_EXPERTS as f32, (tokens, TOPK), &device)?
+            .floor()?
+            .to_dtype(DType::U32)?;
+        let routing = Tensor::rand(0f32, 1.0, (tokens, TOPK), &device)?;
+        let batched = run(&xs, &indices, &routing)?;
+        for token in 0..tokens {
+            let alone = run(
+                &xs.narrow(0, token, 1)?.force_contiguous()?,
+                &indices.narrow(0, token, 1)?.force_contiguous()?,
+                &routing.narrow(0, token, 1)?.force_contiguous()?,
+            )?;
+            let drift = (batched.narrow(0, token, 1)? - &alone)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            let scale = alone.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(
+                drift < TOLERANCE * scale.max(1.0),
+                "tokens={tokens} token={token}: drift {drift} against {scale}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
 fn routed_stats_on_up_projection_disable_fusion() -> Result<()> {
     use crate::{AfqBits, AfqGroupSize, AfqLayer};
 

@@ -18,6 +18,8 @@ const ENABLE_ENV: &str = "MISTRALRS_ROUTED_GEMV";
 // Past this many tokens per call, routes re-stream experts that a grouped GEMM would read once.
 pub(crate) const MAX_TOKENS: usize = 16;
 const GRID_Y_LIMIT: usize = 65_535;
+// One kernel thread votes per route, so shared-expert serving stops at the block size.
+const SHARED_MAX_ROUTES: usize = 256;
 const WIDE_ROW_UNITS: usize = 64;
 const MEDIUM_ROW_UNITS: usize = 32;
 const LANES_WIDE: i32 = 32;
@@ -100,6 +102,7 @@ struct Launch {
     input_routes: i32,
     activation: i32,
     prefetch: i32,
+    shared: i32,
 }
 
 unsafe extern "C" {
@@ -463,6 +466,9 @@ fn launch(run: Run<'_>) -> Result<Option<Tensor>> {
         input_routes: input_routes as i32,
         activation: run.activation,
         prefetch: i32::from(prefetch(dev)),
+        shared: i32::from(
+            run.mode != Mode::Reduce && tokens > 1 && tokens * topk <= SHARED_MAX_ROUTES,
+        ),
     };
     macro_rules! dispatch {
         ($ty:ty) => {{

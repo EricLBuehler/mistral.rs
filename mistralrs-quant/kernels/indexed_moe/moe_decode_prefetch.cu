@@ -1,4 +1,5 @@
 #include "../gguf/vecdot.cuh"
+#include "shared_routes.cuh"
 #include <cuda_runtime.h>
 
 constexpr int MOE_WARPS = 8;
@@ -27,59 +28,72 @@ __global__ void moe_decode_prefetch(MoeDecodeArgs args) {
   const int lane = threadIdx.x;
   const int row = (blockIdx.x * MOE_WARPS + threadIdx.y) * MOE_ROWS_PER_WARP;
   const int slot = blockIdx.z * args.topk + blockIdx.y;
+  const int routes = gridDim.y * gridDim.z;
+  const bool shared = gridDim.z > 1 && routes <= MOE_WARPS * WARP_SIZE;
+  __shared__ unsigned int votes[MOE_WARPS];
+  if (shared && !moe_vote_shared_routes(args.indices, routes, slot, votes)) {
+    return;
+  }
+  const int last_route = shared ? routes : slot + 1;
   const size_t expert_offset =
       (size_t)args.indices[slot] * args.rows * blocks_per_row;
   const auto *weight =
       static_cast<const Weight *>(args.weights) + expert_offset;
   const auto *up_weight = static_cast<const Weight *>(args.up) + expert_offset;
-  const auto *activation =
-      args.input + (gate ? blockIdx.z : slot) * args.input_stride / QK8_1;
-  float gate_sums[MOE_ROWS_PER_WARP] = {};
-  float up_sums[MOE_ROWS_PER_WARP] = {};
-  for (int block = lane / (qi / vdr); block < blocks_per_row;
-       block += blocks_per_iteration) {
-    const int part = vdr * (lane % (qi / vdr));
+  for (int route = slot; route < last_route; ++route) {
+    if (shared && !moe_route_shares_expert(votes, route)) {
+      continue;
+    }
+    const int token = route / args.topk;
+    const auto *activation =
+        args.input + (gate ? token : route) * args.input_stride / QK8_1;
+    float gate_sums[MOE_ROWS_PER_WARP] = {};
+    float up_sums[MOE_ROWS_PER_WARP] = {};
+    for (int block = lane / (qi / vdr); block < blocks_per_row;
+         block += blocks_per_iteration) {
+      const int part = vdr * (lane % (qi / vdr));
 #pragma unroll
-    for (int r = 0; r < MOE_ROWS_PER_WARP; ++r) {
-      if (row + r >= args.rows) {
-        continue;
-      }
-      const int future = block + blocks_per_iteration;
-      const size_t offset = (size_t)(row + r) * blocks_per_row;
-      if (future < blocks_per_row) {
-        asm volatile(
-            "prefetch.global.L2 [%0];" ::"l"(weight + offset + future));
-        if constexpr (gate) {
+      for (int r = 0; r < MOE_ROWS_PER_WARP; ++r) {
+        if (row + r >= args.rows) {
+          continue;
+        }
+        const int future = block + blocks_per_iteration;
+        const size_t offset = (size_t)(row + r) * blocks_per_row;
+        if (future < blocks_per_row) {
           asm volatile(
-              "prefetch.global.L2 [%0];" ::"l"(up_weight + offset + future));
+              "prefetch.global.L2 [%0];" ::"l"(weight + offset + future));
+          if constexpr (gate) {
+            asm volatile(
+                "prefetch.global.L2 [%0];" ::"l"(up_weight + offset + future));
+          }
+        }
+        gate_sums[r] += dot(weight + offset + block,
+                            activation + block * (qk / QK8_1), part);
+        if constexpr (gate) {
+          up_sums[r] += dot(up_weight + offset + block,
+                            activation + block * (qk / QK8_1), part);
         }
       }
-      gate_sums[r] +=
-          dot(weight + offset + block, activation + block * (qk / QK8_1), part);
-      if constexpr (gate) {
-        up_sums[r] += dot(up_weight + offset + block,
-                          activation + block * (qk / QK8_1), part);
-      }
     }
-  }
 #pragma unroll
-  for (int r = 0; r < MOE_ROWS_PER_WARP; ++r) {
-    gate_sums[r] = warp_reduce_sum(gate_sums[r]);
-    if constexpr (gate)
-      up_sums[r] = warp_reduce_sum(up_sums[r]);
-    if (lane == 0 && row + r < args.rows) {
-      if constexpr (gate) {
-        const float g = gate_sums[r];
-        const float activated =
-            args.activation == 0
-                ? 0.5f * g *
-                      (1.0f +
-                       tanhf(0.7978845608f * (g + 0.044715f * g * g * g)))
-                : g / (1.0f + expf(-g));
-        args.output[slot * args.rows + row + r] = up_sums[r] * activated;
-      } else {
-        atomicAdd(args.output + blockIdx.z * args.rows + row + r,
-                  gate_sums[r] * args.routing[slot]);
+    for (int r = 0; r < MOE_ROWS_PER_WARP; ++r) {
+      gate_sums[r] = warp_reduce_sum(gate_sums[r]);
+      if constexpr (gate)
+        up_sums[r] = warp_reduce_sum(up_sums[r]);
+      if (lane == 0 && row + r < args.rows) {
+        if constexpr (gate) {
+          const float g = gate_sums[r];
+          const float activated =
+              args.activation == 0
+                  ? 0.5f * g *
+                        (1.0f +
+                         tanhf(0.7978845608f * (g + 0.044715f * g * g * g)))
+                  : g / (1.0f + expf(-g));
+          args.output[route * args.rows + row + r] = up_sums[r] * activated;
+        } else {
+          atomicAdd(args.output + token * args.rows + row + r,
+                    gate_sums[r] * args.routing[route]);
+        }
       }
     }
   }

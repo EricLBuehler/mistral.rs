@@ -19,6 +19,17 @@ const OFFSET_TOKENS: usize = 2;
 const OFFSET_TOPK: usize = 2;
 const INPUT_OFFSETS: [usize; 4] = [1, 3, 8, 17];
 const OFFSET_IDS: [u32; 4] = [3, 1, 2, 0];
+const SHARED_WEIGHT_SHAPE: [usize; 3] = [9, 17, 64];
+const SHARED_ROUTES: [[usize; 2]; 8] = [
+    [2, 8],
+    [3, 3],
+    [4, 8],
+    [5, 1],
+    [7, 8],
+    [8, 5],
+    [16, 8],
+    [16, 16],
+];
 const STREAM_ROWS: usize = 65_536;
 const STREAM_COLUMNS: usize = 128;
 
@@ -445,5 +456,105 @@ fn fused_fp8_glu_and_reduce_match_reference() -> Result<()> {
         .collect::<Vec<_>>();
     let reduced = cuda::reduce(&input, &indices, &routing, &gate.weights)?.unwrap();
     check("fused reduce", &host(&reduced)?, &expected_reduce, BF16_TOL);
+    Ok(())
+}
+
+fn shared_ids(rng: &mut Rng, routes: usize, experts: usize) -> Vec<u32> {
+    (0..routes)
+        .map(|_| (rng.next() % experts as u64) as u32)
+        .collect()
+}
+
+#[test]
+fn routes_sharing_experts_match_dequantized_reference() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let mut rng = Rng(0x5a4ed);
+    let [experts, _, k] = SHARED_WEIGHT_SHAPE;
+    for dtype in [DType::BF16, DType::F32] {
+        let mut cases = vec![
+            nvfp4(&mut rng, SHARED_WEIGHT_SHAPE, &dev)?,
+            mx(&mut rng, SHARED_WEIGHT_SHAPE, false, &dev)?,
+            mx(&mut rng, SHARED_WEIGHT_SHAPE, true, &dev)?,
+            fp8_block(&mut rng, SHARED_WEIGHT_SHAPE, [1, MX_GROUP], &dev)?,
+        ];
+        for bits in [4, 8] {
+            cases.push(afq(
+                &mut rng,
+                SHARED_WEIGHT_SHAPE,
+                bits,
+                MX_GROUP,
+                dtype,
+                &dev,
+            )?);
+        }
+        let tol = if dtype == DType::F32 {
+            F32_TOL
+        } else {
+            BF16_TOL
+        };
+        for [tokens, topk] in SHARED_ROUTES {
+            let ids = shared_ids(&mut rng, tokens * topk, experts);
+            let indices = Tensor::from_vec(ids.clone(), (tokens, topk), &dev)?;
+            for input_routes in [1, topk] {
+                let x = random(&mut rng, &[tokens, input_routes, k], dtype, &dev)?;
+                let rows = rows_of(&x)?;
+                let route_rows = (0..ids.len())
+                    .map(|route| rows[route * input_routes / topk].clone())
+                    .collect::<Vec<_>>();
+                for case in &cases {
+                    let actual = super::try_routed_gather(&x, &indices, &case.weights)?
+                        .expect("routed gather declined shared routes");
+                    check(
+                        &format!(
+                            "{:?} {dtype:?} tokens={tokens} topk={topk} inputs={input_routes}",
+                            case.weights.codec
+                        ),
+                        &host(&actual)?,
+                        &reference(case, &route_rows, &ids, None).concat(),
+                        tol,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn glu_routes_sharing_experts_match_reference() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let mut rng = Rng(0x61a5);
+    let [experts, _, k] = SHARED_WEIGHT_SHAPE;
+    let gate = fp8_block(&mut rng, SHARED_WEIGHT_SHAPE, [1, MX_GROUP], &dev)?;
+    let up = fp8_block(&mut rng, SHARED_WEIGHT_SHAPE, [1, MX_GROUP], &dev)?;
+    for [tokens, topk] in SHARED_ROUTES {
+        let ids = shared_ids(&mut rng, tokens * topk, experts);
+        let indices = Tensor::from_vec(ids.clone(), (tokens, topk), &dev)?;
+        let x = random(&mut rng, &[tokens, 1, k], DType::BF16, &dev)?;
+        let rows = rows_of(&x)?;
+        let route_rows = (0..ids.len())
+            .map(|route| rows[route / topk].clone())
+            .collect::<Vec<_>>();
+        let glu = cuda::glu(
+            &x,
+            &indices,
+            &gate.weights,
+            &up.weights,
+            GluActivationType::Relu,
+        )?
+        .unwrap();
+        let expected = reference(&gate, &route_rows, &ids, None)
+            .concat()
+            .into_iter()
+            .zip(reference(&up, &route_rows, &ids, None).concat())
+            .map(|(gate, up)| gate.max(0.0) * up)
+            .collect::<Vec<_>>();
+        check(
+            &format!("shared GLU tokens={tokens} topk={topk}"),
+            &host(&glu)?,
+            &expected,
+            BF16_TOL,
+        );
+    }
     Ok(())
 }
