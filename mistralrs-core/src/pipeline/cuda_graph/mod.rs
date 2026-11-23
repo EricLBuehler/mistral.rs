@@ -543,6 +543,16 @@ impl CudaGraphHandle {
         }))
     }
 
+    pub(crate) fn node_count(&self) -> usize {
+        let mut nodes = 0;
+        let result = unsafe { sys::cuGraphGetNodes(self.graph, std::ptr::null_mut(), &mut nodes) };
+        if result == sys::CUresult::CUDA_SUCCESS {
+            nodes
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn upload(&self) -> candle_core::Result<()> {
         let result = unsafe { sys::cuGraphUpload(self.exec, self.stream.cu_stream()) };
         if result != sys::CUresult::CUDA_SUCCESS {
@@ -1640,6 +1650,7 @@ where
     tracing::debug!(
         reserved_mib = graph_mem(sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT),
         used_mib = graph_mem(sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT),
+        nodes = graph.node_count(),
         "Captured CUDA decode graph: batch bucket {batch} ({real_batch} live rows), {seq_len} query tokens"
     );
 
