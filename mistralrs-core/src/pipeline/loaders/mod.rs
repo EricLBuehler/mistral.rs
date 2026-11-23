@@ -101,7 +101,6 @@ const MODEL_COMPANION_FILES: &[&str] = &[
 pub const MTP_CONFIG_KEY: &str = "_mistralrs_mtp";
 /// Path of a drafter checkpoint that ships next to the model config instead of inside its weights.
 pub const MTP_SIDECAR_WEIGHTS_CONFIG_KEY: &str = "_mistralrs_mtp_weights";
-const MTP_SIDECAR_WEIGHTS: &str = "mtp.safetensors";
 
 pub(crate) fn load_model_config(
     config_path: &std::path::Path,
@@ -273,7 +272,7 @@ pub(crate) fn inject_mtp_config_flag(
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("model config must be a JSON object"))?;
     object.insert(MTP_CONFIG_KEY.to_string(), serde_json::Value::Bool(true));
-    let sidecar = config_path.with_file_name(MTP_SIDECAR_WEIGHTS);
+    let sidecar = config_path.with_file_name(crate::pipeline::hf::MTP_SIDECAR_WEIGHTS);
     if sidecar.is_file() {
         object.insert(
             MTP_SIDECAR_WEIGHTS_CONFIG_KEY.to_string(),
