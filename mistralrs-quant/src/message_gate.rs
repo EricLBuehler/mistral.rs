@@ -10,6 +10,16 @@ use candle_core::cuda::CudaStorage;
 
 // The fused kernels read the weights once per row; past this the GEMM path reads less.
 const FUSED_MAX_ROWS: usize = 2;
+// The gate weights stay in the GPU cache, so re-reading them per row beats the composed launches for longer.
+const CUDA_FUSED_MAX_ROWS: usize = 8;
+
+fn fused_max_rows(device: &candle_core::Device) -> usize {
+    if device.is_cuda() {
+        CUDA_FUSED_MAX_ROWS
+    } else {
+        FUSED_MAX_ROWS
+    }
+}
 
 #[cfg(feature = "cuda")]
 extern "C" {
@@ -241,7 +251,7 @@ pub fn message_gate(
     eps: f64,
 ) -> Result<Tensor> {
     let rows = hidden.elem_count() / hidden.dim(D::Minus1)?;
-    let fused = rows <= FUSED_MAX_ROWS
+    let fused = rows <= fused_max_rows(hidden.device())
         && [hidden, message, weights]
             .iter()
             .all(|tensor| tensor.dtype() == DType::F32);
@@ -261,18 +271,20 @@ mod tests {
     use candle_core::Device;
 
     fn check(device: &Device) -> Result<()> {
-        for rank in [1, 7, 64, 300] {
-            let hidden = Tensor::randn(0f32, 3.0, (FUSED_MAX_ROWS, 1, 300), device)?;
-            let message = Tensor::randn(0f32, 0.5, (FUSED_MAX_ROWS, 1, 300), device)?;
-            let weights = Tensor::randn(0f32, 0.05, (2, rank, 600), device)?;
-            let got = message_gate(&hidden, &message, &weights, 1e-6)?;
-            let want = composed(&hidden, &message, &weights, 1e-6)?;
-            let diff = (got - want)?
-                .abs()?
-                .flatten_all()?
-                .max(0)?
-                .to_scalar::<f32>()?;
-            assert!(diff < 1e-3, "rank {rank}: max diff {diff}");
+        for rows in 1..=fused_max_rows(device) {
+            for rank in [1, 7, 64, 300] {
+                let hidden = Tensor::randn(0f32, 3.0, (rows, 1, 300), device)?;
+                let message = Tensor::randn(0f32, 0.5, (rows, 1, 300), device)?;
+                let weights = Tensor::randn(0f32, 0.05, (2, rank, 600), device)?;
+                let got = message_gate(&hidden, &message, &weights, 1e-6)?;
+                let want = composed(&hidden, &message, &weights, 1e-6)?;
+                let diff = (got - want)?
+                    .abs()?
+                    .flatten_all()?
+                    .max(0)?
+                    .to_scalar::<f32>()?;
+                assert!(diff < 1e-3, "rows {rows} rank {rank}: max diff {diff}");
+            }
         }
         Ok(())
     }
