@@ -23,6 +23,7 @@ mistralrs_metal_compile::metal_source_set! {
         "relative_attention",
         "rotary",
         "rmsnorm_residual",
+        "routed_qmv",
         "scalar_fp8",
         "scan",
         "sdpa_with_sinks",

@@ -18,6 +18,7 @@ mod prepare;
 pub(crate) use prepare::{prepare_afq, prepare_dense, prepare_gguf};
 mod relative_prefill;
 pub use relative_prefill::{call_paged_relative_prefill, PagedRelativePrefillCall};
+pub(crate) mod routed_qmv;
 
 pub mod utils;
 use utils::{

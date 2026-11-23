@@ -1,4 +1,4 @@
-use std::{ffi::c_void, sync::OnceLock};
+use std::ffi::c_void;
 
 use candle_core::{
     cuda::cudarc::driver::{sys::CUstream, CudaStream, SyncOnDrop},
@@ -13,8 +13,6 @@ use crate::{
     GluActivationType,
 };
 
-// Escape hatch: `0` sends every format back to its own gather kernels.
-const ENABLE_ENV: &str = "MISTRALRS_ROUTED_GEMV";
 // Past this many tokens per call, routes re-stream experts that a grouped GEMM would read once.
 pub(crate) const MAX_TOKENS: usize = 16;
 const GRID_Y_LIMIT: usize = 65_535;
@@ -33,11 +31,6 @@ const FP8_UNIT: usize = 16;
 const AFQ_UNIT: usize = 32;
 const MX_GROUP: usize = 32;
 const NVFP4_GROUP: usize = 16;
-
-pub(super) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var(ENABLE_ENV).map_or(true, |value| value != "0"))
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
