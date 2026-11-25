@@ -405,14 +405,14 @@ fn load_expert_projection(
     }
     let amax_name = format!("{name}_amax");
     let scale_name = format!("{name}_scale");
+    // Metal has no NVFP4 or MXFP8 kernels and reads these parts on the host.
+    let target = vb.device().clone();
+    let vb = if target.is_metal() {
+        vb.clone().set_device(Device::Cpu)
+    } else {
+        vb.clone()
+    };
     if vb.contains_tensor(&amax_name) {
-        // Metal has no NVFP4 kernels and reads these parts on the host.
-        let target = vb.device().clone();
-        let vb = if target.is_metal() {
-            vb.clone().set_device(Device::Cpu)
-        } else {
-            vb.clone()
-        };
         let weight = vb.get_with_hints_dtype(
             (experts, out_dim, in_dim / NVFP4_VALUES_PER_BYTE),
             name,
@@ -463,13 +463,16 @@ fn load_expert_projection(
             Default::default(),
             DType::U8,
         )?;
-        return isq(mistralrs_quant::mxfp8_expert_linear(
+        return isq(mistralrs_quant::mxfp8_expert_linear_on(
             weight,
             scales,
             vb.dtype(),
+            &target,
         )?);
     }
-    let weight = vb.get((experts, out_dim, in_dim), name)?;
+    let weight = vb
+        .get((experts, out_dim, in_dim), name)?
+        .to_device(&target)?;
     isq(Arc::new(UnquantLinear::new(
         QuantMethodConfig::Unquantized(Linear::new(weight, None)),
     )?))

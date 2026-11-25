@@ -292,7 +292,7 @@ pub use lora::{
 };
 pub use message_gate::message_gate;
 pub use mxfp4::MXFP4Layer;
-pub use mxfp8::mxfp8_expert_linear;
+pub use mxfp8::mxfp8_expert_linear_on;
 pub use nvfp4::{nvfp4_linear_on, Nvfp4Layer, Nvfp4LayerParts};
 pub use pending_layer::{pending_isq_channel, PendingIsqLayer};
 pub use pertensor_fp8::{fp8_w8a16_linear, fp8_w8a8_linear, Fp8W8A8LinearArgs, PerTensorFP8Linear};
