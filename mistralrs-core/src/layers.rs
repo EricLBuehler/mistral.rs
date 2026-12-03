@@ -2730,6 +2730,9 @@ pub struct RotaryEmbedding {
     is_gpt_neox: bool,
 }
 
+const YARN_DEFAULT_BETA_FAST: f32 = 32.0;
+const YARN_DEFAULT_BETA_SLOW: f32 = 1.0;
+
 #[derive(Debug, Clone)]
 pub struct YarnRopeConfig {
     pub base: f32,
@@ -3059,6 +3062,20 @@ pub fn qk_rms_norm_mrope_layout(
     apply_rotary_preselected_qk(&q, &k, &cos, &sin, is_gpt_neox)
 }
 
+/// HF `rope_scaling` for models that otherwise use plain RoPE (Qwen2, Qwen3, Qwen3 MoE).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RopeScaling {
+    #[serde(alias = "type")]
+    pub rope_type: String,
+    pub factor: Option<f32>,
+    pub original_max_position_embeddings: Option<usize>,
+    pub beta_fast: Option<f32>,
+    pub beta_slow: Option<f32>,
+    pub mscale: Option<f32>,
+    pub mscale_all_dim: Option<f32>,
+    pub attention_factor: Option<f32>,
+}
+
 impl RotaryEmbedding {
     pub fn new(
         base: f32,
@@ -3105,6 +3122,59 @@ impl RotaryEmbedding {
             cos: (freqs.cos()? * mscale as f64)?.to_dtype(dtype)?,
             is_gpt_neox,
         })
+    }
+
+    pub fn new_with_scaling(
+        base: f32,
+        head_dim: usize,
+        max_position_embeddings: usize,
+        rope_scaling: Option<&RopeScaling>,
+        device: &Device,
+        is_gpt_neox: bool,
+        dtype: DType,
+    ) -> Result<Self> {
+        let Some(scaling) = rope_scaling.filter(|scaling| scaling.rope_type != "default") else {
+            return Self::new(
+                base,
+                head_dim,
+                max_position_embeddings,
+                device,
+                is_gpt_neox,
+                dtype,
+            );
+        };
+        if scaling.rope_type != "yarn" {
+            candle_core::bail!(
+                "Unsupported rope_scaling type `{}`; only `yarn` is supported",
+                scaling.rope_type
+            );
+        }
+        // HF only uses mscale/mscale_all_dim when both are set, otherwise 0.1 * ln(factor) + 1
+        let (mscale, mscale_all_dim) = match (scaling.mscale, scaling.mscale_all_dim) {
+            (Some(mscale), Some(all_dim)) if mscale != 0.0 && all_dim != 0.0 => (mscale, all_dim),
+            _ => (1.0, 0.0),
+        };
+        let cfg = YarnRopeConfig {
+            base,
+            head_dim,
+            max_position_embeddings,
+            original_max_position_embeddings: scaling.original_max_position_embeddings.ok_or_else(
+                || {
+                    candle_core::Error::msg(
+                        "YaRN rope_scaling requires original_max_position_embeddings",
+                    )
+                },
+            )?,
+            factor: scaling
+                .factor
+                .ok_or_else(|| candle_core::Error::msg("YaRN rope_scaling requires a factor"))?,
+            beta_fast: scaling.beta_fast.unwrap_or(YARN_DEFAULT_BETA_FAST),
+            beta_slow: scaling.beta_slow.unwrap_or(YARN_DEFAULT_BETA_SLOW),
+            mscale,
+            mscale_all_dim,
+            attention_factor: scaling.attention_factor,
+        };
+        Self::new_yarn(&cfg, device, is_gpt_neox, dtype)
     }
 
     pub fn get_cos_sin(&self) -> Result<(Tensor, Tensor)> {
@@ -4057,10 +4127,68 @@ impl Module for ScaledEmbedding {
 mod tests {
     use super::{
         contains_tensor_or_weight_source_with, use_legacy_tied_uqff_head,
-        yarn_inv_freq_and_attention_factor, Qwen3VLRotaryEmbedding, YarnRopeConfig,
+        yarn_inv_freq_and_attention_factor, Qwen3VLRotaryEmbedding, RopeScaling, RotaryEmbedding,
+        YarnRopeConfig,
     };
     use candle_core::{DType, Device, Tensor};
     use std::collections::HashSet;
+
+    #[test]
+    fn yarn_rope_scaling_matches_transformers() -> candle_core::Result<()> {
+        let scaling: RopeScaling = serde_json::from_value(serde_json::json!({
+            "rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 128
+        }))
+        .unwrap();
+        let rope = RotaryEmbedding::new_with_scaling(
+            10_000.0,
+            8,
+            512,
+            Some(&scaling),
+            &Device::Cpu,
+            true,
+            DType::F32,
+        )?;
+        let (cos, sin) = rope.get_cos_sin()?;
+        // transformers ROPE_INIT_FUNCTIONS["yarn"] at position 100, attention factor folded in
+        let expected_cos = [0.981_861_65, 1.138_002_5, 1.103_232_3, 1.138_273_7];
+        let expected_sin = [-0.576_562_8, -0.037_778_83, 0.281_701_45, 0.028_462_77];
+        for (actual, expected) in [(cos, expected_cos), (sin, expected_sin)] {
+            let actual = actual.get(100)?.to_vec1::<f32>()?;
+            for (a, e) in actual.iter().zip(expected) {
+                assert!((a - e).abs() < 1e-4, "{actual:?} vs {expected:?}");
+            }
+        }
+
+        let plain = RotaryEmbedding::new(10_000.0, 8, 512, &Device::Cpu, true, DType::F32)?;
+        let unscaled = RotaryEmbedding::new_with_scaling(
+            10_000.0,
+            8,
+            512,
+            None,
+            &Device::Cpu,
+            true,
+            DType::F32,
+        )?;
+        let diff = (plain.get_cos_sin()?.0 - unscaled.get_cos_sin()?.0)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(diff, 0.0);
+
+        let dynamic: RopeScaling =
+            serde_json::from_value(serde_json::json!({"type": "dynamic", "factor": 2.0})).unwrap();
+        assert!(RotaryEmbedding::new_with_scaling(
+            10_000.0,
+            8,
+            512,
+            Some(&dynamic),
+            &Device::Cpu,
+            true,
+            DType::F32,
+        )
+        .is_err());
+        Ok(())
+    }
 
     #[test]
     fn legacy_tied_uqff_head_is_only_used_without_a_packed_embedding() {
