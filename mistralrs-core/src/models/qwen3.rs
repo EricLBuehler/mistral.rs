@@ -18,7 +18,7 @@ use crate::{
     get_delta_from_lora_ab,
     layers::{
         embedding_with_legacy_tied_uqff, Activation, CausalMasker, MatMul, Mlp, RmsNorm,
-        RotaryEmbedding,
+        RopeScaling, RotaryEmbedding,
     },
     paged_attention::{
         AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
@@ -59,6 +59,8 @@ pub struct Config {
     pub(crate) max_position_embeddings: usize,
     pub(crate) rms_norm_eps: f64,
     pub(crate) rope_theta: f64,
+    #[serde(default)]
+    pub(crate) rope_scaling: Option<RopeScaling>,
     pub(crate) sliding_window: Option<usize>,
     pub(crate) head_dim: Option<usize>,
     pub(crate) quantization_config: Option<QuantizedConfig>,
@@ -386,10 +388,11 @@ impl Model {
                 .unwrap_or(&normal_loading_metadata.real_device);
             ropes.insert(
                 device.location(),
-                Arc::new(RotaryEmbedding::new(
+                Arc::new(RotaryEmbedding::new_with_scaling(
                     cfg.rope_theta as f32,
                     head_dim,
                     cfg.max_position_embeddings,
+                    cfg.rope_scaling.as_ref(),
                     device,
                     is_gptx,
                     vb_m.dtype(),
