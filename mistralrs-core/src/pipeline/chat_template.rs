@@ -825,7 +825,8 @@ pub fn apply_chat_template_to(
     let tmpl = env.get_template("chat_template")?;
 
     let date = chrono::Local::now();
-    let date_string = date.format("%d, %B, %Y").to_string();
+    // Llama 3.x format ("26 Jul 2024"), same as their templates' strftime_now("%d %b %Y") fallback
+    let date_string = date.format("%d %b %Y").to_string();
 
     let reasoning_controls = resolve_reasoning_controls(enable_thinking, reasoning_effort)?;
     let reasoning_effort_value = reasoning_controls
@@ -855,6 +856,12 @@ pub fn apply_chat_template_to(
             }
         })
         .collect();
+    // Llama 3.1 templates switch to the builtin-tools prompt (`Tools:` line, `<|eom_id|>`) once this is defined
+    let builtin_tools = if builtin_tools.is_empty() {
+        Value::UNDEFINED
+    } else {
+        Value::from_serialize(&builtin_tools)
+    };
 
     let is_gemma4 = is_gemma4_tool_template(&resolved_template);
 
@@ -961,6 +968,76 @@ mod tests {
         .unwrap_err();
 
         assert!(super::is_chat_template_request_error(&error));
+    }
+
+    #[test]
+    fn llama31_custom_tools_do_not_select_the_builtin_tools_prompt() {
+        // Excerpt of meta-llama/Llama-3.1-8B-Instruct's template: system header and tool-call turn
+        let template = ChatTemplateValue(Either::Left(
+            r#"{%- if not date_string is defined %}{%- set date_string = "26 Jul 2024" %}{%- endif %}
+{{- "<|start_header_id|>system<|end_header_id|>\n\n" }}
+{%- if builtin_tools is defined or tools is not none %}
+    {{- "Environment: ipython\n" }}
+{%- endif %}
+{%- if builtin_tools is defined %}
+    {{- "Tools: " + builtin_tools | reject('equalto', 'code_interpreter') | join(", ") + "\n\n"}}
+{%- endif %}
+{{- "Today Date: " + date_string + "\n\n<|eot_id|>" }}
+{%- for message in messages %}
+    {%- if 'tool_calls' in message %}
+        {%- set tool_call = message.tool_calls[0].function %}
+        {{- '<|start_header_id|>assistant<|end_header_id|>\n\n' -}}
+        {{- '{"name": "' + tool_call.name + '", "parameters": ' + tool_call.arguments | tojson + "}" }}
+        {%- if builtin_tools is defined %}
+            {{- "<|eom_id|>" }}
+        {%- else %}
+            {{- "<|eot_id|>" }}
+        {%- endif %}
+    {%- endif %}
+{%- endfor %}"#
+                .to_string(),
+        ));
+        let tool = |name: &str| Tool {
+            tp: ToolType::Function,
+            function: Function {
+                name: name.to_string(),
+                description: None,
+                parameters: None,
+                strict: None,
+            },
+        };
+        let render = |tools| {
+            apply_chat_template_to(
+                vec![
+                    user_text_message("weather?"),
+                    assistant_message_with_tool_calls(),
+                ],
+                false,
+                None,
+                None,
+                &template,
+                None,
+                None,
+                None,
+                tools,
+            )
+            .unwrap()
+        };
+
+        let custom = render(vec![tool("get_weather")]);
+        assert!(custom.contains("Environment: ipython\n"));
+        assert!(!custom.contains("Tools:"), "{custom}");
+        assert!(custom.ends_with("<|eot_id|>"), "{custom}");
+        let date = custom.split("Today Date: ").nth(1).unwrap();
+        let date = date.split('\n').next().unwrap();
+        assert!(
+            chrono::NaiveDate::parse_from_str(date, "%d %b %Y").is_ok(),
+            "{date}"
+        );
+
+        let builtin = render(vec![tool("brave_search"), tool("get_weather")]);
+        assert!(builtin.contains("Tools: brave_search\n\n"), "{builtin}");
+        assert!(builtin.ends_with("<|eom_id|>"), "{builtin}");
     }
 
     #[test]
