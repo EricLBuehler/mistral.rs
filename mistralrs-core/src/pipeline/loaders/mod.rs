@@ -106,6 +106,7 @@ pub(crate) fn load_model_config(
 ) -> Result<String> {
     let config = std::fs::read_to_string(config_path)?;
     let config = inject_auxiliary_model_configs(&config, config_path)?;
+    let config = flatten_rope_parameters(&config)?;
     if !use_checkpoint_quantization {
         return Ok(config);
     }
@@ -119,6 +120,63 @@ pub(crate) fn load_model_config(
     }
     let model_opt = std::fs::read_to_string(model_opt_path)?;
     inject_legacy_model_opt_config(&config, &model_opt)
+}
+
+// transformers v5 writes rope_theta and the rope_scaling fields only inside rope_parameters
+fn flatten_rope_parameters(config: &str) -> Result<String> {
+    let mut value: serde_json::Value = serde_json::from_str(config)?;
+    let mut changed = flatten_rope_parameters_into(&mut value);
+    if let Some(text_config) = value.get_mut("text_config") {
+        changed |= flatten_rope_parameters_into(text_config);
+    }
+    if changed {
+        Ok(serde_json::to_string(&value)?)
+    } else {
+        Ok(config.to_string())
+    }
+}
+
+fn flatten_rope_parameters_into(config: &mut serde_json::Value) -> bool {
+    let Some(object) = config.as_object_mut() else {
+        return false;
+    };
+    // Per-layer-type rope_parameters (Gemma 3, Gemma 4) have no single theta to lift
+    let Some(rope) = object
+        .get("rope_parameters")
+        .and_then(serde_json::Value::as_object)
+        .filter(|rope| rope.contains_key("rope_theta"))
+        .cloned()
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for key in ["rope_theta", "partial_rotary_factor"] {
+        if let (Some(value), false) = (rope.get(key), object.contains_key(key)) {
+            object.insert(key.to_string(), value.clone());
+            changed = true;
+        }
+    }
+    let scaled = rope
+        .get("rope_type")
+        .or_else(|| rope.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|rope_type| rope_type != "default");
+    if scaled
+        && object
+            .get("rope_scaling")
+            .is_none_or(serde_json::Value::is_null)
+    {
+        let scaling = rope
+            .into_iter()
+            .filter(|(key, _)| key != "rope_theta" && key != "partial_rotary_factor")
+            .collect();
+        object.insert(
+            "rope_scaling".to_string(),
+            serde_json::Value::Object(scaling),
+        );
+        changed = true;
+    }
+    changed
 }
 
 fn inject_auxiliary_model_configs(config: &str, config_path: &std::path::Path) -> Result<String> {
@@ -1492,6 +1550,66 @@ mod auto_device_map_quantization_tests {
             r#"{"quantization":{"quant_algo":"FP8"}}"#,
         )?)?;
         assert_eq!(merged["quantization_config"]["format"], "float-quantized");
+        Ok(())
+    }
+
+    #[test]
+    fn transformers_v5_rope_parameters_load_into_flat_configs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("config.json");
+        let llama = serde_json::json!({
+            "model_type": "llama", "hidden_act": "silu", "hidden_size": 64,
+            "intermediate_size": 128, "vocab_size": 32, "num_hidden_layers": 1,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 131072,
+            "rope_parameters": {
+                "rope_type": "llama3", "rope_theta": 500000.0, "factor": 8.0,
+                "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+                "original_max_position_embeddings": 8192
+            }
+        });
+        std::fs::write(&config_path, llama.to_string())?;
+        let cfg: crate::models::llama::Config =
+            serde_json::from_str(&load_model_config(&config_path, true)?)?;
+        assert_eq!(cfg.rope_theta, 500000.0);
+        let scaling = cfg
+            .rope_scaling
+            .expect("llama3 scaling is lifted out of rope_parameters");
+        assert_eq!(scaling.factor, 8.0);
+        assert_eq!(scaling.original_max_position_embeddings, Some(8192));
+
+        let qwen3 = serde_json::json!({
+            "model_type": "qwen3", "hidden_act": "silu", "hidden_size": 64,
+            "intermediate_size": 128, "vocab_size": 32, "num_hidden_layers": 1,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 40960, "sliding_window": null,
+            "max_window_layers": 1, "use_sliding_window": false,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 1000000.0}
+        });
+        std::fs::write(&config_path, qwen3.to_string())?;
+        let loaded: serde_json::Value =
+            serde_json::from_str(&load_model_config(&config_path, true)?)?;
+        assert_eq!(loaded["rope_theta"], 1000000.0);
+        assert!(loaded.get("rope_scaling").is_none());
+        let cfg: crate::models::qwen3::Config = serde_json::from_value(loaded)?;
+        assert_eq!(cfg.rope_theta, 1000000.0);
+        Ok(())
+    }
+
+    #[test]
+    fn flat_and_per_layer_type_rope_configs_are_left_alone() -> Result<()> {
+        let flat = r#"{"model_type":"llama","rope_theta":10000.0,"rope_parameters":{"rope_theta":500000.0}}"#;
+        assert_eq!(flatten_rope_parameters(flat)?, flat);
+        let per_layer_type = r#"{"model_type":"gemma3_text","rope_parameters":{"full_attention":{"rope_theta":1000000.0},"sliding_attention":{"rope_theta":10000.0}}}"#;
+        assert_eq!(flatten_rope_parameters(per_layer_type)?, per_layer_type);
+        let nested: serde_json::Value = serde_json::from_str(&flatten_rope_parameters(
+            r#"{"text_config":{"rope_parameters":{"rope_type":"yarn","rope_theta":5.0,"factor":4.0}}}"#,
+        )?)?;
+        assert_eq!(nested["text_config"]["rope_theta"], 5.0);
+        assert_eq!(
+            nested["text_config"]["rope_scaling"],
+            serde_json::json!({"rope_type": "yarn", "factor": 4.0})
+        );
         Ok(())
     }
 
