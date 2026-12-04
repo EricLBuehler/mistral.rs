@@ -3190,53 +3190,50 @@ fn hybrid_prefill_schedules_the_suffix_replay_boundary() {
 }
 
 #[test]
-fn text_auxiliary_policy_keeps_multimodal_suffix_replay() {
-    let policy = SpeculativePrefixCheckpointPolicy::new(SpeculativePrefixReplay::Suffix(16), true);
+fn auxiliary_policy_schedules_the_same_checkpoint_boundary_for_media_prompts() {
+    let policy = SpeculativePrefixCheckpointPolicy::new(SpeculativePrefixReplay::Full, true);
     let logger = IntervalLogger::new(std::time::Duration::from_secs(3600), None);
+    let image_feature = |offset, length| MultiModalFeature {
+        kind: MultimodalKind::Image,
+        item_range: 0..1,
+        hashes: vec![1],
+        offset,
+        length,
+        attention_policy: crate::paged_attention::block_hash::MultimodalAttentionPolicy::Causal,
+        splittable: false,
+    };
+    let chunk_ends = |features: Vec<MultiModalFeature>| {
+        let mut scheduler = test_scheduler();
+        scheduler.scheduler_visible_prompt_chunks = true;
+        scheduler.prompt_chunks_require_block_alignment = true;
+        scheduler.prefix_policy = policy;
+        scheduler.config.max_num_batched_tokens = 32;
+        let seq = if features.is_empty() {
+            test_sequence(0, 64)
+        } else {
+            test_sequence_with_images(0, 64, Some(vec![image::DynamicImage::new_rgb8(1, 1)]))
+        };
+        {
+            let mut seq = get_mut_arcmutex!(seq);
+            seq.set_mm_features(features);
+            seq.set_state(SequenceState::Waiting);
+        }
+        scheduler.waiting.push_back(seq.clone());
+        let mut ends = Vec::new();
+        while ends.last() != Some(&64) {
+            let output = scheduler.schedule(&logger, None);
+            let chunk = output.scheduled_prompt_chunks.unwrap()[0];
+            get_mut_arcmutex!(seq).set_num_computed_tokens(chunk.end);
+            ends.push(chunk.end);
+        }
+        ends
+    };
 
-    let mut text_scheduler = test_scheduler();
-    text_scheduler.scheduler_visible_prompt_chunks = true;
-    text_scheduler.prompt_chunks_require_block_alignment = true;
-    text_scheduler.prefix_policy = policy;
-    text_scheduler.config.max_num_batched_tokens = 32;
-    let text = test_sequence(0, 64);
-    get_mut_arcmutex!(text).set_state(SequenceState::Waiting);
-    text_scheduler.waiting.push_back(text.clone());
-    let first = text_scheduler.schedule(&logger, None);
-    let first_chunk = first.scheduled_prompt_chunks.unwrap()[0];
-    get_mut_arcmutex!(text).set_num_computed_tokens(first_chunk.end);
-    let second = text_scheduler.schedule(&logger, None);
-    assert_eq!(second.scheduled_prompt_chunks.unwrap()[0].end, 56);
-
-    let mut media_scheduler = test_scheduler();
-    media_scheduler.scheduler_visible_prompt_chunks = true;
-    media_scheduler.prompt_chunks_require_block_alignment = true;
-    media_scheduler.prefix_policy = policy;
-    media_scheduler.config.max_num_batched_tokens = 32;
-    let media = test_sequence_with_images(1, 64, Some(vec![image::DynamicImage::new_rgb8(1, 1)]));
-    assert_eq!(
-        policy.replay_for(modality_signature(&*get_mut_arcmutex!(media))),
-        SpeculativePrefixReplay::Suffix(16)
-    );
-    {
-        let mut media = get_mut_arcmutex!(media);
-        media.set_mm_features(vec![MultiModalFeature {
-            kind: MultimodalKind::Image,
-            item_range: 0..1,
-            hashes: vec![1],
-            offset: 0,
-            length: 8,
-            attention_policy: crate::paged_attention::block_hash::MultimodalAttentionPolicy::Causal,
-            splittable: false,
-        }]);
-        media.set_state(SequenceState::Waiting);
-    }
-    media_scheduler.waiting.push_back(media.clone());
-    let first = media_scheduler.schedule(&logger, None);
-    let first_chunk = first.scheduled_prompt_chunks.unwrap()[0];
-    get_mut_arcmutex!(media).set_num_computed_tokens(first_chunk.end);
-    let second = media_scheduler.schedule(&logger, None);
-    assert_eq!(second.scheduled_prompt_chunks.unwrap()[0].end, 40);
+    assert_eq!(chunk_ends(Vec::new()), [32, 56, 64]);
+    assert!(chunk_ends(vec![image_feature(0, 8)]).contains(&56));
+    // an image straddling the last block boundary moves the checkpoint in front of it
+    let straddled = chunk_ends(vec![image_feature(50, 10)]);
+    assert!(straddled.contains(&48) && !straddled.contains(&56));
 }
 
 #[test]

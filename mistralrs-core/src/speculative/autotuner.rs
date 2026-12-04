@@ -31,6 +31,10 @@ const BATCH_KEY_GRANULARITY: usize = 8;
 const SWITCH_MARGIN: f64 = 1.03;
 // Every this many decisions per batch size the stalest neighboring depth is measured once
 const PROBE_INTERVAL: u64 = 32;
+// A batch that stopped drafting only learns acceptance from probes, so it probes more often
+const PLAIN_PROBE_INTERVAL: u64 = 8;
+/// Candidate depth of a step that drafts nothing and decodes one token.
+pub const PLAIN_DEPTH: usize = 0;
 // Sequences not seen for this many decisions are forgotten
 const STALE_DECISIONS: u64 = 4096;
 // Every candidate needs direct samples because graph and kernel boundaries can make costs non-monotonic
@@ -80,6 +84,18 @@ pub fn auto_depth_graph_plans(
         .collect()
 }
 
+/// Sequences whose drafts land alike: those of the base model, or of one resident adapter slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DraftPopulation(Option<u32>);
+
+impl DraftPopulation {
+    pub const BASE: Self = Self(None);
+
+    pub const fn adapter(slot: u32) -> Self {
+        Self(Some(slot))
+    }
+}
+
 /// Acceptance of one draft position given every earlier draft was accepted.
 #[derive(Clone, Copy, Debug, Default)]
 struct PositionRate {
@@ -93,6 +109,7 @@ struct SequenceAcceptance {
     hits: f64,
     predicted: f64,
     last_seen: u64,
+    population: DraftPopulation,
 }
 
 impl SequenceAcceptance {
@@ -191,17 +208,30 @@ fn interruptions() -> u64 {
 }
 
 #[derive(Default)]
-pub struct SpeculativeAutotuner {
-    candidates: Vec<usize>,
-    sequences: HashMap<usize, SequenceAcceptance>,
+struct PopulationStats {
     positions: Vec<PositionRate>,
     // depth -> (realized, predicted) tokens, which corrects the curve where it is biased (deep positions are
     // mostly measured on the sequences easy enough to draft deep)
     calibration: HashMap<usize, (f64, f64)>,
+}
+
+/// Costs and standing choices of the batches that run the same kernels and graphs.
+#[derive(Default)]
+struct StepStats {
     // (batch key, depth) -> seconds from the start of drafting to the end of verification
     step_cost: HashMap<(usize, usize), CostEstimate>,
     current: HashMap<usize, usize>,
     decisions: HashMap<usize, u64>,
+}
+
+#[derive(Default)]
+pub struct SpeculativeAutotuner {
+    candidates: Vec<usize>,
+    sequences: HashMap<usize, SequenceAcceptance>,
+    populations: HashMap<DraftPopulation, PopulationStats>,
+    base_steps: StepStats,
+    // A batch with adapter rows runs other kernels and graphs than a base batch of the same shape
+    adapter_steps: StepStats,
     clock: u64,
     boundary: Option<StepBoundary>,
 }
@@ -214,83 +244,7 @@ fn batch_key(batch: usize) -> usize {
     }
 }
 
-impl SpeculativeAutotuner {
-    /// Adopts a new candidate set, forgetting everything learned for the old one.
-    pub fn set_candidates(&mut self, candidates: &[usize]) {
-        let mut candidates = candidates.to_vec();
-        candidates.sort_unstable();
-        candidates.dedup();
-        if candidates != self.candidates {
-            *self = Self {
-                candidates,
-                ..Self::default()
-            };
-        }
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.candidates.len() > 1
-    }
-
-    /// Population acceptance of the first `depth` draft positions.
-    fn position_rates(&self, depth: usize) -> Vec<f64> {
-        let mut prior = INITIAL_ACCEPTANCE;
-        (0..depth)
-            .map(|position| {
-                let observed = self.positions.get(position).copied().unwrap_or_default();
-                prior = ((observed.hits + PRIOR_TRIALS * prior) / (observed.trials + PRIOR_TRIALS))
-                    .min(MAX_ACCEPTANCE);
-                prior
-            })
-            .collect()
-    }
-
-    fn sequence_tokens(&self, seq_id: usize, population: &[f64]) -> f64 {
-        let scale = self
-            .sequences
-            .get(&seq_id)
-            .map_or(1.0, SequenceAcceptance::scale);
-        let rates = population
-            .iter()
-            .map(|rate| (rate * scale).min(MAX_ACCEPTANCE))
-            .collect::<Vec<_>>();
-        expected_tokens(&rates)
-    }
-
-    fn calibration(&self, depth: usize) -> f64 {
-        let (realized, predicted) = self.calibration.get(&depth).copied().unwrap_or_default();
-        let prior = CALIBRATION_PRIOR_OUTCOMES;
-        (realized + prior) / (predicted + prior)
-    }
-
-    fn observe(&mut self, outcome: &DraftOutcome) {
-        let predicted = self.position_rates(outcome.proposed);
-        let expected = self.sequence_tokens(outcome.seq_id, &predicted);
-        let decay = 0.5f64.powf(1.0 / CALIBRATION_HALF_LIFE_OUTCOMES);
-        let calibration = self.calibration.entry(outcome.proposed).or_default();
-        calibration.0 = calibration.0 * decay + (outcome.accepted + 1) as f64 / expected;
-        calibration.1 = calibration.1 * decay + 1.0;
-        let tried = outcome.accepted + usize::from(outcome.accepted < outcome.proposed);
-        if self.positions.len() < tried {
-            self.positions.resize(tried, PositionRate::default());
-        }
-        let population_decay = 0.5f64.powf(1.0 / POPULATION_HALF_LIFE_TRIALS);
-        let sequence_decay = 0.5f64.powf(1.0 / SEQUENCE_HALF_LIFE_TRIALS);
-        let sequence = self.sequences.entry(outcome.seq_id).or_default();
-        for (position, predicted) in predicted.iter().enumerate().take(tried) {
-            let hit = if position < outcome.accepted {
-                1.0
-            } else {
-                0.0
-            };
-            let rate = &mut self.positions[position];
-            rate.hits = rate.hits * population_decay + hit;
-            rate.trials = rate.trials * population_decay + 1.0;
-            sequence.hits = sequence.hits * sequence_decay + hit;
-            sequence.predicted = sequence.predicted * sequence_decay + predicted;
-        }
-    }
-
+impl StepStats {
     fn cell(&self, key: usize, depth: usize) -> Option<f64> {
         self.step_cost
             .get(&(key, depth))
@@ -312,9 +266,8 @@ impl SpeculativeAutotuner {
     }
 
     /// Candidates measured at `key`, nearest to `depth` first.
-    fn measured_near(&self, key: usize, depth: usize) -> Vec<(usize, f64)> {
-        let mut measured = self
-            .candidates
+    fn measured_near(&self, candidates: &[usize], key: usize, depth: usize) -> Vec<(usize, f64)> {
+        let mut measured = candidates
             .iter()
             .filter_map(|d| Some((*d, self.cell(key, *d)?)))
             .collect::<Vec<_>>();
@@ -324,8 +277,8 @@ impl SpeculativeAutotuner {
 
     /// Cost of an unmeasured depth from the nearest measured one at the same batch: a deeper draft verifies
     /// proportionally more tokens, a shallower one is taken as no cheaper until measured.
-    fn within_batch(&self, key: usize, depth: usize) -> Option<f64> {
-        let &(near, secs) = self.measured_near(key, depth).first()?;
+    fn within_batch(&self, candidates: &[usize], key: usize, depth: usize) -> Option<f64> {
+        let &(near, secs) = self.measured_near(candidates, key, depth).first()?;
         Some(if depth > near {
             secs * (1 + depth) as f64 / (1 + near) as f64
         } else {
@@ -334,7 +287,7 @@ impl SpeculativeAutotuner {
     }
 
     /// Estimated seconds of one step at `depth` for a batch key, or `None` before anything was measured.
-    fn step_seconds(&self, key: usize, depth: usize) -> Option<f64> {
+    fn step_seconds(&self, candidates: &[usize], key: usize, depth: usize) -> Option<f64> {
         if let Some(secs) = self.cell(key, depth) {
             return Some(secs);
         }
@@ -345,34 +298,158 @@ impl SpeculativeAutotuner {
                 continue;
             };
             let shared = self
-                .measured_near(key, depth)
+                .measured_near(candidates, key, depth)
                 .into_iter()
                 .find_map(|(d, here)| Some(here / self.cell(other, d)?));
             if let Some(scale) = shared {
                 return Some(secs * scale);
             }
         }
-        if let Some(secs) = self.within_batch(key, depth) {
+        if let Some(secs) = self.within_batch(candidates, key, depth) {
             return Some(secs);
         }
         // A batch never timed borrows the nearest one's costs; deeper drafts cost more per extra draft in
         // proportion to the batch, so large batches start shallow
         let other = *neighbors.first()?;
-        let shallowest = self.candidates.first()?;
-        let base = self.step_seconds(other, *shallowest)?;
-        let secs = self.step_seconds(other, depth)?;
+        let shallowest = candidates.first()?;
+        let base = self.step_seconds(candidates, other, *shallowest)?;
+        let secs = self.step_seconds(candidates, other, depth)?;
         let growth = (key as f64 / other as f64).max(1.0);
         Some(base + (secs - base).max(0.0) * growth)
     }
+}
+
+impl SpeculativeAutotuner {
+    /// Adopts a new candidate set, forgetting everything learned for the old one.
+    pub fn set_candidates(&mut self, candidates: &[usize]) {
+        let mut candidates = candidates.to_vec();
+        candidates.sort_unstable();
+        candidates.dedup();
+        if candidates != self.candidates {
+            *self = Self {
+                candidates,
+                ..Self::default()
+            };
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.candidates.len() > 1
+    }
+
+    /// The sequence drafts against `population` until it is released.
+    pub fn enroll(&mut self, seq_id: usize, population: DraftPopulation) {
+        self.sequences.entry(seq_id).or_default().population = population;
+    }
+
+    fn population(&self, seq_id: usize) -> DraftPopulation {
+        self.sequences
+            .get(&seq_id)
+            .map_or(DraftPopulation::BASE, |sequence| sequence.population)
+    }
+
+    fn runs_adapters(&self, seq_ids: &[usize]) -> bool {
+        seq_ids
+            .iter()
+            .any(|seq_id| self.population(*seq_id) != DraftPopulation::BASE)
+    }
+
+    fn steps(&self, adapters: bool) -> &StepStats {
+        if adapters {
+            &self.adapter_steps
+        } else {
+            &self.base_steps
+        }
+    }
+
+    fn steps_mut(&mut self, adapters: bool) -> &mut StepStats {
+        if adapters {
+            &mut self.adapter_steps
+        } else {
+            &mut self.base_steps
+        }
+    }
+
+    /// Acceptance of the first `depth` draft positions across a population.
+    fn position_rates(&self, population: DraftPopulation, depth: usize) -> Vec<f64> {
+        let positions = self
+            .populations
+            .get(&population)
+            .map_or(&[][..], |stats| stats.positions.as_slice());
+        let mut prior = INITIAL_ACCEPTANCE;
+        (0..depth)
+            .map(|position| {
+                let observed = positions.get(position).copied().unwrap_or_default();
+                prior = ((observed.hits + PRIOR_TRIALS * prior) / (observed.trials + PRIOR_TRIALS))
+                    .min(MAX_ACCEPTANCE);
+                prior
+            })
+            .collect()
+    }
+
+    fn sequence_tokens(&self, seq_id: usize, population: &[f64]) -> f64 {
+        let scale = self
+            .sequences
+            .get(&seq_id)
+            .map_or(1.0, SequenceAcceptance::scale);
+        let rates = population
+            .iter()
+            .map(|rate| (rate * scale).min(MAX_ACCEPTANCE))
+            .collect::<Vec<_>>();
+        expected_tokens(&rates)
+    }
+
+    fn calibration(&self, population: DraftPopulation, depth: usize) -> f64 {
+        let (realized, predicted) = self
+            .populations
+            .get(&population)
+            .and_then(|stats| stats.calibration.get(&depth).copied())
+            .unwrap_or_default();
+        let prior = CALIBRATION_PRIOR_OUTCOMES;
+        (realized + prior) / (predicted + prior)
+    }
+
+    fn observe(&mut self, outcome: &DraftOutcome) {
+        let population = self.population(outcome.seq_id);
+        let predicted = self.position_rates(population, outcome.proposed);
+        let expected = self.sequence_tokens(outcome.seq_id, &predicted);
+        let decay = 0.5f64.powf(1.0 / CALIBRATION_HALF_LIFE_OUTCOMES);
+        let stats = self.populations.entry(population).or_default();
+        let calibration = stats.calibration.entry(outcome.proposed).or_default();
+        calibration.0 = calibration.0 * decay + (outcome.accepted + 1) as f64 / expected;
+        calibration.1 = calibration.1 * decay + 1.0;
+        let tried = outcome.accepted + usize::from(outcome.accepted < outcome.proposed);
+        if stats.positions.len() < tried {
+            stats.positions.resize(tried, PositionRate::default());
+        }
+        let population_decay = 0.5f64.powf(1.0 / POPULATION_HALF_LIFE_TRIALS);
+        let sequence_decay = 0.5f64.powf(1.0 / SEQUENCE_HALF_LIFE_TRIALS);
+        let sequence = self.sequences.entry(outcome.seq_id).or_default();
+        for (position, predicted) in predicted.iter().enumerate().take(tried) {
+            let hit = if position < outcome.accepted {
+                1.0
+            } else {
+                0.0
+            };
+            let rate = &mut stats.positions[position];
+            rate.hits = rate.hits * population_decay + hit;
+            rate.trials = rate.trials * population_decay + 1.0;
+            sequence.hits = sequence.hits * sequence_decay + hit;
+            sequence.predicted = sequence.predicted * sequence_decay + predicted;
+        }
+    }
 
     fn score(&self, seq_ids: &[usize], key: usize, depth: usize) -> Option<f64> {
-        let population = self.position_rates(depth);
         let tokens = seq_ids
             .iter()
-            .map(|seq_id| self.sequence_tokens(*seq_id, &population))
-            .sum::<f64>()
-            * self.calibration(depth);
-        self.step_seconds(key, depth)
+            .map(|seq_id| {
+                let population = self.population(*seq_id);
+                self.sequence_tokens(*seq_id, &self.position_rates(population, depth))
+                    * self.calibration(population, depth)
+            })
+            .sum::<f64>();
+        self.steps(self.runs_adapters(seq_ids))
+            .step_seconds(&self.candidates, key, depth)
             .map(|secs| tokens / secs.max(f64::MIN_POSITIVE))
     }
 
@@ -420,7 +497,9 @@ impl SpeculativeAutotuner {
             return max_depth;
         }
         let key = batch_key(seq_ids.len());
+        let adapters = self.runs_adapters(seq_ids);
         let current = self
+            .steps(adapters)
             .current
             .get(&key)
             .copied()
@@ -446,10 +525,12 @@ impl SpeculativeAutotuner {
             }
             (Some(&(best, _)), _) => best,
         };
-        self.current.insert(key, chosen);
-        let decisions = self.decisions.entry(key).or_default();
+        let steps = self.steps_mut(adapters);
+        steps.current.insert(key, chosen);
+        let decisions = steps.decisions.entry(key).or_default();
         *decisions += 1;
         let decisions = *decisions;
+        let steps = self.steps(adapters);
         let position = candidates
             .iter()
             .position(|depth| *depth == chosen)
@@ -462,7 +543,8 @@ impl SpeculativeAutotuner {
         .flatten()
         .collect::<Vec<_>>();
         let samples = |depth: usize| {
-            self.step_cost
+            steps
+                .step_cost
                 .get(&(key, depth))
                 .map_or(0, |cost| cost.samples)
         };
@@ -472,11 +554,17 @@ impl SpeculativeAutotuner {
             .filter(|depth| *depth != chosen && samples(*depth) < WARMUP_SAMPLES)
             .min_by_key(|depth| (samples(*depth), depth.abs_diff(chosen), *depth));
         let warmup = undersampled.filter(|_| decisions.is_multiple_of(WARMUP_PROBE_INTERVAL));
+        let probe_interval = if chosen == PLAIN_DEPTH {
+            PLAIN_PROBE_INTERVAL
+        } else {
+            PROBE_INTERVAL
+        };
         let stale = decisions
-            .is_multiple_of(PROBE_INTERVAL)
+            .is_multiple_of(probe_interval)
             .then(|| {
                 neighbors.iter().copied().min_by_key(|depth| {
-                    self.step_cost
+                    steps
+                        .step_cost
                         .get(&(key, *depth))
                         .map_or(0, |cost| cost.updated)
                 })
@@ -498,22 +586,32 @@ impl SpeculativeAutotuner {
         };
         tracing::debug!(
             batch = seq_ids.len(),
+            adapters,
             ?current,
             preferred = chosen,
             chosen = selected,
             reason,
             ?ranked,
-            estimated_step_secs = ?self.step_seconds(key, selected),
+            estimated_step_secs = ?steps.step_seconds(&self.candidates, key, selected),
             cost_samples = samples(selected),
-            curve = ?self.position_rates(max_depth),
+            curves = ?seq_ids
+                .iter()
+                .map(|seq_id| self.position_rates(self.population(*seq_id), max_depth))
+                .collect::<Vec<_>>(),
             "speculative depth decision"
         );
         selected
     }
 
+    /// Whether a step that drafts nothing is a candidate, which needs its cost measured.
+    pub fn times_plain_steps(&self) -> bool {
+        self.candidates.first() == Some(&PLAIN_DEPTH)
+    }
+
     /// The sequences in `seq_ids` started drafting `depth` tokens at `started`.
     pub fn begin_step(&mut self, seq_ids: &[usize], depth: usize, started: Instant) {
-        self.boundary = (depth > 0).then(|| StepBoundary {
+        let timed = depth != PLAIN_DEPTH || self.times_plain_steps();
+        self.boundary = timed.then(|| StepBoundary {
             seq_ids: seq_ids.to_vec(),
             depth,
             at: started,
@@ -541,16 +639,41 @@ impl SpeculativeAutotuner {
                 let secs = verified_at
                     .saturating_duration_since(boundary.at)
                     .as_secs_f64();
+                let clock = self.clock;
+                let adapters = self.runs_adapters(&boundary.seq_ids);
                 record_cost(
-                    &mut self.step_cost,
+                    &mut self.steps_mut(adapters).step_cost,
                     (batch_key(boundary.seq_ids.len()), boundary.depth),
                     secs,
-                    self.clock,
+                    clock,
                 );
             }
         }
         for outcome in outcomes {
             self.observe(outcome);
+        }
+    }
+
+    /// The plain decode step these sequences took instead of drafting finished at `decoded_at`.
+    pub fn record_plain_step(&mut self, decoded_at: Instant, seq_ids: &[usize]) {
+        let Some(boundary) = self
+            .boundary
+            .take_if(|boundary| boundary.depth == PLAIN_DEPTH)
+        else {
+            return;
+        };
+        if boundary.seq_ids == seq_ids && boundary.interruptions == interruptions() {
+            let secs = decoded_at
+                .saturating_duration_since(boundary.at)
+                .as_secs_f64();
+            let clock = self.clock;
+            let adapters = self.runs_adapters(seq_ids);
+            record_cost(
+                &mut self.steps_mut(adapters).step_cost,
+                (batch_key(seq_ids.len()), PLAIN_DEPTH),
+                secs,
+                clock,
+            );
         }
     }
 
@@ -569,14 +692,19 @@ impl SpeculativeAutotuner {
             updated: 0,
         };
         for (depth, secs) in costs {
-            self.step_cost.insert((key, *depth), estimate(*secs));
+            self.base_steps
+                .step_cost
+                .insert((key, *depth), estimate(*secs));
         }
     }
 
     #[cfg(test)]
     fn set_positions(&mut self, rates: &[f64]) {
         let trials = 1e6;
-        self.positions = rates
+        self.populations
+            .entry(DraftPopulation::BASE)
+            .or_default()
+            .positions = rates
             .iter()
             .map(|rate| PositionRate {
                 hits: rate * trials,
@@ -588,7 +716,7 @@ impl SpeculativeAutotuner {
     /// A flat population curve at `TEST_POPULATION_RATE`, scaled to `rate` for this sequence.
     #[cfg(test)]
     fn set_rate(&mut self, seq_id: usize, rate: f64) {
-        if self.positions.is_empty() {
+        if !self.populations.contains_key(&DraftPopulation::BASE) {
             self.set_positions(&[TEST_POPULATION_RATE; 8]);
         }
         let trials = 1e6;
@@ -598,6 +726,7 @@ impl SpeculativeAutotuner {
                 hits: rate / TEST_POPULATION_RATE * trials,
                 predicted: trials,
                 last_seen: 0,
+                population: DraftPopulation::BASE,
             },
         );
     }
@@ -662,7 +791,7 @@ mod tests {
             );
         }
         // two hits, then one miss every step: the curve drops at the third position, and the sequence matches it
-        let rates = t.position_rates(4);
+        let rates = t.position_rates(DraftPopulation::BASE, 4);
         assert!(rates[0] > 0.95 && rates[1] > 0.95 && rates[2] < 0.1);
         assert!((t.sequences[&7].scale() - 1.0).abs() < 0.05);
     }
@@ -727,10 +856,13 @@ mod tests {
                 accepted: 2,
             }],
         );
-        assert!(t.step_cost.is_empty());
-        assert_eq!(t.positions.len(), 3);
-        assert_eq!(t.positions[2].hits, 0.0);
-        assert_eq!(t.positions[2].trials, 1.0);
+        assert!(t.base_steps.step_cost.is_empty());
+        assert_eq!(t.populations[&DraftPopulation::BASE].positions.len(), 3);
+        assert_eq!(t.populations[&DraftPopulation::BASE].positions[2].hits, 0.0);
+        assert_eq!(
+            t.populations[&DraftPopulation::BASE].positions[2].trials,
+            1.0
+        );
     }
 
     #[test]
@@ -744,10 +876,10 @@ mod tests {
         };
         t.begin_step(&[1], 4, started);
         t.record_verification(started + Duration::from_millis(20), &[outcome]);
-        assert!(t.step_cost.is_empty());
+        assert!(t.base_steps.step_cost.is_empty());
         t.begin_step(&[2], 4, started);
         t.record_verification(started + Duration::from_millis(20), &[outcome]);
-        assert!(t.step_cost.contains_key(&(1, 4)));
+        assert!(t.base_steps.step_cost.contains_key(&(1, 4)));
     }
 
     #[test]
@@ -764,8 +896,8 @@ mod tests {
                 accepted: 2,
             }],
         );
-        assert!(t.step_cost.is_empty());
-        assert_eq!(t.positions.len(), 3);
+        assert!(t.base_steps.step_cost.is_empty());
+        assert_eq!(t.populations[&DraftPopulation::BASE].positions.len(), 3);
     }
 
     #[test]
@@ -781,20 +913,20 @@ mod tests {
             t.boundary.as_ref().unwrap().at + Duration::from_millis(20),
             &[outcome(0)],
         );
-        let cost = t.step_cost[&(1, 4)].secs;
+        let cost = t.base_steps.step_cost[&(1, 4)].secs;
         assert!((cost - 0.020).abs() < 1e-6);
         t.begin_step(&[0], 4, Instant::now());
         t.record_verification(
             t.boundary.as_ref().unwrap().at + Duration::from_secs(2),
             &[outcome(0)],
         );
-        assert!((t.step_cost[&(1, 4)].secs - cost).abs() < 1e-9);
+        assert!((t.base_steps.step_cost[&(1, 4)].secs - cost).abs() < 1e-9);
         t.begin_step(&[0], 4, Instant::now());
         t.record_verification(
             t.boundary.as_ref().unwrap().at + Duration::from_millis(40),
             &[outcome(0), outcome(1)],
         );
-        assert!((t.step_cost[&(1, 4)].secs - cost).abs() < 1e-9);
+        assert!((t.base_steps.step_cost[&(1, 4)].secs - cost).abs() < 1e-9);
     }
 
     #[test]
@@ -802,25 +934,25 @@ mod tests {
         let mut t = tuner(&[2, 4]);
         t.set_costs(1, &[(4, 0.001)]);
         for _ in 0..COST_OUTLIER_STREAK {
-            record_cost(&mut t.step_cost, (1, 4), 0.05, 0);
+            record_cost(&mut t.base_steps.step_cost, (1, 4), 0.05, 0);
         }
-        assert!((t.step_cost[&(1, 4)].secs - 0.05).abs() < 1e-9);
+        assert!((t.base_steps.step_cost[&(1, 4)].secs - 0.05).abs() < 1e-9);
     }
 
     #[test]
     fn a_cold_first_sample_is_corrected_by_the_next_fast_one() {
         let mut t = tuner(&[2, 4]);
-        record_cost(&mut t.step_cost, (1, 2), 0.300, 0);
-        record_cost(&mut t.step_cost, (1, 2), 0.020, 1);
-        record_cost(&mut t.step_cost, (1, 2), 0.020, 2);
-        assert!(t.step_cost[&(1, 2)].secs < 0.1);
+        record_cost(&mut t.base_steps.step_cost, (1, 2), 0.300, 0);
+        record_cost(&mut t.base_steps.step_cost, (1, 2), 0.020, 1);
+        record_cost(&mut t.base_steps.step_cost, (1, 2), 0.020, 2);
+        assert!(t.base_steps.step_cost[&(1, 2)].secs < 0.1);
     }
 
     #[test]
     fn steady_state_probes_only_neighboring_depths() {
         let mut t = tuner(&[2, 3, 4, 6]);
         t.set_costs(1, &[(2, 1.0), (3, 1.0), (4, 1.0), (6, 1.0)]);
-        t.step_cost.get_mut(&(1, 4)).unwrap().updated = 9;
+        t.base_steps.step_cost.get_mut(&(1, 4)).unwrap().updated = 9;
         t.set_rate(0, 0.9);
         let decisions = (0..PROBE_INTERVAL)
             .map(|_| t.choose(&[0], 6))
@@ -850,14 +982,15 @@ mod tests {
                 .find(|(candidate, _)| *candidate == depth)
                 .unwrap()
                 .1;
-            record_cost(&mut t.step_cost, (8, depth), secs, t.clock);
+            record_cost(&mut t.base_steps.step_cost, (8, depth), secs, t.clock);
         }
         assert!(AUTO_DEPTHS.iter().all(|depth| {
-            t.step_cost
+            t.base_steps
+                .step_cost
                 .get(&(8, *depth))
                 .is_some_and(|cost| cost.samples >= WARMUP_SAMPLES)
         }));
-        assert_eq!(t.current[&8], 3);
+        assert_eq!(t.base_steps.current[&8], 3);
     }
 
     #[test]
@@ -866,7 +999,7 @@ mod tests {
         let ids = (0..8).collect::<Vec<_>>();
         t.set_positions(&[0.9; AUTO_MAX_DEPTH]);
         t.set_costs(8, &[(4, 0.20), (6, 0.21)]);
-        t.step_cost.get_mut(&(8, 6)).unwrap().samples = WARMUP_SAMPLES - 1;
+        t.base_steps.step_cost.get_mut(&(8, 6)).unwrap().samples = WARMUP_SAMPLES - 1;
         let decisions = (0..WARMUP_PROBE_INTERVAL)
             .map(|_| t.choose(&ids, AUTO_MAX_DEPTH))
             .collect::<Vec<_>>();
@@ -893,7 +1026,7 @@ mod tests {
         let mut t = tuner(&[3, 6]);
         t.set_costs(4, &[(3, 1.0), (6, 2.0)]);
         t.set_costs(8, &[(3, 2.0)]);
-        assert!((t.step_seconds(8, 6).unwrap() - 4.0).abs() < 1e-9);
+        assert!((t.base_steps.step_seconds(&t.candidates, 8, 6).unwrap() - 4.0).abs() < 1e-9);
     }
 
     #[test]
@@ -913,15 +1046,15 @@ mod tests {
             t.boundary.as_ref().unwrap().at + Duration::from_millis(10),
             &outcomes(5),
         );
-        assert!(t.step_cost.contains_key(&(5, 6)));
-        assert!(!t.step_cost.contains_key(&(8, 6)));
+        assert!(t.base_steps.step_cost.contains_key(&(5, 6)));
+        assert!(!t.base_steps.step_cost.contains_key(&(8, 6)));
         assert_eq!(batch_key(12), 16);
     }
 
     #[test]
     fn warmup_probes_depths_without_clean_samples() {
         let mut t = tuner(&[2, 4]);
-        record_cost(&mut t.step_cost, (1, 4), 0.02, 0);
+        record_cost(&mut t.base_steps.step_cost, (1, 4), 0.02, 0);
         t.set_rate(0, 0.9);
         let decisions = (0..WARMUP_PROBE_INTERVAL)
             .map(|_| t.choose(&[0], 4))
@@ -959,8 +1092,102 @@ mod tests {
             t.set_positions(&[0.9; 6]);
             t.sequences.clear();
         }
-        assert!(t.calibration(6) < 0.6);
-        assert!((t.calibration(3) - 1.0).abs() < 1e-9);
+        assert!(t.calibration(DraftPopulation::BASE, 6) < 0.6);
+        assert!((t.calibration(DraftPopulation::BASE, 3) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn drafting_stops_when_no_depth_beats_a_plain_step() {
+        let mut t = tuner(&[PLAIN_DEPTH, 1, 2, 4]);
+        t.set_costs(1, &[(PLAIN_DEPTH, 1.0), (1, 1.5), (2, 1.75), (4, 2.25)]);
+        t.set_rate(0, 0.2);
+        assert_eq!(t.choose(&[0], 4), PLAIN_DEPTH);
+        let mut t = tuner(&[PLAIN_DEPTH, 1, 2, 4]);
+        t.set_costs(1, &[(PLAIN_DEPTH, 1.0), (1, 1.5), (2, 1.75), (4, 2.25)]);
+        t.set_rate(0, 0.9);
+        assert_eq!(t.choose(&[0], 4), 4);
+    }
+
+    #[test]
+    fn a_batch_that_stopped_drafting_keeps_probing_the_shallowest_draft() {
+        let mut t = tuner(&[PLAIN_DEPTH, 1, 2, 4]);
+        t.set_costs(1, &[(PLAIN_DEPTH, 1.0), (1, 1.5), (2, 1.75), (4, 2.25)]);
+        t.set_rate(0, 0.2);
+        let decisions = (0..PLAIN_PROBE_INTERVAL)
+            .map(|_| t.choose(&[0], 4))
+            .collect::<Vec<_>>();
+        assert!(decisions[..decisions.len() - 1]
+            .iter()
+            .all(|depth| *depth == PLAIN_DEPTH));
+        assert_eq!(decisions[decisions.len() - 1], 1);
+    }
+
+    #[test]
+    fn plain_steps_are_timed_only_as_a_candidate() {
+        let started = Instant::now();
+        let mut t = tuner(&[2, 4]);
+        t.begin_step(&[7], PLAIN_DEPTH, started);
+        t.record_plain_step(started + Duration::from_millis(20), &[7]);
+        assert!(t.base_steps.step_cost.is_empty());
+        let mut t = tuner(&[PLAIN_DEPTH, 2, 4]);
+        t.begin_step(&[7], PLAIN_DEPTH, started);
+        t.record_plain_step(started + Duration::from_millis(20), &[8]);
+        assert!(t.base_steps.step_cost.is_empty());
+        t.begin_step(&[7], PLAIN_DEPTH, started);
+        t.record_plain_step(started + Duration::from_millis(20), &[7]);
+        assert!(t.base_steps.step_cost.contains_key(&(1, PLAIN_DEPTH)));
+        // a drafted step in flight is left for its verification
+        t.begin_step(&[7], 2, started);
+        t.record_plain_step(started + Duration::from_millis(20), &[7]);
+        assert!(t.boundary.is_some());
+    }
+
+    #[test]
+    fn an_adapter_that_rejects_drafts_leaves_base_sequences_drafting() {
+        const ADAPTER: DraftPopulation = DraftPopulation::adapter(3);
+        let mut t = tuner(&[PLAIN_DEPTH, 2, 4]);
+        t.enroll(1, ADAPTER);
+        for _ in 0..400 {
+            t.record_verification(
+                Instant::now(),
+                &[DraftOutcome {
+                    seq_id: 1,
+                    proposed: 4,
+                    accepted: 0,
+                }],
+            );
+        }
+        t.release(&[1]);
+        assert_eq!(
+            t.position_rates(DraftPopulation::BASE, 4),
+            tuner(&[2, 4]).position_rates(DraftPopulation::BASE, 4)
+        );
+        assert!(t.position_rates(ADAPTER, 1)[0] < 0.05);
+        t.set_costs(1, &[(PLAIN_DEPTH, 1.0), (2, 1.2), (4, 1.4)]);
+        t.adapter_steps.step_cost = t.base_steps.step_cost.clone();
+        t.enroll(9, ADAPTER);
+        assert_eq!(t.choose(&[8], 4), 4);
+        assert_eq!(t.choose(&[9], 4), PLAIN_DEPTH);
+    }
+
+    #[test]
+    fn batches_with_adapter_rows_keep_their_own_step_costs() {
+        let mut t = tuner(&[2, 4]);
+        let started = Instant::now();
+        t.enroll(2, DraftPopulation::adapter(0));
+        for (seq_ids, millis) in [([1, 3], 20), ([1, 2], 60)] {
+            t.begin_step(&seq_ids, 4, started);
+            let outcomes = seq_ids.map(|seq_id| DraftOutcome {
+                seq_id,
+                proposed: 4,
+                accepted: 2,
+            });
+            t.record_verification(started + Duration::from_millis(millis), &outcomes);
+        }
+        assert!((t.base_steps.step_cost[&(2, 4)].secs - 0.02).abs() < 1e-9);
+        assert!((t.adapter_steps.step_cost[&(2, 4)].secs - 0.06).abs() < 1e-9);
+        assert_eq!(t.base_steps.step_cost.len(), 1);
+        assert_eq!(t.adapter_steps.step_cost.len(), 1);
     }
 
     #[test]

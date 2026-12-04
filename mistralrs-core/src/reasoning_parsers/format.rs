@@ -1,9 +1,12 @@
 use tokenizers::Tokenizer;
 
-use crate::pipeline::chat_template::ChatTemplate;
+use crate::{pipeline::chat_template::ChatTemplate, tools::ToolCallFormat};
 
 use super::{
-    budget::{supports_budget_tokenizer, HARMONY_FINAL_TRANSITION},
+    budget::{
+        supports_budget_tokenizer, HARMONY_FINAL_TRANSITION, HARMONY_NONTERMINAL_TOKENS,
+        INKLING_ANSWER_TRANSITION, INKLING_NONTERMINAL_TOKENS,
+    },
     tag_based::{CHANNEL_CLOSE_TAG, GEMMA_THOUGHT_CLOSE_TAG, THINK_CLOSE_TAG, THINK_OPEN_TAG},
     TagReasoningContext,
 };
@@ -14,11 +17,14 @@ pub(crate) enum ReasoningFormat {
     GemmaChannel,
     GemmaThought,
     Harmony,
+    Inkling,
 }
 
 impl ReasoningFormat {
     pub(crate) fn from_template(template: &ChatTemplate) -> Option<Self> {
-        if template.is_harmony_format() {
+        if template.tool_call_format() == Some(ToolCallFormat::Inkling) {
+            Some(Self::Inkling)
+        } else if template.is_harmony_format() {
             Some(Self::Harmony)
         } else if template.uses_channel_tags() {
             Some(Self::GemmaChannel)
@@ -42,17 +48,18 @@ impl ReasoningFormat {
             }
             Self::GemmaChannel => Some(TagReasoningContext::new_gemma_channel()),
             Self::GemmaThought => Some(TagReasoningContext::new_gemma_thought()),
-            Self::Harmony => None,
+            Self::Harmony | Self::Inkling => None,
         }
     }
 
     pub(crate) fn supports_tokenizer(self, tokenizer: &Tokenizer) -> bool {
-        let closing = match self {
-            Self::ThinkTags => THINK_CLOSE_TAG,
-            Self::GemmaChannel => CHANNEL_CLOSE_TAG,
-            Self::GemmaThought => GEMMA_THOUGHT_CLOSE_TAG,
-            Self::Harmony => HARMONY_FINAL_TRANSITION,
+        let (closing, nonterminal_tokens): (_, &[&str]) = match self {
+            Self::ThinkTags => (THINK_CLOSE_TAG, &[]),
+            Self::GemmaChannel => (CHANNEL_CLOSE_TAG, &[]),
+            Self::GemmaThought => (GEMMA_THOUGHT_CLOSE_TAG, &[]),
+            Self::Harmony => (HARMONY_FINAL_TRANSITION, HARMONY_NONTERMINAL_TOKENS),
+            Self::Inkling => (INKLING_ANSWER_TRANSITION, INKLING_NONTERMINAL_TOKENS),
         };
-        supports_budget_tokenizer(tokenizer, closing, matches!(self, Self::Harmony))
+        supports_budget_tokenizer(tokenizer, closing, nonterminal_tokens)
     }
 }

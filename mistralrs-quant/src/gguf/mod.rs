@@ -12,6 +12,7 @@ mod ffi;
 #[cfg(feature = "cuda")]
 pub(crate) mod gated_mix;
 mod group;
+mod nvfp4_blocks;
 #[cfg(all(feature = "cuda", has_marlin_kernels))]
 mod packed_affine;
 pub(crate) mod quantize;

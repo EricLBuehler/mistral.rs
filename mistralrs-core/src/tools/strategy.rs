@@ -217,6 +217,120 @@ impl ToolCallStrategy for AtemToolCallStrategy {
     }
 }
 
+pub(crate) struct InklingToolCallStrategy {
+    bytes: Vec<u8>,
+    known_tools: HashMap<String, Tool>,
+    emitted_content: String,
+    emitted_reasoning: String,
+    tool_calls_taken: bool,
+}
+
+impl InklingToolCallStrategy {
+    pub(crate) fn new(tools: Option<&[Tool]>) -> Self {
+        Self {
+            bytes: Vec::new(),
+            known_tools: tools
+                .unwrap_or_default()
+                .iter()
+                .map(|tool| (tool.function.name.clone(), tool.clone()))
+                .collect(),
+            emitted_content: String::new(),
+            emitted_reasoning: String::new(),
+            tool_calls_taken: false,
+        }
+    }
+
+    fn response(&self) -> parsers::inkling::InklingResponse {
+        parsers::inkling::parse_inkling_response(&decode_streaming_utf8(&self.bytes))
+    }
+
+    fn required_prefix(&self) -> &'static [&'static str] {
+        use parsers::inkling::{MESSAGE_END, MESSAGE_START};
+        if decode_streaming_utf8(&self.bytes).ends_with(MESSAGE_START) {
+            &[]
+        } else if self.response().in_message {
+            &[MESSAGE_END, MESSAGE_START]
+        } else {
+            &[MESSAGE_START]
+        }
+    }
+}
+
+impl ToolCallStrategy for InklingToolCallStrategy {
+    fn observe_token(&mut self, _token: u32, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn continuation_grammar(
+        &mut self,
+        _text: Option<&str>,
+        tools: &[Tool],
+    ) -> Option<TopLevelGrammar> {
+        let text = decode_streaming_utf8(&self.bytes);
+        parsers::build_tool_call_grammar_with_format(&text, tools, Some(ToolCallFormat::Inkling))
+    }
+
+    fn required_grammar(&self, tools: &[Tool], _boundary: ToolCallBoundary) -> TopLevelGrammar {
+        parsers::inkling::required_tool_call_grammar(tools, self.required_prefix())
+    }
+
+    fn has_reasoning(&self) -> bool {
+        true
+    }
+
+    fn content_delta(&mut self) -> Option<String> {
+        let content = self.response().content;
+        AtemToolCallStrategy::delta(&mut self.emitted_content, &content)
+    }
+
+    fn reasoning_delta(&mut self) -> Option<String> {
+        let reasoning = self.response().reasoning;
+        AtemToolCallStrategy::delta(&mut self.emitted_reasoning, &reasoning)
+    }
+
+    fn content(&self) -> Option<String> {
+        let content = self.response().content;
+        (!content.is_empty()).then_some(content)
+    }
+
+    fn reasoning_content(&self) -> Option<String> {
+        let reasoning = self.response().reasoning;
+        (!reasoning.is_empty()).then_some(reasoning)
+    }
+
+    fn has_tool_calls(&self) -> bool {
+        self.response()
+            .tool_calls
+            .iter()
+            .any(|call| self.known_tools.contains_key(&call.name))
+    }
+
+    fn stops_after_complete_tool_call(&self) -> bool {
+        false
+    }
+
+    fn finalize_tool_calls(&mut self) -> Vec<ToolCallResponse> {
+        if std::mem::replace(&mut self.tool_calls_taken, true) {
+            return Vec::new();
+        }
+        self.response()
+            .tool_calls
+            .into_iter()
+            .filter(|call| self.known_tools.contains_key(&call.name))
+            .enumerate()
+            .map(|(index, call)| ToolCallResponse {
+                index,
+                id: format!("call-{}", Uuid::new_v4()),
+                tp: ToolCallType::Function,
+                function: CalledFunction {
+                    name: call.name,
+                    arguments: call.arguments.to_string(),
+                },
+            })
+            .collect()
+    }
+}
+
 fn decode_streaming_utf8(bytes: &[u8]) -> Cow<'_, str> {
     let first_error = match std::str::from_utf8(bytes) {
         Ok(text) => return Cow::Borrowed(text),

@@ -46,21 +46,28 @@ mod gptq;
 mod hqq;
 mod imatrix;
 mod isq_executor;
+mod l2_clip;
 mod lfm3_conv;
 pub mod lfm3_spatial_conv;
 mod lora;
+mod message_gate;
 #[cfg(feature = "cuda")]
 pub mod moe;
 mod mxfp4;
 mod mxfp8;
 pub mod nvfp4;
+#[cfg(all(test, any(cuda_cutile, feature = "metal")))]
+mod paged_prefill_reference;
 mod pending_layer;
 mod pertensor_fp8;
+mod query_mix;
+mod relative_attention;
 pub mod rotary;
 mod routed_gemv;
 pub mod routed_moe;
 pub mod safetensors;
 mod scalar_fp8;
+mod softcap_swiglu;
 mod unquantized;
 mod uqff;
 mod utils;
@@ -262,32 +269,42 @@ pub use isq_executor::{
     ggml_output_bytes, plan_weight_isq, tensor_bytes, IsqConsumer, IsqExecutor, IsqExecutorConfig,
     IsqJobOutput, IsqKernelKind, IsqPlanParams, IsqRequest, IsqResourceEstimate,
 };
+pub use l2_clip::l2_clip;
 pub use lora::{
     add_expert_delta_reference, apply_dynamic_lora_delta, has_active_lora_execution,
     is_dynamic_lora_site_active, linear_no_bias_static_lora, load_dynamic_lora_weights,
     maybe_wrap_dynamic_lora, plan_dynamic_lora_weights, register_dynamic_lora_site,
     with_lora_execution, with_lora_execution_repeated_row, with_lora_execution_row_range,
-    DynamicLoraLoadPlan, DynamicLoraWeights, LoraAdapterWeights, LoraConfig, LoraExecution,
-    LoraExecutionArena, LoraExecutionArenaStats, LoraExpertDelta, LoraExpertExecution,
-    LoraExpertInputMode, LoraExpertProjection, LoraExpertProjectionNames,
+    without_lora_execution, DynamicLoraLoadPlan, DynamicLoraWeights, LoraAdapterWeights,
+    LoraConfig, LoraExecution, LoraExecutionArena, LoraExecutionArenaStats, LoraExpertDelta,
+    LoraExpertExecution, LoraExpertInputMode, LoraExpertProjection, LoraExpertProjectionNames,
     LoraExpertProjectionWeights, LoraExpertSiteHandle, LoraExpertSiteSpec, LoraExpertWeights,
-    LoraGateUpOrder, LoraLayerRegistry, LoraLinearSpec, LoraRuntimeId, LoraSiteHandle, LoraSiteKey,
-    LoraSiteSlice, LoraSlotId, LoraTargetModules, LoraWeights, RoutedLoraAdapterWeight,
-    RoutedLoraInputMode, RoutedLoraMetadataLayout, RoutedLoraProjectionLayout, StaticLoraConfig,
-    ROUTED_LORA_BASE_SLOT, ROUTED_LORA_BLOCK_SIZE, ROUTED_LORA_MAX_RANK, ROUTED_LORA_WMMA_RANK_CAP,
+    LoraGateUpOrder, LoraLayerRegistry, LoraLinearSpec, LoraResidentSet, LoraRuntimeId,
+    LoraSiteHandle, LoraSiteKey, LoraSiteSlice, LoraSlotId, LoraTargetModules, LoraWeights,
+    RoutedLoraAdapterWeight, RoutedLoraInputMode, RoutedLoraMetadataLayout,
+    RoutedLoraProjectionLayout, StaticLoraConfig, LORA_BASE_SLOT, ROUTED_LORA_BLOCK_SIZE,
+    ROUTED_LORA_MAX_RANK, ROUTED_LORA_WMMA_RANK_CAP,
 };
 #[cfg(feature = "cuda")]
 pub use lora::{
     launch_routed_lora_direct, launch_routed_lora_grouped, RoutedLoraCudaMetadata,
     RoutedLoraCudaWeightTable, RoutedLoraDirectLaunch, RoutedLoraGroupedLaunch,
 };
+pub use message_gate::message_gate;
 pub use mxfp4::MXFP4Layer;
-pub use nvfp4::{Nvfp4Layer, Nvfp4LayerParts};
+pub use mxfp8::mxfp8_expert_linear_on;
+pub use nvfp4::{nvfp4_linear_on, Nvfp4Layer, Nvfp4LayerParts};
 pub use pending_layer::{pending_isq_channel, PendingIsqLayer};
 pub use pertensor_fp8::{fp8_w8a16_linear, fp8_w8a8_linear, Fp8W8A8LinearArgs, PerTensorFP8Linear};
+pub use query_mix::query_mix;
+pub use relative_attention::{
+    relative_sink_softmax, PagedKvLayout, PagedPrefillAttention, PagedPrefillPlan,
+    PagedPrefillSequence, PagedRelativeSinkDecode, RelativeSinkSoftmax, PAGED_PREFILL_BLOCK_ROWS,
+};
 pub use routed_gemv::{
     try_routed_ffn, try_routed_gather, try_routed_glu, RoutedCodec, RoutedWeights,
 };
+pub use softcap_swiglu::{softcap_swiglu, GateUpLayout};
 pub use unquantized::UnquantLinear;
 pub use utils::flash_attn_sinks_metal;
 pub use utils::flash_attn_sinks_varlen_metal;

@@ -99,6 +99,8 @@ const MODEL_COMPANION_FILES: &[&str] = &[
 ];
 /// Set on the model config JSON when the checkpoint's built-in MTP head should be loaded.
 pub const MTP_CONFIG_KEY: &str = "_mistralrs_mtp";
+/// Path of a drafter checkpoint that ships next to the model config instead of inside its weights.
+pub const MTP_SIDECAR_WEIGHTS_CONFIG_KEY: &str = "_mistralrs_mtp_weights";
 
 pub(crate) fn load_model_config(
     config_path: &std::path::Path,
@@ -261,12 +263,22 @@ fn inject_legacy_model_opt_config(config: &str, model_opt: &str) -> Result<Strin
     Ok(serde_json::to_string(&config_value)?)
 }
 
-pub(crate) fn inject_mtp_config_flag(config: &str) -> anyhow::Result<String> {
+pub(crate) fn inject_mtp_config_flag(
+    config: &str,
+    config_path: &std::path::Path,
+) -> anyhow::Result<String> {
     let mut config: serde_json::Value = serde_json::from_str(config)?;
     let object = config
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("model config must be a JSON object"))?;
     object.insert(MTP_CONFIG_KEY.to_string(), serde_json::Value::Bool(true));
+    let sidecar = config_path.with_file_name(crate::pipeline::hf::MTP_SIDECAR_WEIGHTS);
+    if sidecar.is_file() {
+        object.insert(
+            MTP_SIDECAR_WEIGHTS_CONFIG_KEY.to_string(),
+            serde_json::to_value(sidecar)?,
+        );
+    }
     Ok(config.to_string())
 }
 

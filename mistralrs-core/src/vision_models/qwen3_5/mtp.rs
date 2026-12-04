@@ -60,7 +60,8 @@ impl Qwen3_5MtpHead {
         }
         let loading_isq = normal_loading_metadata.loading_isq;
         let device = normal_loading_metadata.real_device.clone();
-        let vb_mtp = vb.pp("mtp");
+        // The head drafts for every request alike, so adapters neither target it nor reach it.
+        let vb_mtp = vb.pp("mtp").without_lora_registry();
         let vb_quant = mapper.set_nm_device(vb_mtp.clone(), loading_isq);
         let vb_plain = mapper.set_nm_device(vb_mtp, false);
         let comm = mapper.get_comm_for(cfg.mtp_layer_idx())?;

@@ -8,6 +8,7 @@ pub(crate) mod gemma3n_bindings;
 mod generation_config;
 mod gguf_tokenizer;
 pub(crate) mod idefics3_bindings;
+pub(crate) mod inkling2;
 mod lfm2_vl_bindings;
 mod lfm3_audio_bindings;
 pub(crate) mod lfm3_audio_config;

@@ -16,6 +16,9 @@ use std::{collections::HashMap, sync::OnceLock};
 pub(crate) mod fp8;
 mod prepare;
 pub(crate) use prepare::{prepare_afq, prepare_dense, prepare_gguf};
+mod relative_prefill;
+pub use relative_prefill::{call_paged_relative_prefill, PagedRelativePrefillCall};
+pub(crate) mod routed_qmv;
 
 pub mod utils;
 use utils::{
@@ -5222,5 +5225,359 @@ pub fn call_kv_append_dual(
         depth: 2,
     };
     encoder.dispatch_thread_groups(grid, group);
+    Ok(())
+}
+
+// Matches RELATIVE_ATTENTION_THREADS in relative_attention.metal.
+const RELATIVE_ATTENTION_THREADS: usize = 256;
+const COMBINE_MAX_THREADS: usize = 256;
+
+fn float_kernel_name(base: &str, ty: DType) -> Result<String, MetalKernelError> {
+    let suffix = match ty {
+        DType::F32 => "float",
+        DType::F16 => "half",
+        DType::BF16 => "bfloat",
+        other => {
+            return Err(MetalKernelError::DTypeMismatch {
+                expected: vec![DType::F32, DType::F16, DType::BF16],
+                got: other,
+            })
+        }
+    };
+    Ok(format!("{base}_{suffix}"))
+}
+
+// Power of two, so the in-kernel pairwise reductions cover every thread.
+const ROW_REDUCE_THREADS: usize = 256;
+
+fn row_groups(rows: usize, tiles: usize, threads: usize) -> (MTLSize, MTLSize) {
+    (
+        MTLSize {
+            width: rows,
+            height: tiles,
+            depth: 1,
+        },
+        MTLSize {
+            width: threads,
+            height: 1,
+            depth: 1,
+        },
+    )
+}
+
+pub struct RelativeSinkSoftmaxCall<'a> {
+    pub ty: DType,
+    pub logits: (&'a Buffer, usize),
+    pub rel: (&'a Buffer, usize),
+    pub sinks: (&'a Buffer, usize),
+    pub output: &'a Buffer,
+    pub rows: usize,
+    pub queries: u32,
+    pub keys: u32,
+    pub extent: u32,
+    pub window: u32,
+    pub first_distance: u32,
+    pub scale: f32,
+}
+
+pub fn call_relative_sink_softmax(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    call: RelativeSinkSoftmaxCall<'_>,
+) -> Result<(), MetalKernelError> {
+    let pipeline =
+        kernels.load_pipeline(device, float_kernel_name("relative_sink_softmax", call.ty)?)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder
+        .set_threadgroup_memory_length(0, RELATIVE_ATTENTION_THREADS * std::mem::size_of::<f32>());
+    set_params!(
+        encoder,
+        (
+            call.logits,
+            call.rel,
+            call.sinks,
+            Output::new(call.output),
+            call.queries,
+            call.keys,
+            call.extent,
+            call.window,
+            call.first_distance,
+            call.scale
+        )
+    );
+    let (groups, group_size) = row_groups(call.rows, 1, RELATIVE_ATTENTION_THREADS);
+    encoder.dispatch_thread_groups(groups, group_size);
+    Ok(())
+}
+
+pub struct PagedRelativeSinkDecodeCall<'a> {
+    pub ty: DType,
+    pub query: (&'a Buffer, usize),
+    pub key_cache: (&'a Buffer, usize),
+    pub value_cache: (&'a Buffer, usize),
+    pub block_tables: (&'a Buffer, usize),
+    pub context_lens: (&'a Buffer, usize),
+    pub rel: (&'a Buffer, usize),
+    pub sinks: (&'a Buffer, usize),
+    pub partials: &'a Buffer,
+    pub output: &'a Buffer,
+    pub rows: usize,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub block_size: u32,
+    pub max_blocks: u32,
+    pub extent: u32,
+    pub window: u32,
+    pub tiles: u32,
+    pub scale: f32,
+}
+
+pub fn call_paged_relative_sink_decode(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    call: PagedRelativeSinkDecodeCall<'_>,
+) -> Result<(), MetalKernelError> {
+    let tile = kernels.load_pipeline(
+        device,
+        float_kernel_name("paged_relative_sink_tile", call.ty)?,
+    )?;
+    let combine = kernels.load_pipeline(
+        device,
+        float_kernel_name("paged_relative_sink_combine", call.ty)?,
+    )?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+
+    encoder.set_compute_pipeline_state(&tile);
+    for index in 0..3 {
+        encoder.set_threadgroup_memory_length(
+            index,
+            RELATIVE_ATTENTION_THREADS * std::mem::size_of::<f32>(),
+        );
+    }
+    set_params!(
+        encoder,
+        (
+            call.query,
+            call.key_cache,
+            call.value_cache,
+            call.block_tables,
+            call.context_lens,
+            call.rel,
+            Output::new(call.partials),
+            call.heads,
+            call.kv_heads,
+            call.head_dim,
+            call.block_size,
+            call.max_blocks,
+            call.extent,
+            call.window,
+            call.tiles,
+            call.scale
+        )
+    );
+    let (groups, group_size) =
+        row_groups(call.rows, call.tiles as usize, RELATIVE_ATTENTION_THREADS);
+    encoder.dispatch_thread_groups(groups, group_size);
+
+    encoder.set_compute_pipeline_state(&combine);
+    set_params!(
+        encoder,
+        (
+            (call.partials, 0usize),
+            call.sinks,
+            Output::new(call.output),
+            call.head_dim,
+            call.tiles
+        )
+    );
+    let threads = (call.head_dim as usize)
+        .min(COMBINE_MAX_THREADS)
+        .min(combine.max_total_threads_per_threadgroup());
+    let (groups, group_size) = row_groups(call.rows, 1, threads);
+    encoder.dispatch_thread_groups(groups, group_size);
+    Ok(())
+}
+
+pub struct L2ClipCall<'a> {
+    pub xs: (&'a Buffer, usize),
+    pub output: &'a Buffer,
+    pub rows: usize,
+    pub cols: u32,
+    pub threshold: f32,
+    pub eps: f32,
+}
+
+pub fn call_l2_clip(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    call: L2ClipCall<'_>,
+) -> Result<(), MetalKernelError> {
+    let pipeline = kernels.load_pipeline(device, "l2_clip_float")?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    set_params!(
+        encoder,
+        (
+            call.xs,
+            Output::new(call.output),
+            call.cols,
+            call.threshold,
+            call.eps
+        )
+    );
+    encoder.set_threadgroup_memory_length(0, ROW_REDUCE_THREADS * std::mem::size_of::<f32>());
+    let (groups, group_size) = row_groups(call.rows, 1, ROW_REDUCE_THREADS);
+    encoder.dispatch_thread_groups(groups, group_size);
+    Ok(())
+}
+
+pub struct MessageGateCall<'a> {
+    pub hidden: (&'a Buffer, usize),
+    pub message: (&'a Buffer, usize),
+    pub weights: (&'a Buffer, usize),
+    // rows * rank floats of scratch
+    pub low: &'a Buffer,
+    pub output: &'a Buffer,
+    pub rows: usize,
+    pub width: u32,
+    pub rank: u32,
+    pub eps: f32,
+}
+
+pub fn call_message_gate(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    call: MessageGateCall<'_>,
+) -> Result<(), MetalKernelError> {
+    let down = kernels.load_pipeline(device, "message_gate_down_float")?;
+    let expand = kernels.load_pipeline(device, "message_gate_expand_float")?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&down);
+    set_params!(
+        encoder,
+        (
+            call.hidden,
+            call.message,
+            call.weights,
+            Output::new(call.low),
+            call.width,
+            call.rank,
+            call.eps
+        )
+    );
+    encoder.set_threadgroup_memory_length(0, 4 * ROW_REDUCE_THREADS * std::mem::size_of::<f32>());
+    let (groups, group_size) = row_groups(call.rank as usize, call.rows, ROW_REDUCE_THREADS);
+    encoder.dispatch_thread_groups(groups, group_size);
+
+    encoder.set_compute_pipeline_state(&expand);
+    let elems = call.rows * call.width as usize;
+    set_params!(
+        encoder,
+        (
+            call.hidden,
+            call.message,
+            call.weights,
+            (call.low, 0usize),
+            Output::new(call.output),
+            elems as u32,
+            call.width,
+            call.rank
+        )
+    );
+    let (groups, group_size) = linear_split(&expand, elems);
+    encoder.dispatch_thread_groups(groups, group_size);
+    Ok(())
+}
+
+pub struct QueryMixCall<'a> {
+    pub sources: (&'a Buffer, usize),
+    pub partial: (&'a Buffer, usize),
+    pub queries: (&'a Buffer, usize),
+    pub output: &'a Buffer,
+    pub rows: usize,
+    pub n_sources: u32,
+    pub n_queries: u32,
+    pub hidden: u32,
+    pub scale: f32,
+    pub eps: f32,
+}
+
+pub fn call_query_mix(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    call: QueryMixCall<'_>,
+) -> Result<(), MetalKernelError> {
+    let pipeline = kernels.load_pipeline(device, "query_mix_float")?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    set_params!(
+        encoder,
+        (
+            call.sources,
+            call.partial,
+            call.queries,
+            Output::new(call.output),
+            call.n_sources,
+            call.n_queries,
+            call.hidden,
+            call.scale,
+            call.eps
+        )
+    );
+    encoder.set_threadgroup_memory_length(
+        0,
+        (call.n_sources as usize + 2) * ROW_REDUCE_THREADS * std::mem::size_of::<f32>(),
+    );
+    let (groups, group_size) =
+        row_groups(call.rows * call.n_queries as usize, 1, ROW_REDUCE_THREADS);
+    encoder.dispatch_thread_groups(groups, group_size);
+    Ok(())
+}
+
+pub struct SoftcapSwigluCall<'a> {
+    pub ty: DType,
+    pub gate_up: (&'a Buffer, usize),
+    pub output: &'a Buffer,
+    pub elems: usize,
+    pub width: u32,
+    pub gate_cap: f32,
+    pub up_cap: f32,
+}
+
+pub fn call_softcap_swiglu(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    call: SoftcapSwigluCall<'_>,
+) -> Result<(), MetalKernelError> {
+    let pipeline = kernels.load_pipeline(device, float_kernel_name("softcap_swiglu", call.ty)?)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    set_params!(
+        encoder,
+        (
+            call.gate_up,
+            Output::new(call.output),
+            call.elems as u32,
+            call.width,
+            call.gate_cap,
+            call.up_cap
+        )
+    );
+    let (groups, group_size) = linear_split(&pipeline, call.elems);
+    encoder.dispatch_thread_groups(groups, group_size);
     Ok(())
 }

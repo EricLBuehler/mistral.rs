@@ -125,7 +125,7 @@ pub struct AnthropicMessagesRequest {
     /// mistral.rs extension for toggling reasoning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
-    /// mistral.rs extension for local reasoning effort. "none" aliases "off"; "max" aliases "xhigh".
+    /// mistral.rs extension for local reasoning effort. "none" aliases "off"; "max" aliases "xhigh"; Inkling 2 also takes "minimal".
     #[schema(value_type = Option<ReasoningEffort>)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,

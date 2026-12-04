@@ -952,4 +952,46 @@ mod tests {
         check_stacked_gather(&device, DType::F16, 0.25)?;
         check_stacked_gather(&device, DType::BF16, 0.5)
     }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn stacked_gather_honors_expert_ids_metal() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        check_stacked_gather(&device, DType::F16, 0.25)?;
+        check_stacked_gather(&device, DType::BF16, 0.5)
+    }
+
+    // One token keeps the per-route kernel, so this compares the shared-route kernel against it.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn stacked_gather_batch_matches_single_tokens_metal() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        for bits in [AfqBits::Four, AfqBits::Eight] {
+            let cpu = stacked_gather_layer(bits)?;
+            let layer = AfqLayer::from_parts(
+                cpu.w_q.to_device(&device)?,
+                cpu.scales.to_dtype(DType::F32)?.to_device(&device)?,
+                cpu.biases.to_dtype(DType::F32)?.to_device(&device)?,
+                None,
+                bits,
+                AfqGroupSize::Med,
+            );
+            let ids = Tensor::from_vec(GATHER_IDS.to_vec(), (GATHER_TOKENS, GATHER_TOPK), &device)?;
+            let x = gather_input(GATHER_TOKENS)?
+                .reshape((GATHER_TOKENS, 1, GATHER_IN))?
+                .to_device(&device)?;
+            let batch = layer.gather_forward(&x, &ids)?;
+            let single = (0..GATHER_TOKENS)
+                .map(|token| {
+                    layer.gather_forward(&x.narrow(0, token, 1)?, &ids.narrow(0, token, 1)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            assert_close(
+                &batch,
+                &Tensor::cat(&single, 0)?.to_device(&Device::Cpu)?,
+                1e-3,
+            )?;
+        }
+        Ok(())
+    }
 }

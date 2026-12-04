@@ -210,7 +210,7 @@ pub(crate) fn synchronize_cuda_contexts(primary: &Device, mapper: &dyn DeviceMap
     }
     for device in devices {
         if let Device::Cuda(cuda) = device {
-            cuda.cuda_stream().context().synchronize()?;
+            cuda_graph::synchronize_cuda_context(&cuda.cuda_stream())?;
         }
     }
     Ok(())
@@ -1490,6 +1490,8 @@ pub trait MetadataMixin {
     fn reclaim_cuda_graph_memory(&self, _max_entries: usize) -> usize {
         0
     }
+    /// Drop decode graphs of adapters that stopped being resident; engine thread only, no replay in flight.
+    fn retire_stale_adapter_cuda_graphs(&self) {}
     /// Capture the decode graphs for the common batch sizes up front, so live requests never pay for
     /// an eager step plus a capture when the batch composition changes.
     fn precapture_cuda_decode_graphs(&self, _ctx: &DecodeGraphPrecaptureCtx) {}
@@ -2073,7 +2075,7 @@ pub trait Pipeline:
         }
         let auxiliary = if self
             .speculative_prefix_checkpoint_policy()
-            .uses_auxiliary_state(crate::scheduler::modality_signature(seq))
+            .uses_auxiliary_state()
         {
             self.capture_paged_auxiliary_prefix_state(*seq.id(), cached_tokens)?
         } else {

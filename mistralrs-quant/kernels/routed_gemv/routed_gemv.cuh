@@ -59,6 +59,7 @@ struct Launch {
   int input_routes;
   int activation;
   int prefetch;
+  int shared;
 };
 
 __device__ __forceinline__ float to_float(float x) { return x; }
@@ -177,7 +178,14 @@ __device__ __forceinline__ void load_bytes(const uint8_t *__restrict__ src,
   }
 }
 
+// Bit `route` of the block-wide vote is set for every route on the same expert as `own`.
+__device__ __forceinline__ bool shares_expert(const uint32_t *votes,
+                                              int route) {
+  return (votes[route / kWarp] >> (route % kWarp)) & 1u;
+}
+
 // Each R-row slab of a warp-subgroup streams the routed expert's rows once; Mode picks the epilogue.
+// With `shared`, the first route on an expert serves the others while those rows are still cached.
 template <class C, typename In, typename Out, int L, int R, int M>
 __global__ void __launch_bounds__(kThreads) routed_gemv_kernel(Launch a) {
   static_assert(kWarp % L == 0 && L % C::kUnitLanes == 0);
@@ -190,12 +198,28 @@ __global__ void __launch_bounds__(kThreads) routed_gemv_kernel(Launch a) {
   const int units = a.k / C::kUnit;
   const int first_unit = sub / C::kUnitLanes;
   const int part = sub % C::kUnitLanes;
-  const int slots = M == kReduce ? a.topk : 1;
-  const int token = M == kReduce ? blockIdx.y : blockIdx.y / a.topk;
+  const int routes = a.tokens * a.topk;
+  const int own = M == kReduce ? blockIdx.y * a.topk : blockIdx.y;
+  const bool shared = M != kReduce && a.shared;
+  const int end = M == kReduce ? own + a.topk : shared ? routes : own + 1;
+  __shared__ uint32_t votes[kWarps];
+  if (shared) {
+    const bool vote =
+        threadIdx.x < routes && a.ids[threadIdx.x] == a.ids[own];
+    const uint32_t ballot = __ballot_sync(kFullMask, vote);
+    if (lane == 0)
+      votes[warp] = ballot;
+    __syncthreads();
+    for (int route = 0; route < own; ++route) {
+      if (shares_expert(votes, route))
+        return;
+    }
+  }
   float total[R] = {};
-  float up_total[R] = {};
-  for (int slot = 0; slot < slots; ++slot) {
-    const int route = M == kReduce ? token * a.topk + slot : blockIdx.y;
+  for (int route = own; route < end; ++route) {
+    if (shared && !shares_expert(votes, route))
+      continue;
+    const int token = route / a.topk;
     const int expert = static_cast<int>(a.ids[route]);
     const In *x = static_cast<const In *>(a.input) +
                   (a.input_routes == 1 ? token : route) * a.input_stride;
@@ -246,6 +270,8 @@ __global__ void __launch_bounds__(kThreads) routed_gemv_kernel(Launch a) {
         }
       }
     }
+    Out *out =
+        static_cast<Out *>(a.output) + static_cast<long long>(route) * a.n;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
 #pragma unroll
@@ -264,23 +290,24 @@ __global__ void __launch_bounds__(kThreads) routed_gemv_kernel(Launch a) {
         if (a.b.bias)
           up += to_float(static_cast<const Out *>(
               a.b.bias)[expert * a.b.bias_expert + row]);
-        up_total[r] = up;
+        value = activate(value, a.activation) * up;
       }
-      total[r] = M == kReduce ? fmaf(a.routing[route], value, total[r]) : value;
+      if constexpr (M == kReduce)
+        total[r] = fmaf(a.routing[route], value, total[r]);
+      else if (sub == 0 && row0 + r < a.n)
+        out[row0 + r] = from_float<Out>(value);
     }
   }
-  if (sub != 0)
-    return;
-  Out *out = static_cast<Out *>(a.output) +
-             static_cast<long long>(blockIdx.y) * a.n;
+  if constexpr (M == kReduce) {
+    if (sub != 0)
+      return;
+    Out *out = static_cast<Out *>(a.output) +
+               static_cast<long long>(blockIdx.y) * a.n;
 #pragma unroll
-  for (int r = 0; r < R; ++r) {
-    if (row0 + r >= a.n)
-      continue;
-    float value = total[r];
-    if constexpr (M == kGlu)
-      value = activate(value, a.activation) * up_total[r];
-    out[row0 + r] = from_float<Out>(value);
+    for (int r = 0; r < R; ++r) {
+      if (row0 + r < a.n)
+        out[row0 + r] = from_float<Out>(total[r]);
+    }
   }
 }
 

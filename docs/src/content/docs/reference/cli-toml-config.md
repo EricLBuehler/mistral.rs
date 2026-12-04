@@ -32,7 +32,7 @@ Memory sizing and device placement are automatic. For optional overrides, see [p
 | `command` | string | both | `"serve"` or `"run"`. |
 | `default_model_id` | string | serve | Model id treated as the default. Must match one of the `[[models]]` entries. |
 | `thinking` | bool | run | Turns thinking on or off (alias `enable_thinking`). If this and `reasoning_effort` are both omitted, thinking is on. Maps to `--thinking`. |
-| `reasoning_effort` | string | run | `off` (or `none`), `low`, `medium`, `high`, or `xhigh`. Omit to leave it unset. Maps to `--reasoning-effort`. |
+| `reasoning_effort` | string | run | `off` (or `none`), `low`, `medium`, `high`, or `xhigh`, plus `minimal` for Inkling 2 models. Omit to leave it unset. Maps to `--reasoning-effort`. |
 | `adapter` | string | run | Alias of the LoRA adapter to start with, from `[models.adapter]`. Omit to run the base model. See [adapters](#adapters). |
 
 ## `[global]` section

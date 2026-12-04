@@ -1,4 +1,4 @@
-use std::{ffi::c_void, sync::OnceLock};
+use std::ffi::c_void;
 
 use candle_core::{
     cuda::cudarc::driver::{sys::CUstream, CudaStream, SyncOnDrop},
@@ -13,11 +13,11 @@ use crate::{
     GluActivationType,
 };
 
-// Escape hatch: `0` sends every format back to its own gather kernels.
-const ENABLE_ENV: &str = "MISTRALRS_ROUTED_GEMV";
 // Past this many tokens per call, routes re-stream experts that a grouped GEMM would read once.
 pub(crate) const MAX_TOKENS: usize = 16;
 const GRID_Y_LIMIT: usize = 65_535;
+// One kernel thread votes per route, so shared-expert serving stops at the block size.
+const SHARED_MAX_ROUTES: usize = 256;
 const WIDE_ROW_UNITS: usize = 64;
 const MEDIUM_ROW_UNITS: usize = 32;
 const LANES_WIDE: i32 = 32;
@@ -31,11 +31,6 @@ const FP8_UNIT: usize = 16;
 const AFQ_UNIT: usize = 32;
 const MX_GROUP: usize = 32;
 const NVFP4_GROUP: usize = 16;
-
-pub(super) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var(ENABLE_ENV).map_or(true, |value| value != "0"))
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -100,6 +95,7 @@ struct Launch {
     input_routes: i32,
     activation: i32,
     prefetch: i32,
+    shared: i32,
 }
 
 unsafe extern "C" {
@@ -463,6 +459,9 @@ fn launch(run: Run<'_>) -> Result<Option<Tensor>> {
         input_routes: input_routes as i32,
         activation: run.activation,
         prefetch: i32::from(prefetch(dev)),
+        shared: i32::from(
+            run.mode != Mode::Reduce && tokens > 1 && tokens * topk <= SHARED_MAX_ROUTES,
+        ),
     };
     macro_rules! dispatch {
         ($ty:ty) => {{

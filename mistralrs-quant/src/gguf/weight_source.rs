@@ -5,7 +5,7 @@ use candle_nn::{var_builder::SimpleBackend, Linear};
 
 use super::{
     archive::{qtensor_from_gguf_data, GgufArchive, GgufEndian},
-    GgufMatMul,
+    nvfp4_blocks, GgufMatMul,
 };
 use crate::{
     bias_shard, block_pack_factor, shard_range, slice_blocked_data, BiasShard, QuantMethod,
@@ -21,6 +21,8 @@ pub enum GgufTensorBinding {
     Tensor(String),
     Mxfp4Blocks(String),
     Mxfp4Scales(String),
+    Nvfp4Codes(String),
+    Nvfp4Scales(String),
     Slice {
         input: Box<Self>,
         dim: usize,
@@ -80,6 +82,14 @@ impl GgufTensorBinding {
 
     pub fn mxfp4_scales(name: impl Into<String>) -> Self {
         Self::Mxfp4Scales(name.into())
+    }
+
+    pub fn nvfp4_codes(name: impl Into<String>) -> Self {
+        Self::Nvfp4Codes(name.into())
+    }
+
+    pub fn nvfp4_scales(name: impl Into<String>) -> Self {
+        Self::Nvfp4Scales(name.into())
     }
 
     pub fn slice(self, dim: usize, start: usize, len: usize) -> Self {
@@ -161,7 +171,11 @@ impl GgufTensorBinding {
 
     fn mark_uploaded(&self, archive: &GgufArchive) {
         match self {
-            Self::Tensor(name) | Self::Mxfp4Blocks(name) | Self::Mxfp4Scales(name) => {
+            Self::Tensor(name)
+            | Self::Mxfp4Blocks(name)
+            | Self::Mxfp4Scales(name)
+            | Self::Nvfp4Codes(name)
+            | Self::Nvfp4Scales(name) => {
                 archive.mark_tensor_uploaded(name);
             }
             Self::Slice { input, .. }
@@ -188,9 +202,11 @@ impl GgufTensorBinding {
         }
 
         match self {
-            Self::Tensor(name) | Self::Mxfp4Blocks(name) | Self::Mxfp4Scales(name) => {
-                source_layer(name)
-            }
+            Self::Tensor(name)
+            | Self::Mxfp4Blocks(name)
+            | Self::Mxfp4Scales(name)
+            | Self::Nvfp4Codes(name)
+            | Self::Nvfp4Scales(name) => source_layer(name),
             Self::Slice { input, .. }
             | Self::Transpose { input, .. }
             | Self::Permute { input, .. }
@@ -430,6 +446,16 @@ impl GgufWeightSource {
             }
             GgufTensorBinding::Mxfp4Scales(name) => {
                 self.materialize_mxfp4_component(name, true, device)
+            }
+            GgufTensorBinding::Nvfp4Codes(name) => {
+                let shape = infer_nvfp4_component_shape(&self.archive, name, false)?;
+                let codes = nvfp4_blocks::codes(self.archive.tensor_data(name)?.bytes());
+                Tensor::from_vec(codes, Shape::from(shape), device)
+            }
+            GgufTensorBinding::Nvfp4Scales(name) => {
+                let shape = infer_nvfp4_component_shape(&self.archive, name, true)?;
+                let scales = nvfp4_blocks::scales(self.archive.tensor_data(name)?.bytes(), name)?;
+                Tensor::from_vec(scales, Shape::from(shape), device)
             }
             GgufTensorBinding::Slice {
                 input,
@@ -701,7 +727,10 @@ impl GgufWeightSource {
                     Ok(dense && self.binding_is_dense(input)?)
                 })
             }
-            GgufTensorBinding::Mxfp4Blocks(_) | GgufTensorBinding::Mxfp4Scales(_) => Ok(false),
+            GgufTensorBinding::Mxfp4Blocks(_)
+            | GgufTensorBinding::Mxfp4Scales(_)
+            | GgufTensorBinding::Nvfp4Codes(_)
+            | GgufTensorBinding::Nvfp4Scales(_) => Ok(false),
         }
     }
 
@@ -1159,7 +1188,7 @@ fn validate_binding_storage(
                 candle_core::bail!(
                     "GGUF tensor `{name}` uses dtype {} ({}) for native binding `{native_name}`; \
                      direct GGUF loading currently supports {DIRECT_GGUF_DTYPES}, while \
-                     MXFP4 is supported only through its explicit GPT-OSS binding",
+                     MXFP4 and NVFP4 are supported only through their explicit expert bindings",
                     dtype.name(),
                     dtype.raw()
                 );
@@ -1168,6 +1197,9 @@ fn validate_binding_storage(
         GgufTensorBinding::Mxfp4Blocks(name) | GgufTensorBinding::Mxfp4Scales(name) => {
             let info = archive.tensor_info(name)?;
             validate_mxfp4(info.dtype().raw(), info.shape(), name)?;
+        }
+        GgufTensorBinding::Nvfp4Codes(name) | GgufTensorBinding::Nvfp4Scales(name) => {
+            validate_nvfp4(archive, name)?;
         }
         GgufTensorBinding::Slice { input, .. }
         | GgufTensorBinding::Transpose { input, .. }
@@ -1195,6 +1227,8 @@ fn infer_binding_shape(archive: &GgufArchive, binding: &GgufTensorBinding) -> Re
         GgufTensorBinding::Tensor(name) => Ok(archive.tensor_info(name)?.shape().to_vec()),
         GgufTensorBinding::Mxfp4Blocks(name) => infer_mxfp4_component_shape(archive, name, false),
         GgufTensorBinding::Mxfp4Scales(name) => infer_mxfp4_component_shape(archive, name, true),
+        GgufTensorBinding::Nvfp4Codes(name) => infer_nvfp4_component_shape(archive, name, false),
+        GgufTensorBinding::Nvfp4Scales(name) => infer_nvfp4_component_shape(archive, name, true),
         GgufTensorBinding::Slice {
             input,
             dim,
@@ -1364,6 +1398,34 @@ fn validate_mxfp4(dtype: u32, shape: &[usize], name: &str) -> Result<()> {
     Ok(())
 }
 
+// The archive already guarantees whole NVFP4 blocks per row.
+fn validate_nvfp4(archive: &GgufArchive, name: &str) -> Result<()> {
+    let dtype = archive.tensor_info(name)?.dtype().raw();
+    if dtype != nvfp4_blocks::DTYPE {
+        candle_core::bail!(
+            "GGUF tensor `{name}` has dtype {dtype}, expected NVFP4 dtype {}",
+            nvfp4_blocks::DTYPE
+        );
+    }
+    Ok(())
+}
+
+fn infer_nvfp4_component_shape(
+    archive: &GgufArchive,
+    name: &str,
+    scales: bool,
+) -> Result<Vec<usize>> {
+    validate_nvfp4(archive, name)?;
+    let mut shape = archive.tensor_info(name)?.shape().to_vec();
+    let last = shape.last_mut().expect("NVFP4 tensors are non-empty");
+    *last /= if scales {
+        nvfp4_blocks::VALUES_PER_SCALE
+    } else {
+        nvfp4_blocks::VALUES_PER_CODE_BYTE
+    };
+    Ok(shape)
+}
+
 fn infer_binding_dtype(
     archive: &GgufArchive,
     binding: &GgufTensorBinding,
@@ -1376,6 +1438,8 @@ fn infer_binding_dtype(
             validate_mxfp4(info.dtype().raw(), info.shape(), name)?;
             Ok(DType::U8)
         }
+        GgufTensorBinding::Nvfp4Codes(_) => Ok(DType::U8),
+        GgufTensorBinding::Nvfp4Scales(_) => Ok(DType::F8E4M3),
         GgufTensorBinding::Slice { input, .. }
         | GgufTensorBinding::Transpose { input, .. }
         | GgufTensorBinding::Permute { input, .. }

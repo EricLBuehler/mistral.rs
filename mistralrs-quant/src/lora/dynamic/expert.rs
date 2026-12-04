@@ -1,8 +1,5 @@
 use std::sync::{Arc, OnceLock};
 
-#[cfg(feature = "cuda")]
-use std::sync::{Mutex, MutexGuard};
-
 use candle_core::{DType, Device, Result, Tensor};
 
 use crate::Shard;
@@ -63,6 +60,7 @@ pub struct LoraExpertSiteSpec {
     gate_up_output_shard: Shard,
     down_input_shard: Shard,
     gate_up_order: LoraGateUpOrder,
+    adapter_gate_up_order: LoraGateUpOrder,
 }
 
 impl LoraExpertSiteSpec {
@@ -92,11 +90,20 @@ impl LoraExpertSiteSpec {
             gate_up_output_shard,
             down_input_shard,
             gate_up_order: LoraGateUpOrder::Concatenated,
+            adapter_gate_up_order: LoraGateUpOrder::Concatenated,
         })
     }
 
+    /// Row order of the base gate/up output and of the adapter's fused gate/up factor.
     pub fn with_gate_up_order(mut self, order: LoraGateUpOrder) -> Self {
         self.gate_up_order = order;
+        self.adapter_gate_up_order = order;
+        self
+    }
+
+    /// Row order of the adapter's fused gate/up factor when the stored weights use another one.
+    pub fn with_adapter_gate_up_order(mut self, order: LoraGateUpOrder) -> Self {
+        self.adapter_gate_up_order = order;
         self
     }
 
@@ -135,6 +142,10 @@ impl LoraExpertSiteSpec {
 
     pub fn gate_up_order(&self) -> LoraGateUpOrder {
         self.gate_up_order
+    }
+
+    pub fn adapter_gate_up_order(&self) -> LoraGateUpOrder {
+        self.adapter_gate_up_order
     }
 
     pub(super) fn projection_shape(&self, projection: LoraExpertProjection) -> (usize, usize) {
@@ -311,21 +322,6 @@ pub struct LoraExpertWeights {
     gate: Option<LoraExpertProjectionWeights>,
     up: Option<LoraExpertProjectionWeights>,
     down: Option<LoraExpertProjectionWeights>,
-    #[cfg(feature = "cuda")]
-    cuda_table: Arc<ExpertCudaTableCache>,
-}
-
-#[cfg(feature = "cuda")]
-#[derive(Default)]
-struct ExpertCudaTableCache {
-    table: Mutex<Option<Arc<super::RoutedLoraCudaWeightTable>>>,
-}
-
-#[cfg(feature = "cuda")]
-impl std::fmt::Debug for ExpertCudaTableCache {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("ExpertCudaTableCache")
-    }
 }
 
 impl LoraExpertWeights {
@@ -354,8 +350,6 @@ impl LoraExpertWeights {
             gate,
             up,
             down,
-            #[cfg(feature = "cuda")]
-            cuda_table: Arc::new(ExpertCudaTableCache::default()),
         })
     }
 
@@ -396,16 +390,6 @@ impl LoraExpertWeights {
 
     pub fn down(&self) -> Option<&LoraExpertProjectionWeights> {
         self.down.as_ref()
-    }
-
-    #[cfg(feature = "cuda")]
-    pub(super) fn cuda_table(
-        &self,
-    ) -> MutexGuard<'_, Option<Arc<super::RoutedLoraCudaWeightTable>>> {
-        self.cuda_table
-            .table
-            .lock()
-            .expect("expert LoRA CUDA table cache poisoned")
     }
 }
 
@@ -583,6 +567,32 @@ impl LoraExpertExecution {
         self.add_gate_up_delta_inner(input, base_gate_up, topk_ids, true)
     }
 
+    /// Like `add_gate_up_delta_combined_owned`, but the result may keep the site's own gate/up order.
+    #[doc(hidden)]
+    pub fn add_gate_up_delta_packed_owned(
+        &self,
+        input: &Tensor,
+        base_gate_up: Tensor,
+        topk_ids: &Tensor,
+    ) -> Result<(Tensor, LoraGateUpOrder)> {
+        #[cfg(feature = "cuda")]
+        if let Some(output) = super::expert_cuda::try_add_gate_up_delta_packed(
+            &self.execution,
+            &self.site,
+            super::expert_cuda::GateUpRun {
+                input,
+                base_gate_up: &base_gate_up,
+                topk_ids,
+                in_place: true,
+                keep_order: true,
+            },
+        )? {
+            return Ok(output);
+        }
+        let gate_up = self.add_gate_up_delta_combined_owned(input, base_gate_up, topk_ids)?;
+        Ok((gate_up, LoraGateUpOrder::Concatenated))
+    }
+
     #[doc(hidden)]
     pub fn add_gate_up_delta_combined_owned(
         &self,
@@ -715,6 +725,7 @@ pub fn add_expert_delta_reference(
         routed_weights,
         input_mode,
     } = delta;
+    super::execution::bail_if_capturing(input.device(), "host-routed expert LoRA rows")?;
     if execution.runtime_id() != site.runtime_id() {
         candle_core::bail!("expert LoRA site and execution belong to different runtimes");
     }
@@ -838,6 +849,7 @@ pub fn add_expert_delta_reference(
 }
 
 fn routed_row_indices(rows: &[usize], top_k: usize, device: &Device) -> Result<Tensor> {
+    super::execution::bail_if_capturing(device, "expert LoRA route indices")?;
     let mut indices = Vec::with_capacity(rows.len() * top_k);
     for row in rows {
         let start = row

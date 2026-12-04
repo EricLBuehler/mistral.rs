@@ -1,5 +1,33 @@
 use super::*;
 
+static CUDA_TEST_LOCK: Mutex<()> = Mutex::new(());
+const CONTEXT_BARRIER_CAPTURE_HOLD: std::time::Duration = std::time::Duration::from_millis(100);
+
+// The memory pool and graph allocator are per device, and dropping a CUDA device invalidates other threads' captures.
+pub(super) fn exclusive_cuda() -> std::sync::MutexGuard<'static, ()> {
+    CUDA_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// A thread exiting with a capture still open crashes in the driver, so a failed recording ends the capture.
+fn capture_test_graph<T>(
+    stream: &Arc<CudaStream>,
+    record: impl FnOnce() -> candle_core::Result<T>,
+) -> anyhow::Result<(CudaGraphHandle, T)> {
+    let restore_event_tracking = disable_event_tracking_for_capture(stream);
+    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+    let recorded = record();
+    if recorded.is_err() {
+        end_cuda_capture_discard(stream);
+    }
+    let captured = recorded.and_then(|output| Ok((CudaGraphHandle::end_capture(stream)?, output)));
+    restore_event_tracking_after_capture(stream, restore_event_tracking);
+    let (graph, output) = captured?;
+    let graph = graph.ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
+    Ok((graph, output))
+}
+
 #[test]
 fn decode_graphs_support_standard_sliding_attention_and_sinks() {
     use crate::paged_attention::{
@@ -427,6 +455,27 @@ fn decode_row_graph_key_is_independent_of_materialization() {
         CudaDecodeGraphKey::new(&input_ids, &next_bucket, 32, RecurrentBatchKind::Decode).unwrap();
     assert_ne!(staged_key, next_bucket_key);
     assert!(staged_key.has_same_spec_state_shape(&next_bucket_key));
+
+    let lora_key = staged_key
+        .clone()
+        .with_adapters(CudaGraphAdapterFlavor::Lora { epoch: 3 });
+    let next_epoch_key = staged_key
+        .clone()
+        .with_adapters(CudaGraphAdapterFlavor::Lora { epoch: 4 });
+    assert_eq!(staged_key.adapters(), CudaGraphAdapterFlavor::Base);
+    assert_ne!(staged_key, lora_key);
+    assert_ne!(lora_key, next_epoch_key);
+    assert!(!CudaGraphAdapterFlavor::Base.stale_at(4));
+    assert!(lora_key.adapters().stale_at(4));
+    assert!(!next_epoch_key.adapters().stale_at(4));
+    assert_eq!(
+        lora_key.adapters().replay_reason(),
+        CudaGraphDispatchReason::AdapterCacheHit
+    );
+    assert_eq!(
+        staged_key.adapters().population_reason(),
+        CudaGraphDispatchReason::CachePopulation
+    );
 }
 
 const DECODE_CONTEXT_TEST_PAGE_SIZE: usize = 32;
@@ -766,6 +815,7 @@ fn graph_rope_positions_expand_adjusted_ends_for_verification() {
 
 #[test]
 fn graph_metadata_replay_updates_persistent_cuda_buffers() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let rows = |table: Vec<usize>, context_len: usize| -> anyhow::Result<_> {
         Ok(Arc::new(DecodePagedRows {
@@ -836,6 +886,7 @@ fn graph_metadata_replay_updates_persistent_cuda_buffers() -> anyhow::Result<()>
 
 #[test]
 fn graph_staging_orders_secondary_streams_both_directions() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let graph_stream = device.as_cuda_device()?.cuda_stream();
     let copy_stream = graph_stream.fork()?;
@@ -858,6 +909,7 @@ fn graph_staging_orders_secondary_streams_both_directions() -> anyhow::Result<()
 
 #[test]
 fn graph_memory_pool_scope_restores_release_threshold() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let stream = device.as_cuda_device()?.cuda_stream();
     let pool = cuda_memory_pool(&stream)?;
@@ -874,7 +926,42 @@ fn graph_memory_pool_scope_restores_release_threshold() -> anyhow::Result<()> {
 }
 
 #[test]
+fn context_synchronization_waits_for_captures_on_other_threads() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
+    let device = Device::new_cuda(0)?;
+    let stream = device.as_cuda_device()?.cuda_stream();
+    let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
+    let guard = prepare_cuda_graph_memory_pool(&stream)?;
+    let synchronized = std::sync::atomic::AtomicBool::new(false);
+    let (started, barrier_started) = std::sync::mpsc::channel();
+    let (graph, output) = std::thread::scope(|scope| {
+        let barrier = scope.spawn(|| {
+            started.send(()).expect("capturing thread exited early");
+            let result = crate::MemoryUsage.synchronize_cuda_context(&device);
+            synchronized.store(true, Ordering::SeqCst);
+            result
+        });
+        let captured = capture_test_graph(&stream, || {
+            barrier_started.recv().map_err(candle_core::Error::wrap)?;
+            std::thread::sleep(CONTEXT_BARRIER_CAPTURE_HOLD);
+            input.as_detached_tensor().affine(2.0, 1.0)
+        });
+        let waited = !synchronized.load(Ordering::SeqCst);
+        drop(guard);
+        assert!(barrier.join().expect("context barrier thread panicked")?);
+        assert!(waited);
+        captured
+    })?;
+    graph.upload()?;
+    graph.launch()?;
+    stream.synchronize()?;
+    assert_eq!(output.to_vec1::<f32>()?, vec![3.0, 5.0]);
+    Ok(())
+}
+
+#[test]
 fn engine_memory_pool_retention_coordinates_nested_graph_scopes() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let alias = Device::new_cuda(0)?;
     let stream = device.as_cuda_device()?.cuda_stream();
@@ -927,6 +1014,7 @@ fn engine_memory_pool_retention_coordinates_nested_graph_scopes() -> anyhow::Res
 
 #[test]
 fn graph_memory_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let stream = device.as_cuda_device()?.cuda_stream();
     let used_attribute = sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT;
@@ -940,12 +1028,8 @@ fn graph_memory_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()> {
     let retention = retain_cuda_memory_pool(&stream)?;
     let guard = prepare_cuda_graph_memory_pool(&stream)?;
     let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-    let output = input.as_detached_tensor().affine(2.0, 1.0)?;
-    let graph = CudaGraphHandle::end_capture(&stream)?
-        .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let (graph, output) =
+        capture_test_graph(&stream, || input.as_detached_tensor().affine(2.0, 1.0))?;
     graph.upload()?;
     graph.launch()?;
     stream.synchronize()?;
@@ -972,6 +1056,7 @@ fn graph_memory_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()> {
 
 #[test]
 fn unlaunched_graph_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let stream = device.as_cuda_device()?.cuda_stream();
     let used_attribute = sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT;
@@ -982,12 +1067,8 @@ fn unlaunched_graph_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()
 
     let guard = prepare_cuda_graph_memory_pool(&stream)?;
     let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-    let logits = input.as_detached_tensor().affine(2.0, 1.0)?;
-    let graph = CudaGraphHandle::end_capture(&stream)?
-        .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let (graph, logits) =
+        capture_test_graph(&stream, || input.as_detached_tensor().affine(2.0, 1.0))?;
     graph.upload()?;
 
     let mut release_result = Ok(());
@@ -1010,6 +1091,7 @@ fn unlaunched_graph_cleanup_returns_allocator_to_baseline() -> anyhow::Result<()
 
 #[test]
 fn graph_replay_retains_captured_output_storage() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let cuda_device = device.as_cuda_device()?;
     let stream = cuda_device.cuda_stream();
@@ -1020,12 +1102,8 @@ fn graph_replay_retains_captured_output_storage() -> anyhow::Result<()> {
     device.synchronize()?;
     drop(warmup);
 
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-    let output = input.as_detached_tensor().affine(2.0, 1.0)?;
-    let graph = CudaGraphHandle::end_capture(&stream)?
-        .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let (graph, output) =
+        capture_test_graph(&stream, || input.as_detached_tensor().affine(2.0, 1.0))?;
     graph.upload()?;
 
     for (values, expected) in [
@@ -1046,17 +1124,14 @@ fn graph_replay_retains_captured_output_storage() -> anyhow::Result<()> {
 
 #[test]
 fn replayed_graph_output_releases_without_driver_error() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let stream = device.as_cuda_device()?.cuda_stream();
     let _memory_pool_guard = prepare_cuda_graph_memory_pool(&stream)?;
     let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
 
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-    let output = input.as_detached_tensor().affine(2.0, 1.0)?;
-    let graph = CudaGraphHandle::end_capture(&stream)?
-        .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let (graph, output) =
+        capture_test_graph(&stream, || input.as_detached_tensor().affine(2.0, 1.0))?;
     graph.upload()?;
     graph.launch()?;
     stream.synchronize()?;
@@ -1070,6 +1145,7 @@ fn replayed_graph_output_releases_without_driver_error() -> anyhow::Result<()> {
 
 #[test]
 fn graph_copy_supports_dense_row_source() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let cuda_device = device.as_cuda_device()?;
     let stream = cuda_device.cuda_stream();
@@ -1084,12 +1160,9 @@ fn graph_copy_supports_dense_row_source() -> anyhow::Result<()> {
     let source = input.as_detached_tensor().narrow(2, 1, 2)?;
     assert!(!source.is_contiguous());
 
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-    crate::cuda::graph::copy_tensor(&source, &output.as_detached_tensor())?;
-    let graph = CudaGraphHandle::end_capture(&stream)?
-        .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let (graph, ()) = capture_test_graph(&stream, || {
+        crate::cuda::graph::copy_tensor(&source, &output.as_detached_tensor())
+    })?;
     graph.upload()?;
 
     graph.launch()?;
@@ -1276,6 +1349,204 @@ fn speculative_state_budget_evicts_lru_entries_per_device() {
 }
 
 #[test]
+fn padded_verify_step_routes_every_query_row_and_leaves_pad_rows_on_the_base() -> anyhow::Result<()>
+{
+    const VERIFY_ROWS: usize = 3;
+    const BUCKET: usize = 4;
+    const ADAPTER_SLOT: u32 = 5;
+    const BASE: u32 = mistralrs_quant::LORA_BASE_SLOT;
+    let table = vec![1, 2];
+    let metadata = Arc::new(DecodePagedRows {
+        slot_mappings: vec![vec![37, 38, 39], vec![37, 38, 39]],
+        block_tables: BlockTableSnapshot::from_owned_sequence_tables(
+            vec![table.clone(), table],
+            VERIFY_ROWS,
+        ),
+        context_lens: vec![38, 39, 40, 38, 39, 40],
+        full_context_lens: vec![38, 39, 40, 38, 39, 40],
+        query_len: VERIFY_ROWS,
+        block_size: 32,
+        use_standard_metadata: false,
+        max_paged_context_len: 128,
+        sliding_window: None,
+        decode_window: 1,
+        devices: vec![Device::Cpu],
+        num_kv_heads: 4,
+    })
+    .build_materialized()?;
+    let execution = mistralrs_quant::LoraExecution::from_sequence_slots(
+        mistralrs_quant::LoraLayerRegistry::new().runtime_id(),
+        &[None, Some(ADAPTER_SLOT)],
+        VERIFY_ROWS,
+    );
+    let input_ids = Tensor::zeros((2, VERIFY_ROWS), DType::U32, &Device::Cpu)?;
+    let inputs = |lora_slots| CudaGraphDecodeStepInputs {
+        input_ids: &input_ids,
+        seqlen_offsets: &[37, 37],
+        context_lens: &[(0, VERIFY_ROWS), (0, VERIFY_ROWS)],
+        position_ids: &[40, 40],
+        metadata: &metadata,
+        state_indices: None,
+        pad_slot: None,
+        lora_slots,
+    };
+
+    let exact = CudaGraphDecodeStep::padded(inputs(Some(execution.row_slots())), 2)?
+        .expect("an exact bucket needs no padding");
+    assert_eq!(
+        exact.lora_slots.as_deref(),
+        Some(&[BASE, BASE, BASE, ADAPTER_SLOT, ADAPTER_SLOT, ADAPTER_SLOT][..])
+    );
+
+    let padded = CudaGraphDecodeStep::padded(inputs(Some(execution.row_slots())), BUCKET)?
+        .expect("decode rows permit padding");
+    assert_eq!(padded.real_batch, 2);
+    assert_eq!(padded.input_ids.dims(), &[BUCKET, VERIFY_ROWS]);
+    let slots = padded.lora_slots.as_deref().expect("adapter step");
+    assert_eq!(slots.len(), BUCKET * VERIFY_ROWS);
+    assert_eq!(
+        &slots[..2 * VERIFY_ROWS],
+        exact.lora_slots.as_deref().unwrap()
+    );
+    assert!(slots[2 * VERIFY_ROWS..].iter().all(|slot| *slot == BASE));
+
+    let base = CudaGraphDecodeStep::padded(inputs(None), BUCKET)?.expect("base step");
+    assert!(base.lora_slots.is_none());
+    Ok(())
+}
+
+#[test]
+fn verify_width_lora_graph_restages_every_row_and_retires_without_the_base_graph(
+) -> anyhow::Result<()> {
+    const VERIFY_ROWS: usize = 3;
+    const BATCH: usize = 2;
+    let _exclusive = exclusive_cuda();
+    const CAPTURED_SLOT: u32 = 5;
+    const REPLAYED_SLOT: u32 = 9;
+    const EPOCH: u64 = 3;
+    const TOKEN: u32 = 7;
+    let device = Device::new_cuda(0)?;
+    let table = vec![1, 2];
+    let metadata = Arc::new(DecodePagedRows {
+        slot_mappings: vec![vec![37, 38, 39], vec![37, 38, 39]],
+        block_tables: BlockTableSnapshot::from_owned_sequence_tables(
+            vec![table.clone(), table],
+            VERIFY_ROWS,
+        ),
+        context_lens: vec![38, 39, 40, 38, 39, 40],
+        full_context_lens: vec![38, 39, 40, 38, 39, 40],
+        query_len: VERIFY_ROWS,
+        block_size: 32,
+        use_standard_metadata: false,
+        max_paged_context_len: 128,
+        sliding_window: None,
+        decode_window: 1,
+        devices: vec![device.clone()],
+        num_kv_heads: 4,
+    })
+    .build_materialized()?;
+    let initial_ids = Tensor::ones((BATCH, VERIFY_ROWS), DType::U32, &device)?;
+    let base_key = CudaDecodeGraphKey::new(
+        &initial_ids,
+        &metadata,
+        32,
+        RecurrentBatchKind::SpeculativeDecode,
+    )?;
+    let lora_key = base_key
+        .clone()
+        .with_adapters(CudaGraphAdapterFlavor::Lora { epoch: EPOCH });
+    let captured_slots = [CAPTURED_SLOT; BATCH * VERIFY_ROWS];
+    let mut staged = None;
+    let lora = CudaGraphLoraBinding::new(
+        std::slice::from_ref(&device),
+        &captured_slots,
+        |mut buffers| {
+            staged = buffers.pop().map(|(_, buffer)| buffer);
+            Arc::new(mistralrs_quant::LoraExecution::new(
+                mistralrs_quant::LoraLayerRegistry::new().runtime_id(),
+                vec![Some(CAPTURED_SLOT); BATCH * VERIFY_ROWS],
+            ))
+        },
+    )?;
+    let staged = staged.expect("one staged row slot buffer");
+    assert_eq!(staged.dims(), &[BATCH * VERIFY_ROWS]);
+    let base_forward = |input_ids: &Tensor| input_ids.to_dtype(DType::F32);
+    let lora_forward = |input_ids: &Tensor| {
+        let slots = staged.reshape((BATCH, VERIFY_ROWS))?.to_dtype(DType::F32)?;
+        input_ids.to_dtype(DType::F32)?.broadcast_add(&slots)
+    };
+    let capture_ctx = |key: &CudaDecodeGraphKey, warmup_logits, lora| CudaDecodeGraphCaptureCtx {
+        key: key.clone(),
+        input_ids: &initial_ids,
+        seqlen_offsets: &[37, 37],
+        position_ids: &[40, 40],
+        block_size: 32,
+        kv_cache: &[],
+        metadata: &metadata,
+        model_metadata: None,
+        activation_dtype: DType::F32,
+        warmup_logits,
+        state_indices: None,
+        lora,
+        real_batch: BATCH,
+    };
+    let mut state = CudaDecodeGraphState::default();
+    state.observe_adapter_epoch(EPOCH);
+    let base_warmup = base_forward(&initial_ids)?;
+    state.insert(capture_cuda_decode_graph(
+        capture_ctx(&base_key, &base_warmup, None),
+        |input_ids, _| base_forward(input_ids),
+    )?);
+    let lora_warmup = lora_forward(&initial_ids)?;
+    state.insert(capture_cuda_decode_graph(
+        capture_ctx(&lora_key, &lora_warmup, Some(lora)),
+        |input_ids, _| lora_forward(input_ids),
+    )?);
+
+    let step = |lora_slots| -> candle_core::Result<CudaGraphDecodeStep> {
+        Ok(CudaGraphDecodeStep {
+            input_ids: Tensor::full(TOKEN, (BATCH, VERIFY_ROWS), &device)?,
+            seqlen_offsets: vec![37, 37],
+            context_lens: vec![(0, VERIFY_ROWS), (0, VERIFY_ROWS)],
+            position_ids: vec![40, 40],
+            metadata: metadata.clone(),
+            state_indices: None,
+            lora_slots,
+            real_batch: BATCH,
+        })
+    };
+    let mut replayed_slots = vec![REPLAYED_SLOT; VERIFY_ROWS];
+    replayed_slots.extend([CAPTURED_SLOT; VERIFY_ROWS]);
+    let replay = state
+        .replay(
+            &lora_key,
+            &step(Some(replayed_slots))?,
+            CudaDecodeGraphReplayInput::Host,
+        )?
+        .expect("captured LoRA verify graph missing");
+    device.synchronize()?;
+    assert_eq!(
+        replay.logits.to_vec2::<f32>()?,
+        vec![vec![16.0; VERIFY_ROWS], vec![12.0; VERIFY_ROWS]]
+    );
+    drop(replay);
+
+    state.block_lora_capture();
+    assert!(state.lora_capture_blocked());
+    assert!(!state.disabled());
+    assert!(!state.contains(&lora_key));
+    let replay = state
+        .replay(&base_key, &step(None)?, CudaDecodeGraphReplayInput::Host)?
+        .expect("base verify graph must outlive a failed LoRA capture");
+    device.synchronize()?;
+    assert_eq!(
+        replay.logits.to_vec2::<f32>()?,
+        vec![vec![7.0; VERIFY_ROWS]; BATCH]
+    );
+    Ok(())
+}
+
+#[test]
 fn one_token_continuation_advances_host_decode_state() -> anyhow::Result<()> {
     let rows = Arc::new(
         DecodePagedRows {
@@ -1301,11 +1572,13 @@ fn one_token_continuation_advances_host_decode_state() -> anyhow::Result<()> {
         position_ids: vec![43, 43],
         metadata: rows.build_graph_staged()?,
         state_indices: Some(vec![2, 5]),
+        lora_slots: Some(vec![6, mistralrs_quant::LORA_BASE_SLOT]),
         real_batch: 1,
     };
     let continuation = step
         .one_token_continuation(step.input_ids.clone())?
         .expect("next allocated block should permit one token");
+    assert_eq!(continuation.lora_slots, step.lora_slots);
     let rows = continuation.metadata.decode_rows.as_ref().unwrap();
     assert_eq!(rows.slot_mappings, vec![vec![68], vec![_PAD_SLOT_ID]]);
     assert_eq!(
@@ -1344,6 +1617,7 @@ fn one_token_continuation_requires_an_allocated_boundary_slot() -> anyhow::Resul
         position_ids: vec![4],
         metadata: rows.build_graph_staged()?,
         state_indices: None,
+        lora_slots: None,
         real_batch: 1,
     };
     assert!(step
@@ -1354,6 +1628,7 @@ fn one_token_continuation_requires_an_allocated_boundary_slot() -> anyhow::Resul
 
 #[test]
 fn resident_replay_skips_the_host_input_update() -> anyhow::Result<()> {
+    let _exclusive = exclusive_cuda();
     let device = Device::new_cuda(0)?;
     let metadata = Arc::new(DecodePagedRows {
         slot_mappings: vec![vec![0]],
@@ -1386,6 +1661,7 @@ fn resident_replay_skips_the_host_input_update() -> anyhow::Result<()> {
             activation_dtype: DType::F32,
             warmup_logits: &warmup_logits,
             state_indices: None,
+            lora: None,
             real_batch: 1,
         },
         |input_ids, _| input_ids.to_dtype(DType::F32),
@@ -1401,6 +1677,7 @@ fn resident_replay_skips_the_host_input_update() -> anyhow::Result<()> {
             position_ids: vec![1],
             metadata: metadata.clone(),
             state_indices: None,
+            lora_slots: None,
             real_batch: 1,
         })
     };
@@ -1442,4 +1719,114 @@ fn resident_replay_skips_the_host_input_update() -> anyhow::Result<()> {
         .synchronize()?;
     assert_eq!(lookahead.logits.to_vec2::<f32>()?, vec![vec![7.0]]);
     Ok(())
+}
+
+#[test]
+fn lora_replay_restages_row_slots_and_follows_the_resident_epoch() -> anyhow::Result<()> {
+    const CAPTURED_SLOT: u32 = 5;
+    const REPLAYED_SLOT: u32 = 9;
+    const CAPTURE_EPOCH: u64 = 3;
+    let _exclusive = exclusive_cuda();
+    let device = Device::new_cuda(0)?;
+    let metadata = Arc::new(DecodePagedRows {
+        slot_mappings: vec![vec![0]],
+        block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![vec![0]], 1),
+        context_lens: vec![1],
+        full_context_lens: vec![1],
+        query_len: 1,
+        block_size: 32,
+        use_standard_metadata: false,
+        max_paged_context_len: 32,
+        sliding_window: None,
+        decode_window: 1,
+        devices: vec![device.clone()],
+        num_kv_heads: 1,
+    })
+    .build_materialized()?;
+    let initial_ids = Tensor::from_vec(vec![1u32], (1, 1), &device)?;
+    let base_key =
+        CudaDecodeGraphKey::new(&initial_ids, &metadata, 32, RecurrentBatchKind::Decode)?;
+    let key = base_key
+        .clone()
+        .with_adapters(CudaGraphAdapterFlavor::Lora {
+            epoch: CAPTURE_EPOCH,
+        });
+    let mut staged = None;
+    let lora = CudaGraphLoraBinding::new(
+        std::slice::from_ref(&device),
+        &[CAPTURED_SLOT],
+        |mut buffers| {
+            staged = buffers.pop().map(|(_, buffer)| buffer);
+            Arc::new(mistralrs_quant::LoraExecution::new(
+                mistralrs_quant::LoraLayerRegistry::new().runtime_id(),
+                vec![Some(CAPTURED_SLOT)],
+            ))
+        },
+    )?;
+    let staged = staged.expect("one staged row slot buffer");
+    let forward = |input_ids: &Tensor| {
+        input_ids
+            .to_dtype(DType::F32)?
+            .broadcast_add(&staged.to_dtype(DType::F32)?)
+    };
+    let warmup_logits = forward(&initial_ids)?;
+    let entry = capture_cuda_decode_graph(
+        CudaDecodeGraphCaptureCtx {
+            key: key.clone(),
+            input_ids: &initial_ids,
+            seqlen_offsets: &[0],
+            position_ids: &[1],
+            block_size: 32,
+            kv_cache: &[],
+            metadata: &metadata,
+            model_metadata: None,
+            activation_dtype: DType::F32,
+            warmup_logits: &warmup_logits,
+            state_indices: None,
+            lora: Some(lora),
+            real_batch: 1,
+        },
+        |input_ids, _| forward(input_ids),
+    )?;
+    let mut state = CudaDecodeGraphState::default();
+    state.observe_adapter_epoch(CAPTURE_EPOCH);
+    state.insert(entry);
+
+    let step = CudaGraphDecodeStep {
+        input_ids: Tensor::from_vec(vec![7u32], (1, 1), &device)?,
+        seqlen_offsets: vec![0],
+        context_lens: vec![(0, 1)],
+        position_ids: vec![1],
+        metadata: metadata.clone(),
+        state_indices: None,
+        lora_slots: Some(vec![REPLAYED_SLOT]),
+        real_batch: 1,
+    };
+    assert!(state
+        .replay(&base_key, &step, CudaDecodeGraphReplayInput::Host)?
+        .is_none());
+    let replay = state
+        .replay(&key, &step, CudaDecodeGraphReplayInput::Host)?
+        .expect("captured LoRA graph missing");
+    device.synchronize()?;
+    assert_eq!(replay.logits.to_vec2::<f32>()?, vec![vec![16.0]]);
+    drop(replay);
+
+    state.observe_adapter_epoch(CAPTURE_EPOCH);
+    assert!(state.contains(&key));
+    state.observe_adapter_epoch(CAPTURE_EPOCH + 1);
+    assert!(!state.contains(&key));
+    Ok(())
+}
+
+#[test]
+fn invalidated_captures_retry_eagerly_until_they_keep_failing() {
+    let mut state = CudaDecodeGraphState::default();
+    let invalidated = candle_core::Error::msg(CAPTURE_INVALIDATED_ERROR);
+    assert!(!state.absorb_invalidated_capture(&candle_core::Error::msg("launch failed")));
+    for _ in 0..MAX_CONSECUTIVE_INVALIDATED_CAPTURES {
+        assert!(state.absorb_invalidated_capture(&invalidated));
+    }
+    assert!(!state.absorb_invalidated_capture(&invalidated));
+    assert!(!state.disabled());
 }

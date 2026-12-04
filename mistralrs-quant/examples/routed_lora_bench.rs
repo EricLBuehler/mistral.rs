@@ -346,6 +346,7 @@ mod cuda_bench {
                             projection,
                             weight_slice_offset: 0,
                             output_splits,
+                            output_column_stride: 1,
                         },
                     )
                 })?;
@@ -379,6 +380,7 @@ mod cuda_bench {
                                 projection,
                                 weight_slice_offset: 0,
                                 output_splits,
+                                output_column_stride: 1,
                             },
                         )
                     },
@@ -400,7 +402,7 @@ mod cuda_bench {
                     try_cutile_routed_lora_no_sort(
                         cuda,
                         layout,
-                        Some(&device_token_slots),
+                        Some((&device_token_slots, 0)),
                         &topk_ids,
                         0,
                         &table,
@@ -416,7 +418,7 @@ mod cuda_bench {
                             try_cutile_routed_lora_no_sort(
                                 cuda,
                                 layout,
-                                Some(&device_token_slots),
+                                Some((&device_token_slots, 0)),
                                 &topk_ids,
                                 0,
                                 &table,
@@ -464,6 +466,7 @@ mod cuda_bench {
                                 projection,
                                 weight_slice_offset: 0,
                                 output_splits,
+                                output_column_stride: 1,
                             },
                         )
                     },
@@ -711,7 +714,7 @@ mod cuda_bench {
                 println!(
                     "{prefix} reconfigure counters including warmup: weight_tables={} token_slots={} metadata_builds={}",
                     after.weight_table_uploads - before.weight_table_uploads,
-                    after.token_slot_uploads - before.token_slot_uploads,
+                    after.row_slot_uploads - before.row_slot_uploads,
                     after.metadata_builds - before.metadata_builds,
                 );
             }
@@ -815,7 +818,7 @@ mod cuda_bench {
                 println!(
                     "{prefix} reconfigure counters including warmup: weight_tables={} token_slots={} metadata_builds={}",
                     after.weight_table_uploads - before.weight_table_uploads,
-                    after.token_slot_uploads - before.token_slot_uploads,
+                    after.row_slot_uploads - before.row_slot_uploads,
                     after.metadata_builds - before.metadata_builds,
                 );
             }

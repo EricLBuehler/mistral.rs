@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use std::sync::{atomic::AtomicUsize, Arc};
 
 use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
@@ -173,6 +174,40 @@ fn forward_gather_group(
         })
         .collect::<Result<Vec<_>>>()
         .map(Some)
+}
+
+const DENSE_FALLBACK_NOTE: &str =
+    "NVFP4 weights run dequantized on this device, which has no NVFP4 kernels; pass --isq to pack them.";
+
+/// Layer for host-resident W4A16 `parts`, served on `device`: packed where NVFP4 kernels exist, else the
+/// same weights dequantized.
+pub fn nvfp4_linear_on(parts: Nvfp4LayerParts, device: &Device) -> Result<Arc<dyn QuantMethod>> {
+    if !device.is_metal() || parts.activation != Nvfp4ActivationMode::None {
+        let on_device = |tensor: Tensor| tensor.to_device(device);
+        return Ok(Arc::new(Nvfp4Layer::from_parts(Nvfp4LayerParts {
+            weight: on_device(parts.weight)?,
+            scales: on_device(parts.scales)?,
+            global_scales: on_device(parts.global_scales)?,
+            input_scale: parts.input_scale.map(on_device).transpose()?,
+            bias: parts.bias.map(on_device).transpose()?,
+            ..parts
+        })?));
+    }
+    crate::utils::log::once_log_info(DENSE_FALLBACK_NOTE);
+    let bias = parts
+        .bias
+        .as_ref()
+        .map(|bias| bias.to_device(device))
+        .transpose()?;
+    let weight = Nvfp4Layer::from_parts(Nvfp4LayerParts {
+        bias: None,
+        ..parts
+    })?
+    .dequantize_w()?
+    .to_device(device)?;
+    Ok(Arc::new(crate::UnquantLinear::new(
+        QuantMethodConfig::Unquantized(Linear::new(weight, bias)),
+    )?))
 }
 
 impl Nvfp4Layer {
@@ -863,18 +898,21 @@ impl Nvfp4Layer {
         let scales = self
             .parts
             .scales
-            .to_dtype(DType::F32)?
             .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        let mut values = Vec::with_capacity(packed.len() * VALUES_PER_BYTE);
-        for byte in packed {
-            for nibble in [byte & 15, byte >> 4] {
-                let value_index = values.len();
-                let scale = scales[value_index / NVFP4_BLOCK_SIZE];
-                values.push(unpack_fp4(nibble) * scale);
-            }
-        }
+        let mut values = vec![0f32; packed.len() * VALUES_PER_BYTE];
+        values
+            .par_chunks_mut(NVFP4_BLOCK_SIZE)
+            .zip(packed.par_chunks(NVFP4_BLOCK_SIZE / VALUES_PER_BYTE))
+            .zip(scales.par_iter())
+            .for_each(|((values, packed), scale)| {
+                for (pair, byte) in values.chunks_mut(VALUES_PER_BYTE).zip(packed) {
+                    pair[0] = unpack_fp4(byte & 15) * scale;
+                    pair[1] = unpack_fp4(byte >> 4) * scale;
+                }
+            });
         Tensor::from_vec(values, shape, self.parts.weight.device())
     }
 }

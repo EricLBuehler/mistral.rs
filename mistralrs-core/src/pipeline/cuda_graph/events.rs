@@ -60,6 +60,7 @@ pub(crate) enum CudaGraphEvictionReason {
     Capacity,
     MemoryPressure,
     SpecStateBudget,
+    AdapterEpoch,
 }
 
 impl CudaGraphEvictionReason {
@@ -68,6 +69,7 @@ impl CudaGraphEvictionReason {
             Self::Capacity => "capacity",
             Self::MemoryPressure => "memory_pressure",
             Self::SpecStateBudget => "spec_state_budget",
+            Self::AdapterEpoch => "adapter_epoch",
         }
     }
 }
@@ -122,6 +124,9 @@ pub(crate) enum CudaGraphDispatchReason {
     CachePopulation,
     Fallback,
     MemoryPressure,
+    AdapterCacheHit,
+    AdapterCachePopulation,
+    AdapterCaptureFailed,
 }
 
 impl CudaGraphDispatchReason {
@@ -141,6 +146,9 @@ impl CudaGraphDispatchReason {
             Self::CachePopulation => "cache_population",
             Self::Fallback => "fallback",
             Self::MemoryPressure => "memory_pressure",
+            Self::AdapterCacheHit => "adapter_cache_hit",
+            Self::AdapterCachePopulation => "adapter_cache_population",
+            Self::AdapterCaptureFailed => "adapter_capture_failed",
         }
     }
 }

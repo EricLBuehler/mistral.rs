@@ -4,6 +4,7 @@ use crate::{
         KvCache, NormalCache,
     },
     prefix_cacher::MatchingCache,
+    reasoning_parsers::format::ReasoningFormat,
     request::{DetokenizationRequest, NormalRequest, TokenizationRequest},
     sequence::SeqStepType,
     tools::{ToolCallFormat, ToolCallState, ToolChoice},
@@ -608,7 +609,7 @@ impl Engine {
         };
         let uses_channel_tool_call_strategy = matches!(
             preferred_tool_call_format,
-            Some(ToolCallFormat::Harmony | ToolCallFormat::Atem)
+            Some(ToolCallFormat::Harmony | ToolCallFormat::Atem | ToolCallFormat::Inkling)
         );
         let validates_forced_tool_choice = request
             .tool_choice
@@ -932,13 +933,16 @@ impl Engine {
 
             let tokenizer = {
                 let pipeline = get_mut_arcmutex!(self.pipeline);
-                if let Some(format) = pipeline.get_chat_template().and_then(|template| {
-                    crate::reasoning_parsers::format::ReasoningFormat::from_template(&template)
-                }) {
-                    if let Some(parser) = format.tag_parser(seq.get_initial_prompt()) {
-                        seq.enable_reasoning(parser);
-                    } else {
-                        seq.enable_harmony_reasoning_budget();
+                if let Some(format) = pipeline
+                    .get_chat_template()
+                    .and_then(|template| ReasoningFormat::from_template(&template))
+                {
+                    match format.tag_parser(seq.get_initial_prompt()) {
+                        Some(parser) => seq.enable_reasoning(parser),
+                        None if matches!(format, ReasoningFormat::Inkling) => {
+                            seq.enable_inkling_reasoning_budget()
+                        }
+                        None => seq.enable_harmony_reasoning_budget(),
                     }
                 }
                 pipeline.tokenizer()

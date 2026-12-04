@@ -21,6 +21,7 @@ pub use client::{HubClient, HubRepo};
 /// to the Hugging Face Hub. Only cached files are used.
 pub const HF_HUB_OFFLINE_ENV: &str = "HF_HUB_OFFLINE";
 const DEFAULT_MODEL_REVISION: &str = "main";
+pub(crate) const MTP_SIDECAR_WEIGHTS: &str = "mtp.safetensors";
 
 pub(crate) fn model_source_revision<'a>(
     model_id: &str,
@@ -591,6 +592,22 @@ fn repo_files_result(
             }
         }
     }
+}
+
+pub(crate) fn fetch_mtp_sidecar(
+    token_source: &crate::pipeline::TokenSource,
+    model_id: &str,
+    revision: Option<&str>,
+    silent: bool,
+) -> Result<()> {
+    let revision = revision.unwrap_or(DEFAULT_MODEL_REVISION);
+    let api = build_api(token_source, !silent)?.repo(model_id.to_string(), revision.to_string());
+    let model_path = Path::new(model_id);
+    let listed = list_repo_files(&api, model_path, false, revision)?;
+    if listed.iter().any(|file| file == MTP_SIDECAR_WEIGHTS) {
+        get_file(&api, model_path, MTP_SIDECAR_WEIGHTS, revision)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn list_repo_files(

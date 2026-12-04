@@ -33,6 +33,7 @@ fn validate_weights(
     Ok(())
 }
 
+/// `base_output` must be the caller's own buffer: the CUDA kernels add the deltas into it.
 pub(crate) fn add_delta(
     execution: &LoraExecution,
     site: &LoraSiteHandle,
@@ -52,6 +53,7 @@ pub(super) fn add_delta_reference(
     input: &Tensor,
     base_output: Tensor,
 ) -> Result<Tensor> {
+    super::execution::bail_if_capturing(input.device(), "host-routed LoRA rows")?;
     let input_features = input.dim(candle_core::D::Minus1)?;
     let output_features = base_output.dim(candle_core::D::Minus1)?;
     if input_features == 0 || output_features == 0 {

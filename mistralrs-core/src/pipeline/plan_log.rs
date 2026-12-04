@@ -251,6 +251,12 @@ fn paged_attention_row(
             decode: None,
         };
     }
+    if let Some((prefill, decode)) = model.custom_attention_paths(layer_idx) {
+        return AttentionRow {
+            prefill: PlanChoice::fastest(prefill),
+            decode: Some(PlanChoice::fastest(decode)),
+        };
+    }
     let declared = model.prefix_prefill_attention_features(layer_idx);
     let features = declared.unwrap_or_default();
     let has_sliding_window =

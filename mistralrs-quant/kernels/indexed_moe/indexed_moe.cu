@@ -1,4 +1,5 @@
 #include "../gguf/vecdot.cuh"
+#include "shared_routes.cuh"
 
 extern "C" __global__ void quantize_q8_1(const float *__restrict__ x,
                                          void *__restrict__ vy, const int kx,
@@ -132,6 +133,92 @@ extern "C" void launch_quantize_q8_1_f16(const void *x, void *vy, int kx,
   quantize_q8_1_f16<<<grid, block, 0, s>>>((const half *)x, vy, kx, kx_padded);
 }
 
+constexpr int INDEXED_MOE_WARPS = 4;
+constexpr int INDEXED_MOE_ROWS_PER_WARP = 4;
+constexpr int INDEXED_MOE_ROWS_PER_BLOCK =
+    INDEXED_MOE_WARPS * INDEXED_MOE_ROWS_PER_WARP;
+// Two tokens rarely route to a common expert, so they keep the one-row blocks.
+constexpr int INDEXED_MOE_SHARED_MIN_TOKENS = 3;
+
+// Batched routes: each warp owns a few rows so a block amortizes its launch, and routes share expert reads.
+template <int qk, int qi, typename block_q_t, int vdr,
+          vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ void indexed_moe_forward_shared(const void *__restrict__ all_weights,
+                                    const void *__restrict__ all_inputs,
+                                    const unsigned int *__restrict__ indices,
+                                    float *__restrict__ all_outputs,
+                                    const int n, const int k, const int batch,
+                                    const int topk, const int k_padded,
+                                    const int input_dim1) {
+
+  const int current_batch = blockIdx.y;
+  const int current_topk = blockIdx.z;
+  const int task_id = current_batch * gridDim.z + current_topk;
+
+  if (task_id >= gridDim.y * gridDim.z) {
+    return;
+  }
+
+  const unsigned int expert_id = indices[task_id];
+
+  const size_t weight_block_size = sizeof(block_q_t);
+  const size_t input_block_size = sizeof(block_q8_1);
+  const size_t weight_blocks_per_row = ((size_t)k + qk - 1) / qk;
+  const size_t weight_expert_stride_bytes =
+      (size_t)n * weight_blocks_per_row * weight_block_size;
+  const size_t input_task_stride_bytes =
+      (size_t)k_padded / QK8_1 * input_block_size;
+  const size_t output_task_stride_elems = n;
+
+  const block_q_t *w =
+      (const block_q_t *)((const char *)all_weights +
+                          expert_id * weight_expert_stride_bytes);
+
+  const int routes = gridDim.y * gridDim.z;
+  const bool shared = routes <= INDEXED_MOE_WARPS * WARP_SIZE;
+  __shared__ unsigned int votes[INDEXED_MOE_WARPS];
+  if (shared && !moe_vote_shared_routes(indices, routes, task_id, votes)) {
+    return;
+  }
+  const int last_route = shared ? routes : task_id + 1;
+
+  const int row0 = INDEXED_MOE_ROWS_PER_BLOCK * blockIdx.x +
+                   INDEXED_MOE_ROWS_PER_WARP * threadIdx.y;
+  if (row0 >= n) {
+    return;
+  }
+
+  const int blocks_per_row_x = (k + qk - 1) / qk;
+  constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
+
+  for (int route = task_id; route < last_route; ++route) {
+    if (shared && !moe_route_shares_expert(votes, route)) {
+      continue;
+    }
+    const int input_idx = (input_dim1 == 1) ? route / (int)gridDim.z : route;
+    const block_q8_1 *x =
+        (const block_q8_1 *)((const char *)all_inputs +
+                             input_idx * input_task_stride_bytes);
+    float *current_output_ptr = all_outputs + route * output_task_stride_elems;
+
+    for (int r = 0; r < INDEXED_MOE_ROWS_PER_WARP && row0 + r < n; ++r) {
+      const int row = row0 + r;
+      float tmp = 0.0f;
+      for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x;
+           kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi / vdr));
+        tmp += vec_dot_q_cuda(&w[kbx + (size_t)row * blocks_per_row_x],
+                              &x[kby], kqs);
+      }
+      tmp = warp_reduce_sum(tmp);
+      if (threadIdx.x == 0) {
+        current_output_ptr[row] = tmp;
+      }
+    }
+  }
+}
+
 template <int qk, int qi, typename block_q_t, int vdr,
           vec_dot_q_cuda_t vec_dot_q_cuda>
 __device__ void indexed_moe_forward(const void *__restrict__ all_weights,
@@ -141,6 +228,13 @@ __device__ void indexed_moe_forward(const void *__restrict__ all_weights,
                                     const int n, const int k, const int batch,
                                     const int topk, const int k_padded,
                                     const int input_dim1) {
+
+  if (gridDim.y >= INDEXED_MOE_SHARED_MIN_TOKENS) {
+    indexed_moe_forward_shared<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(
+        all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
+        k_padded, input_dim1);
+    return;
+  }
 
   const int current_batch = blockIdx.y;
   const int current_topk = blockIdx.z;
@@ -210,6 +304,13 @@ __device__ void indexed_moe_forward(const void *__restrict__ all_weights,
       current_output_ptr[row0] = tmp;
     }
   }
+}
+
+// Few tokens keep a block per row; batched tokens take the multi-row blocks.
+static dim3 indexed_moe_grid(int n, int batch, int topk) {
+  const int rows =
+      batch >= INDEXED_MOE_SHARED_MIN_TOKENS ? INDEXED_MOE_ROWS_PER_BLOCK : 1;
+  return dim3((n + rows - 1) / rows, batch, topk);
 }
 
 extern "C" __global__ void indexed_moe_forward_q4_0_q8_1(
@@ -346,8 +447,8 @@ extern "C" void launch_indexed_moe_forward_q2k_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q2k_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -358,8 +459,8 @@ extern "C" void launch_indexed_moe_forward_q3k_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q3k_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -370,8 +471,8 @@ extern "C" void launch_indexed_moe_forward_q4k_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q4k_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -382,8 +483,8 @@ extern "C" void launch_indexed_moe_forward_q5k_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q5k_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -394,8 +495,8 @@ extern "C" void launch_indexed_moe_forward_q6k_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q6k_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -406,8 +507,8 @@ extern "C" void launch_indexed_moe_forward_q8_0_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q8_0_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -418,8 +519,8 @@ extern "C" void launch_indexed_moe_forward_q4_0_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q4_0_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -430,8 +531,8 @@ extern "C" void launch_indexed_moe_forward_q4_1_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q4_1_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -442,8 +543,8 @@ extern "C" void launch_indexed_moe_forward_q5_0_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q5_0_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -454,8 +555,8 @@ extern "C" void launch_indexed_moe_forward_q5_1_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q5_1_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -466,8 +567,8 @@ extern "C" void launch_indexed_moe_forward_q8_1_q8_1(
     const void *all_weights, const void *all_inputs,
     const unsigned int *indices, float *all_outputs, int n, int k, int batch,
     int topk, int k_padded, int input_dim1, void *stream) {
-  dim3 grid(n, batch, topk);
-  dim3 block(WARP_SIZE, 4, 1);
+  dim3 grid = indexed_moe_grid(n, batch, topk);
+  dim3 block(WARP_SIZE, INDEXED_MOE_WARPS, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q8_1_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
@@ -661,11 +762,20 @@ __device__ void moe_gemv_fused_gate_up_impl(
   const int current_topk = blockIdx.y;
   const int current_batch = blockIdx.z;
 
-  if (row0 >= n)
-    return;
-
   const int task_id = current_batch * topk + current_topk;
   const unsigned int expert_id = indices[task_id];
+
+  // Every warp votes before the ones past the last row leave.
+  const int routes = batch * topk;
+  const bool shared = batch > 1 && routes <= NWARPS * WARP_SIZE;
+  __shared__ unsigned int votes[NWARPS];
+  if (shared && !moe_vote_shared_routes(indices, routes, task_id, votes)) {
+    return;
+  }
+  const int last_route = shared ? routes : task_id + 1;
+
+  if (row0 >= n)
+    return;
 
   const size_t weight_block_size = sizeof(block_q_t);
   const size_t input_block_size = sizeof(block_q8_1);
@@ -674,9 +784,6 @@ __device__ void moe_gemv_fused_gate_up_impl(
       (size_t)n * blocks_per_row * weight_block_size;
   const size_t input_stride_bytes = (size_t)k_padded / QK8_1 * input_block_size;
 
-  const block_q8_1 *x =
-      (const block_q8_1 *)((const char *)all_inputs +
-                           (size_t)current_batch * input_stride_bytes);
   const block_q_t *gate_w =
       (const block_q_t *)((const char *)gate_weights +
                           (size_t)expert_id * expert_stride_bytes);
@@ -687,30 +794,38 @@ __device__ void moe_gemv_fused_gate_up_impl(
   constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
   const int blocks_per_row_x = (int)blocks_per_row;
 
-  float *out = all_outputs + (size_t)task_id * n;
-
-  for (int r = 0; r < ROWS_PER_WARP && row0 + r < n; ++r) {
-    const int row = row0 + r;
-    float g_sum = 0.0f;
-    float u_sum = 0.0f;
-
-    for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x;
-         kbx += blocks_per_iter) {
-      const int kby = kbx * (qk / QK8_1);
-      const int kqs = vdr * (threadIdx.x % (qi / vdr));
-      g_sum += vec_dot_q_cuda(&gate_w[kbx + (size_t)row * blocks_per_row],
-                              &x[kby], kqs);
-      u_sum += vec_dot_q_cuda(&up_w[kbx + (size_t)row * blocks_per_row],
-                              &x[kby], kqs);
+  for (int route = task_id; route < last_route; ++route) {
+    if (shared && !moe_route_shares_expert(votes, route)) {
+      continue;
     }
+    const block_q8_1 *x =
+        (const block_q8_1 *)((const char *)all_inputs +
+                             (size_t)(route / topk) * input_stride_bytes);
+    float *out = all_outputs + (size_t)route * n;
 
-    g_sum = warp_reduce_sum(g_sum);
-    u_sum = warp_reduce_sum(u_sum);
+    for (int r = 0; r < ROWS_PER_WARP && row0 + r < n; ++r) {
+      const int row = row0 + r;
+      float g_sum = 0.0f;
+      float u_sum = 0.0f;
 
-    if (threadIdx.x == 0) {
-      float activated =
-          (act_type == 0) ? gelu_pytorch_tanh(g_sum) : silu(g_sum);
-      out[row] = u_sum * activated;
+      for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x;
+           kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi / vdr));
+        g_sum += vec_dot_q_cuda(&gate_w[kbx + (size_t)row * blocks_per_row],
+                                &x[kby], kqs);
+        u_sum += vec_dot_q_cuda(&up_w[kbx + (size_t)row * blocks_per_row],
+                                &x[kby], kqs);
+      }
+
+      g_sum = warp_reduce_sum(g_sum);
+      u_sum = warp_reduce_sum(u_sum);
+
+      if (threadIdx.x == 0) {
+        float activated =
+            (act_type == 0) ? gelu_pytorch_tanh(g_sum) : silu(g_sum);
+        out[row] = u_sum * activated;
+      }
     }
   }
 }
@@ -733,12 +848,20 @@ __device__ void moe_gemv_down_aggregate_impl(
   const int current_topk = blockIdx.y;
   const int current_batch = blockIdx.z;
 
-  if (row0 >= n)
-    return;
-
   const int task_id = current_batch * topk + current_topk;
   const unsigned int expert_id = indices[task_id];
-  const float tw = topk_weights_ptr[task_id];
+
+  // Every warp votes before the ones past the last row leave.
+  const int routes = batch * topk;
+  const bool shared = batch > 1 && routes <= NWARPS * WARP_SIZE;
+  __shared__ unsigned int votes[NWARPS];
+  if (shared && !moe_vote_shared_routes(indices, routes, task_id, votes)) {
+    return;
+  }
+  const int last_route = shared ? routes : task_id + 1;
+
+  if (row0 >= n)
+    return;
 
   // Weight layout: [num_experts, n, k_blocks]
   const size_t weight_block_size = sizeof(block_q_t);
@@ -748,11 +871,6 @@ __device__ void moe_gemv_down_aggregate_impl(
       (size_t)n * blocks_per_row * weight_block_size;
   const size_t input_stride_bytes = (size_t)k_padded / QK8_1 * input_block_size;
 
-  // Each topk slot has its own input row (input_dim1=topk for down proj)
-  const block_q8_1 *x =
-      (const block_q8_1 *)((const char *)all_inputs +
-                           (size_t)task_id * input_stride_bytes);
-
   const block_q_t *w =
       (const block_q_t *)((const char *)all_weights +
                           (size_t)expert_id * expert_stride_bytes);
@@ -760,24 +878,34 @@ __device__ void moe_gemv_down_aggregate_impl(
   constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
   const int blocks_per_row_x = (int)blocks_per_row;
 
-  float *out = all_outputs + (size_t)current_batch * n;
-
-  for (int r = 0; r < ROWS_PER_WARP && row0 + r < n; ++r) {
-    const int row = row0 + r;
-    float tmp = 0.0f;
-
-    for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x;
-         kbx += blocks_per_iter) {
-      const int kby = kbx * (qk / QK8_1);
-      const int kqs = vdr * (threadIdx.x % (qi / vdr));
-      tmp +=
-          vec_dot_q_cuda(&w[kbx + (size_t)row * blocks_per_row], &x[kby], kqs);
+  for (int route = task_id; route < last_route; ++route) {
+    if (shared && !moe_route_shares_expert(votes, route)) {
+      continue;
     }
+    // Each topk slot has its own input row (input_dim1=topk for down proj)
+    const block_q8_1 *x =
+        (const block_q8_1 *)((const char *)all_inputs +
+                             (size_t)route * input_stride_bytes);
+    const float tw = topk_weights_ptr[route];
+    float *out = all_outputs + (size_t)(route / topk) * n;
 
-    tmp = warp_reduce_sum(tmp);
+    for (int r = 0; r < ROWS_PER_WARP && row0 + r < n; ++r) {
+      const int row = row0 + r;
+      float tmp = 0.0f;
 
-    if (threadIdx.x == 0) {
-      atomicAdd(&out[row], tmp * tw);
+      for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x;
+           kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi / vdr));
+        tmp += vec_dot_q_cuda(&w[kbx + (size_t)row * blocks_per_row], &x[kby],
+                              kqs);
+      }
+
+      tmp = warp_reduce_sum(tmp);
+
+      if (threadIdx.x == 0) {
+        atomicAdd(&out[row], tmp * tw);
+      }
     }
   }
 }

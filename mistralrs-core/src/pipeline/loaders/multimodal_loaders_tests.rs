@@ -435,6 +435,7 @@ fn auto_loader_reports_encoder_cache_capability() {
         ("Gemma4ForConditionalGeneration", true),
         ("MuseGlimmerForConditionalGeneration", true),
         ("DiffusionGemmaForBlockDiffusion", false),
+        ("Inkling2LoopForConditionalGeneration", true),
     ] {
         let config = format!(r#"{{"architectures":["{architecture}"]}}"#);
         assert_eq!(
@@ -1106,6 +1107,13 @@ fn direct_gguf_adjacent_rope_overrides_multimodal_defaults() {
             )
             .unwrap());
     }
+}
+
+#[test]
+fn inkling2_enables_paged_attention_and_prefix_caching() {
+    let loader = Inkling2Loader;
+    assert!(loader.supports_paged_attention(""));
+    assert!(loader.supports_prefix_cacher(""));
 }
 
 #[test]

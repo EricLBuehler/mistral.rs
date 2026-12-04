@@ -36,8 +36,8 @@ pub(crate) use config::with_attention_features;
 #[cfg(feature = "metal")]
 pub(crate) use config::AttentionFeaturesConfig;
 pub use config::{
-    HybridPagedKvCacheConfig, KvCacheLayout, KvCacheTopology, ModelConfigLike, ModelConfigMetadata,
-    PrefixPrefillAttentionFeatures,
+    CustomAttentionShape, HybridPagedKvCacheConfig, KvCacheLayout, KvCacheTopology,
+    ModelConfigLike, ModelConfigMetadata, PrefixPrefillAttentionFeatures,
 };
 pub use kv_cache_manager::KVCacheManager;
 pub use layers::PagedAttention;

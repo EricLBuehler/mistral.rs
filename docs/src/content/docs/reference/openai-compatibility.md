@@ -60,13 +60,13 @@ See [tool calling](/guides/agents/tool-calling-basics/), [structured output](/gu
 | `truncate_sequence` | Truncate an oversized prompt instead of rejecting it. |
 | `adapter` | Loaded LoRA alias or `{"generation":"..."}`; omitted/null selects the base model. |
 
-`reasoning_effort` takes `off`, `low`, `medium`, `high`, or `xhigh`, in any case, and `none` means `off`. Any value except `off` turns thinking on. `enable_thinking` is a plain on/off switch.
+`reasoning_effort` takes `off`, `low`, `medium`, `high`, or `xhigh`, in any case, and `none` means `off`. Inkling 2 models also take `minimal`. Any value except `off` turns thinking on. `enable_thinking` is a plain on/off switch.
 
 - With neither set, thinking is on for text replies and off for spoken replies.
 - Setting both to values that disagree, such as `"high"` with `enable_thinking: false`, is rejected.
 - The model's chat template decides what each level does. Effort doesn't change sampling settings.
 
-Set `reasoning_max_tokens` to cap thinking during generation. When the budget is exhausted, the engine generates the format's closing marker and continues with the answer. A budget of `0` closes reasoning immediately. Thinking and closing-marker tokens count toward `max_tokens`, so leave enough room for the answer. Omitting the budget leaves reasoning uncapped. A positive budget with thinking disabled is rejected, as is a budget for a model without a supported reasoning format.
+Set `reasoning_max_tokens` to cap thinking during generation. When the budget is exhausted, the engine generates the format's closing marker and continues with the answer. A budget of `0` closes reasoning immediately, except on Inkling 2, which does not call tools without a thinking message: there `0` selects the `none` effort and leaves its short reasoning uncapped. Thinking and closing-marker tokens count toward `max_tokens`, so leave enough room for the answer. Omitting the budget leaves reasoning uncapped. A positive budget with thinking disabled is rejected, as is a budget for a model without a supported reasoning format.
 
 The reasoning budget is shared across automatic tool-call rounds in the request. Block-diffusion models do not support reasoning budgets and reject the field.
 
@@ -135,7 +135,7 @@ For thinking and truncation, Responses uses the standard OpenAI fields instead o
 
 | Chat Completions field | Responses field |
 | --- | --- |
-| `reasoning_effort`, `enable_thinking` | `reasoning.effort`: `off`, `low`, `medium`, `high`, or `xhigh` (`none` means `off`). Omit it to leave thinking on without choosing a level. |
+| `reasoning_effort`, `enable_thinking` | `reasoning.effort`: `off`, `low`, `medium`, `high`, or `xhigh` (`none` means `off`), plus `minimal` for Inkling 2 models. Omit it to leave thinking on without choosing a level. |
 | `truncate_sequence` | `truncation` |
 
 The Chat Completions names are ignored here. `reasoning.summary` is accepted but has no effect.

@@ -107,7 +107,7 @@ impl QuantMethod for DynamicLoraLinear {
         let Some(execution) = current_lora_execution(self.runtime_id) else {
             return Ok(output);
         };
-        if !execution.site_is_active(&self.site)? {
+        if !execution.site_is_routed(&self.site)? {
             return Ok(output);
         }
         add_delta(&execution, &self.site, input, output)
@@ -115,7 +115,7 @@ impl QuantMethod for DynamicLoraLinear {
 
     fn embedding_forward(&self, ids: &Tensor, out: crate::EmbeddingOutput) -> Result<Tensor> {
         if let Some(execution) = current_lora_execution(self.runtime_id) {
-            if execution.site_is_active(&self.site)? {
+            if execution.site_is_routed(&self.site)? {
                 candle_core::bail!("dynamic LoRA does not support embedding linears");
             }
         }
@@ -124,7 +124,7 @@ impl QuantMethod for DynamicLoraLinear {
 
     fn gather_forward_raw(&self, input: &Tensor, indices: &Tensor) -> Result<Tensor> {
         if let Some(execution) = current_lora_execution(self.runtime_id) {
-            if execution.site_is_active(&self.site)? {
+            if execution.site_is_routed(&self.site)? {
                 candle_core::bail!("dynamic LoRA does not support gather-forward linears");
             }
         }

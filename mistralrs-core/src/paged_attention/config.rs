@@ -218,11 +218,31 @@ pub trait ModelConfigLike {
     ) -> Option<PrefixPrefillAttentionFeatures> {
         None
     }
+    /// `(prefill, decode)` names for a layer that reads the paged cache with its own kernels.
+    fn custom_attention_paths(&self, _layer_idx: usize) -> Option<(&'static str, &'static str)> {
+        None
+    }
+    /// Peak prefill attention bytes for a layer that reads the paged cache with its own kernels.
+    fn custom_attention_workspace_bytes(
+        &self,
+        _layer_idx: usize,
+        _shape: CustomAttentionShape,
+    ) -> Option<usize> {
+        None
+    }
     /// Most keys any prompt query attends through the dense prefix path; longer contexts take a
     /// sparse path that needs no prefix workspace.
     fn prefix_prefill_kv_len_cap(&self) -> Option<usize> {
         None
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustomAttentionShape {
+    pub batch: usize,
+    pub query_len: usize,
+    pub kv_len: usize,
+    pub dtype_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -372,6 +392,16 @@ where
 
     fn prefix_prefill_kv_len_cap(&self) -> Option<usize> {
         self.base.prefix_prefill_kv_len_cap()
+    }
+    fn custom_attention_paths(&self, layer_idx: usize) -> Option<(&'static str, &'static str)> {
+        self.base.custom_attention_paths(layer_idx)
+    }
+    fn custom_attention_workspace_bytes(
+        &self,
+        layer_idx: usize,
+        shape: CustomAttentionShape,
+    ) -> Option<usize> {
+        self.base.custom_attention_workspace_bytes(layer_idx, shape)
     }
 }
 

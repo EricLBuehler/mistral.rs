@@ -22,9 +22,9 @@ use crate::pipeline::cuda_graph::{
     install_hybrid_graph_state_indices, prepare_cuda_capture_memory, record_cuda_graph_dispatch,
     target_cuda_graph_cache_capacity, CudaDecodeGraphCaptureCtx, CudaDecodeGraphKey,
     CudaDecodeGraphLaunch, CudaDecodeGraphReplay, CudaDecodeGraphReplayInput, CudaDecodeGraphState,
-    CudaGraphCaptureMemory, CudaGraphComponent, CudaGraphDecodeStep, CudaGraphDecodeStepInputs,
-    CudaGraphDispatchMode, CudaGraphDispatchReason, CudaGraphEvent, CudaGraphEventGuard,
-    CudaGraphPrecaptureInputs,
+    CudaGraphAdapterFlavor, CudaGraphCaptureMemory, CudaGraphComponent, CudaGraphDecodeStep,
+    CudaGraphDecodeStepInputs, CudaGraphDispatchMode, CudaGraphDispatchReason, CudaGraphEvent,
+    CudaGraphEventGuard, CudaGraphLoraBinding, CudaGraphPrecaptureInputs,
 };
 use crate::pipeline::sampling::{sample_and_add_toks, sample_and_add_toks_batched};
 use crate::pipeline::text_models_inputs_processor::{
@@ -252,6 +252,7 @@ struct CudaDecodeGraphForwardInput<'a, A> {
     flash_meta: &'a FlashParams,
     args: &'a A,
     recurrent_batch_kind: RecurrentBatchKind,
+    lora_execution: Option<&'a Arc<mistralrs_quant::LoraExecution>>,
 }
 #[cfg(any(feature = "cuda", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -491,6 +492,15 @@ impl<M: CausalModel + ?Sized> MetadataMixin for CausalPipeline<M> {
             0
         }
     }
+    fn retire_stale_adapter_cuda_graphs(&self) {
+        #[cfg(feature = "cuda")]
+        if let Some(runtime) = self.dynamic_lora.as_deref() {
+            self.cuda_decode_graph
+                .lock()
+                .expect("CUDA graph mutex poisoned")
+                .observe_adapter_epoch(runtime.resident_epoch());
+        }
+    }
     fn precapture_cuda_decode_graphs(&self, ctx: &DecodeGraphPrecaptureCtx) {
         #[cfg(feature = "cuda")]
         {
@@ -660,6 +670,7 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
             flash_meta,
             args,
             recurrent_batch_kind,
+            lora_execution,
         } = input;
         if !cuda_decode_graphs_enabled() {
             record_cuda_graph_dispatch(
@@ -784,6 +795,27 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
             );
             return Ok(None);
         }
+        let adapters = match lora_execution {
+            Some(execution) => CudaGraphAdapterFlavor::Lora {
+                epoch: execution.resident().epoch(),
+            },
+            None => CudaGraphAdapterFlavor::Base,
+        };
+        match (adapters, self.dynamic_lora.as_deref()) {
+            (CudaGraphAdapterFlavor::Lora { epoch }, _) => state.observe_adapter_epoch(epoch),
+            (CudaGraphAdapterFlavor::Base, Some(runtime)) => {
+                state.observe_adapter_epoch(runtime.resident_epoch())
+            }
+            (CudaGraphAdapterFlavor::Base, None) => {}
+        }
+        if adapters != CudaGraphAdapterFlavor::Base && state.lora_capture_blocked() {
+            record_cuda_graph_dispatch(
+                CudaGraphComponent::Target,
+                CudaGraphDispatchMode::Eager,
+                CudaGraphDispatchReason::AdapterCaptureFailed,
+            );
+            return Ok(None);
+        }
         let hybrid_slots = if self.model.cache().is_hybrid() {
             let slots = hybrid_graph_slots(&mut self.model.cache().hybrid())?;
             if let Some(slots) = &slots {
@@ -803,6 +835,7 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
                 metadata,
                 state_indices: hybrid_slots.as_ref().map(|slots| slots.real.as_slice()),
                 pad_slot: graph_pad_slot,
+                lora_slots: lora_execution.map(|execution| execution.row_slots()),
             },
             bucket,
         )?
@@ -819,7 +852,8 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
             &step.metadata,
             cache_config.block_size,
             recurrent_batch_kind,
-        )?;
+        )?
+        .with_adapters(adapters);
         if let Some(replay) = state.replay(&key, &step, CudaDecodeGraphReplayInput::Host)? {
             if let Some(spec_state) = replay.spec_state.as_deref() {
                 if let Err(err) = self.model.install_speculative_graph_state(spec_state) {
@@ -876,9 +910,31 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
         record_cuda_graph_dispatch(
             CudaGraphComponent::Target,
             CudaGraphDispatchMode::Eager,
-            CudaGraphDispatchReason::CachePopulation,
+            adapters.population_reason(),
         );
         Ok(Some(replay))
+    }
+
+    // The binding's execution reads row slots only from buffers a replay restages.
+    fn cuda_graph_lora_binding(
+        &self,
+        key: &CudaDecodeGraphKey,
+        step: &CudaGraphDecodeStep,
+    ) -> candle_core::Result<Option<CudaGraphLoraBinding>> {
+        let (Some(row_slots), Some(runtime)) = (&step.lora_slots, self.dynamic_lora.as_deref())
+        else {
+            return Ok(None);
+        };
+        let binding = CudaGraphLoraBinding::new(&runtime.site_devices(), row_slots, |buffers| {
+            runtime.graph_execution(row_slots, buffers)
+        })?;
+        let captured = CudaGraphAdapterFlavor::Lora {
+            epoch: binding.execution().resident().epoch(),
+        };
+        if key.adapters() != captured {
+            candle_core::bail!("resident LoRA adapters changed before the CUDA graph capture");
+        }
+        Ok(Some(binding))
     }
 
     fn precapture_cuda_decode_graphs_impl(
@@ -973,9 +1029,15 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
                     .count(),
             )
         });
+        // Adapter steps capture their own graph per width and batch bucket on first use.
+        let lora_batch_shapes = if self.dynamic_lora.is_some() {
+            startup_shapes
+        } else {
+            0
+        };
         state.ensure_capacity(target_cuda_graph_cache_capacity(
             startup_shapes,
-            runtime_batch_shapes,
+            runtime_batch_shapes + lora_batch_shapes,
         ));
         let mut plans = Vec::with_capacity(widths.len());
         for (q_len, max_bucket) in widths {
@@ -1146,6 +1208,8 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
         let mut warm_live_spec_state = None;
         let mut graph_spec_state = None;
         let capture_attempt: candle_core::Result<_> = (|| {
+            let lora = self.cuda_graph_lora_binding(&key, step)?;
+            let lora_execution = lora.as_ref().map(|lora| lora.execution().clone());
             let state_index_buffers = match &step.state_indices {
                 Some(host) => Some(install_hybrid_graph_state_indices(
                     &mut self.model.cache().hybrid(),
@@ -1162,7 +1226,10 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
             )
             .with_recurrent_batch_kind(recurrent_batch_kind)
             .with_recurrent_metadata(self.recurrent_metadata(recurrent_batch_kind));
-            let warmup_logits = self.model.forward_text(&step.input_ids, &mut ctx)?;
+            let warmup_logits =
+                mistralrs_quant::with_lora_execution(lora_execution.clone(), || {
+                    self.model.forward_text(&step.input_ids, &mut ctx)
+                })?;
             warm_spec_state = speculative
                 .then(|| self.model.take_speculative_graph_state())
                 .flatten();
@@ -1202,6 +1269,7 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
                     activation_dtype: self.metadata.activation_dtype,
                     warmup_logits: &warmup_logits,
                     state_indices: state_index_buffers,
+                    lora,
                     real_batch: step.real_batch,
                 },
                 |graph_input_ids, graph_metadata| {
@@ -1214,7 +1282,9 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
                     )
                     .with_recurrent_batch_kind(recurrent_batch_kind)
                     .with_recurrent_metadata(self.recurrent_metadata(recurrent_batch_kind));
-                    let logits = self.model.forward_text(graph_input_ids, &mut ctx)?;
+                    let logits = mistralrs_quant::with_lora_execution(lora_execution, || {
+                        self.model.forward_text(graph_input_ids, &mut ctx)
+                    })?;
                     if let Some(expected) = warm_spec_metadata.as_deref() {
                         let captured =
                             self.model.take_speculative_graph_state().ok_or_else(|| {
@@ -1347,6 +1417,35 @@ impl<M: CausalModel + ?Sized> CausalPipeline<M> {
             }
         }
         eager_retry_allowed
+    }
+
+    fn absorb_invalidated_cuda_capture(&self, err: &candle_core::Error) -> bool {
+        let absorbed = self
+            .cuda_decode_graph
+            .lock()
+            .expect("CUDA graph mutex poisoned")
+            .absorb_invalidated_capture(err);
+        if absorbed {
+            tracing::info!(
+                "CUDA graph capture was invalidated by another thread, running this step eagerly."
+            );
+        }
+        absorbed
+    }
+
+    // A failed LoRA capture keeps adapter steps eager but leaves the base graphs in service.
+    fn retire_lora_cuda_decode_graphs(&self, err: &candle_core::Error) -> bool {
+        let mut state = self
+            .cuda_decode_graph
+            .lock()
+            .expect("CUDA graph mutex poisoned");
+        if state.disabled() {
+            drop(state);
+            return self.disable_cuda_decode_graph(err);
+        }
+        tracing::warn!("LoRA CUDA decode graphs disabled after capture error: {err:?}");
+        state.block_lora_capture();
+        state.take_eager_retry_allowed()
     }
 }
 
@@ -1521,7 +1620,7 @@ impl<M: CausalModel + ?Sized> Pipeline for CausalPipeline<M> {
         #[cfg(feature = "cuda")]
         let mut cuda_graph_eager_fallback = None;
         #[cfg(feature = "cuda")]
-        if lora_execution.is_none() && !return_raw_logits && M::cuda_graph_step_eligible(&args) {
+        if !return_raw_logits && M::cuda_graph_step_eligible(&args) {
             match self.try_cuda_decode_graph_forward(CudaDecodeGraphForwardInput {
                 input_ids: &input_ids,
                 seqlen_offsets: &seqlen_offsets,
@@ -1531,6 +1630,7 @@ impl<M: CausalModel + ?Sized> Pipeline for CausalPipeline<M> {
                 flash_meta: &flash_meta,
                 args: &args,
                 recurrent_batch_kind,
+                lora_execution: lora_execution.as_ref(),
             }) {
                 Ok(Some(replay)) => {
                     return Ok(ForwardStepResult::cuda_decode(
@@ -1542,7 +1642,14 @@ impl<M: CausalModel + ?Sized> Pipeline for CausalPipeline<M> {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    if !self.disable_cuda_decode_graph(&err) {
+                    let eager_retry_allowed = if self.absorb_invalidated_cuda_capture(&err) {
+                        true
+                    } else if lora_execution.is_some() {
+                        self.retire_lora_cuda_decode_graphs(&err)
+                    } else {
+                        self.disable_cuda_decode_graph(&err)
+                    };
+                    if !eager_retry_allowed {
                         return Err(err);
                     }
                     cuda_graph_eager_fallback = Some(CudaGraphEventGuard::new(
@@ -1644,9 +1751,6 @@ impl<M: CausalModel + ?Sized> Pipeline for CausalPipeline<M> {
         config: crate::speculative::SpeculativeConfig,
         runtime: crate::speculative::MtpRuntimeConfig,
     ) -> candle_core::Result<()> {
-        if self.dynamic_lora.is_some() {
-            candle_core::bail!("dynamic LoRA does not support speculative decoding");
-        }
         if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
             && self.get_metadata().cache_engine.is_none()
         {
@@ -1684,7 +1788,9 @@ impl<M: CausalModel + ?Sized> Pipeline for CausalPipeline<M> {
         chunk: &crate::pipeline::SpeculativePromptChunk,
         metadata: &crate::pipeline::text_models_inputs_processor::PagedAttentionMeta,
     ) -> candle_core::Result<()> {
-        M::speculative_prompt_chunk(self, seqs, chunk, metadata)
+        mistralrs_quant::without_lora_execution(|| {
+            M::speculative_prompt_chunk(self, seqs, chunk, metadata)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

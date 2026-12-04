@@ -1,12 +1,12 @@
 use std::{
     cell::RefCell,
-    collections::{hash_map::Entry, BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
-
-#[cfg(feature = "cuda")]
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use candle_core::{Device, DeviceLocation, Result, Tensor};
 
@@ -16,24 +16,36 @@ use super::{
 
 pub type LoraSlotId = u32;
 
+/// Row slot of a token that runs the base model only.
+pub const LORA_BASE_SLOT: LoraSlotId = u32::MAX;
+
+const LORA_ROW_SLOT_BUFFER_CAPACITY: usize = 32;
+
+static NEXT_LORA_EPOCH: AtomicU64 = AtomicU64::new(1);
+#[cfg(feature = "cuda")]
+static NEXT_LORA_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum LoraRowRemap {
     Range { start: usize, end: usize },
     Repeat { row: usize, rows: usize },
 }
 
-#[cfg(feature = "cuda")]
-#[derive(Debug)]
-pub(super) struct PreparedExpertAdapters {
-    pub slots: Vec<(LoraSlotId, Arc<LoraExpertWeights>)>,
-    pub token_slots: Vec<u32>,
+fn next_lora_epoch() -> u64 {
+    NEXT_LORA_EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
-#[cfg(feature = "cuda")]
-static NEXT_LORA_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
+struct SharedRowSlots {
+    host: Arc<[LoraSlotId]>,
+    device: Tensor,
+}
 
-#[derive(Default)]
 pub struct LoraExecutionArena {
+    slot_capacity: Option<usize>,
+    resident: Mutex<Arc<LoraResidentSet>>,
+    epoch: AtomicU64,
+    row_slots: Mutex<HashMap<(DeviceLocation, usize), SharedRowSlots>>,
+    row_slot_uploads: AtomicU64,
     #[cfg(feature = "cuda")]
     expert_cuda: Mutex<super::expert_cuda::ExpertCudaCache>,
 }
@@ -43,7 +55,7 @@ pub struct LoraExecutionArenaStats {
     pub cached_routing_resources: usize,
     pub cached_weight_tables: usize,
     pub weight_table_uploads: usize,
-    pub token_slot_uploads: usize,
+    pub row_slot_uploads: usize,
     pub metadata_builds: usize,
 }
 
@@ -53,9 +65,147 @@ impl std::fmt::Debug for LoraExecutionArena {
     }
 }
 
+impl Default for LoraExecutionArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+type SlotUpdate<'a> =
+    dyn FnOnce(Option<&Arc<LoraAdapterWeights>>) -> Result<Option<Arc<LoraAdapterWeights>>> + 'a;
+
 impl LoraExecutionArena {
+    /// An arena whose slot tables grow with the highest installed slot.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(None)
+    }
+
+    /// An arena whose slot tables always span `slot_capacity` adapters.
+    pub fn with_slot_capacity(slot_capacity: usize) -> Self {
+        Self::with_capacity(Some(slot_capacity))
+    }
+
+    fn with_capacity(slot_capacity: Option<usize>) -> Self {
+        let resident = LoraResidentSet::new(Vec::new(), slot_capacity);
+        Self {
+            slot_capacity,
+            epoch: AtomicU64::new(resident.epoch),
+            resident: Mutex::new(Arc::new(resident)),
+            row_slots: Mutex::new(HashMap::new()),
+            row_slot_uploads: AtomicU64::new(0),
+            #[cfg(feature = "cuda")]
+            expert_cuda: Mutex::default(),
+        }
+    }
+
+    pub fn resident(&self) -> Arc<LoraResidentSet> {
+        self.resident
+            .lock()
+            .expect("LoRA resident set poisoned")
+            .clone()
+    }
+
+    /// Changes whenever an adapter becomes resident or is released.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn replace_slot(&self, slot: LoraSlotId, update: Box<SlotUpdate<'_>>) -> Result<()> {
+        let index = slot as usize;
+        if let Some(capacity) = self.slot_capacity {
+            if index >= capacity {
+                candle_core::bail!(
+                    "LoRA slot {slot} exceeds the resident capacity of {capacity} adapters"
+                );
+            }
+        }
+        let mut resident = self.resident.lock().expect("LoRA resident set poisoned");
+        let mut slots = resident.slots.clone();
+        let adapter = update(slots.get(index).and_then(Option::as_ref))?;
+        if slots.len() <= index {
+            slots.resize(index + 1, None);
+        }
+        slots[index] = adapter;
+        while slots.last().is_some_and(Option::is_none) {
+            slots.pop();
+        }
+        let next = LoraResidentSet::new(slots, self.slot_capacity);
+        self.epoch.store(next.epoch, Ordering::Release);
+        *resident = Arc::new(next);
+        Ok(())
+    }
+
+    /// Makes `weights` resident in `slot`, replacing an adapter that is being released.
+    pub fn install_adapter(
+        &self,
+        slot: LoraSlotId,
+        weights: Arc<LoraAdapterWeights>,
+    ) -> Result<()> {
+        self.replace_slot(slot, Box::new(|_| Ok(Some(weights))))
+    }
+
+    /// Frees `slot` if `weights` still occupies it.
+    pub fn release_adapter(&self, slot: LoraSlotId, weights: &Arc<LoraAdapterWeights>) {
+        if self
+            .resident()
+            .adapter(slot)
+            .is_some_and(|installed| Arc::ptr_eq(installed, weights))
+        {
+            self.replace_slot(
+                slot,
+                Box::new(|installed| {
+                    Ok(installed
+                        .filter(|installed| !Arc::ptr_eq(installed, weights))
+                        .cloned())
+                }),
+            )
+            .expect("resident LoRA slot is within capacity");
+        }
+    }
+
+    fn assemble_slot(
+        &self,
+        runtime_id: LoraRuntimeId,
+        slot: LoraSlotId,
+        update: impl FnOnce(&mut LoraAdapterWeights) -> Result<()>,
+    ) -> Result<()> {
+        self.replace_slot(
+            slot,
+            Box::new(|installed| {
+                let mut adapter = match installed {
+                    Some(installed) if installed.assembled => installed.as_ref().clone(),
+                    Some(_) => {
+                        candle_core::bail!("LoRA adapter weights were already installed for slot")
+                    }
+                    None => LoraAdapterWeights::assembled(runtime_id),
+                };
+                update(&mut adapter)?;
+                Ok(Some(Arc::new(adapter)))
+            }),
+        )
+    }
+
+    fn shared_row_slots(&self, host: &Arc<[LoraSlotId]>, device: &Device) -> Result<Tensor> {
+        let key = (device.location(), host.len());
+        let mut buffers = self.row_slots.lock().expect("LoRA row slot cache poisoned");
+        if let Some(buffer) = buffers.get(&key) {
+            if buffer.host == *host {
+                return Ok(buffer.device.clone());
+            }
+        }
+        if buffers.len() >= LORA_ROW_SLOT_BUFFER_CAPACITY && !buffers.contains_key(&key) {
+            buffers.clear();
+        }
+        let tensor = Tensor::from_slice(host, host.len(), device)?;
+        self.row_slot_uploads.fetch_add(1, Ordering::Relaxed);
+        buffers.insert(
+            key,
+            SharedRowSlots {
+                host: host.clone(),
+                device: tensor.clone(),
+            },
+        );
+        Ok(tensor)
     }
 
     #[cfg(feature = "cuda")]
@@ -68,16 +218,18 @@ impl LoraExecutionArena {
 
     #[cfg(feature = "cuda")]
     pub fn cuda_stats(&self) -> LoraExecutionArenaStats {
-        let cache = self
+        let (routing, metadata) = self
             .expert_cuda
             .lock()
-            .expect("expert LoRA CUDA arena poisoned");
-        let (routing, weights, uploads, slots, metadata) = cache.stats();
+            .expect("expert LoRA CUDA arena poisoned")
+            .stats();
+        let (tables, uploads) = self.resident().cuda_tables().stats();
         LoraExecutionArenaStats {
             cached_routing_resources: routing,
-            cached_weight_tables: weights,
+            cached_weight_tables: tables,
             weight_table_uploads: uploads,
-            token_slot_uploads: slots,
+            row_slot_uploads: usize::try_from(self.row_slot_uploads.load(Ordering::Relaxed))
+                .unwrap_or(usize::MAX),
             metadata_builds: metadata,
         }
     }
@@ -129,11 +281,12 @@ impl LoraWeights {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LoraAdapterWeights {
     runtime_id: LoraRuntimeId,
     weights: HashMap<u32, Arc<LoraWeights>>,
     expert_weights: HashMap<u32, Arc<LoraExpertWeights>>,
+    assembled: bool,
 }
 
 impl LoraAdapterWeights {
@@ -164,33 +317,136 @@ impl LoraAdapterWeights {
             runtime_id,
             weights: by_site,
             expert_weights: experts_by_site,
+            assembled: false,
         })
     }
 
-    fn weights(&self, site_id: u32) -> Option<&Arc<LoraWeights>> {
+    fn assembled(runtime_id: LoraRuntimeId) -> Self {
+        Self {
+            runtime_id,
+            weights: HashMap::new(),
+            expert_weights: HashMap::new(),
+            assembled: true,
+        }
+    }
+
+    pub(super) fn weights(&self, site_id: u32) -> Option<&Arc<LoraWeights>> {
         self.weights.get(&site_id)
     }
 
-    fn expert_weights(&self, site_id: u32) -> Option<&Arc<LoraExpertWeights>> {
+    pub(super) fn expert_weights(&self, site_id: u32) -> Option<&Arc<LoraExpertWeights>> {
         self.expert_weights.get(&site_id)
     }
 }
 
-#[derive(Debug)]
+/// The adapters resident at one epoch by slot; immutable, so holders keep its table tensors alive.
+pub struct LoraResidentSet {
+    epoch: u64,
+    capacity: usize,
+    slots: Vec<Option<Arc<LoraAdapterWeights>>>,
+    linear_sites: HashSet<u32>,
+    expert_sites: HashSet<u32>,
+    #[cfg(feature = "cuda")]
+    cuda_tables: super::slot_table::ResidentCudaTables,
+}
+
+impl std::fmt::Debug for LoraResidentSet {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LoraResidentSet")
+            .field("epoch", &self.epoch)
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LoraResidentSet {
+    fn new(slots: Vec<Option<Arc<LoraAdapterWeights>>>, slot_capacity: Option<usize>) -> Self {
+        let linear_sites = slots
+            .iter()
+            .flatten()
+            .flat_map(|adapter| adapter.weights.keys().copied())
+            .collect();
+        let expert_sites = slots
+            .iter()
+            .flatten()
+            .flat_map(|adapter| adapter.expert_weights.keys().copied())
+            .collect();
+        Self {
+            epoch: next_lora_epoch(),
+            capacity: slot_capacity.unwrap_or(slots.len()).max(1),
+            slots,
+            linear_sites,
+            expert_sites,
+            #[cfg(feature = "cuda")]
+            cuda_tables: Default::default(),
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Entries in every slot table built from this set.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn adapter(&self, slot: LoraSlotId) -> Option<&Arc<LoraAdapterWeights>> {
+        self.slots.get(slot as usize)?.as_ref()
+    }
+
+    pub(super) fn weights(&self, site_id: u32, slot: LoraSlotId) -> Option<&Arc<LoraWeights>> {
+        self.adapter(slot)?.weights(site_id)
+    }
+
+    pub(super) fn expert_weights(
+        &self,
+        site_id: u32,
+        slot: LoraSlotId,
+    ) -> Option<&Arc<LoraExpertWeights>> {
+        self.adapter(slot)?.expert_weights(site_id)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn cuda_tables(&self) -> &super::slot_table::ResidentCudaTables {
+        &self.cuda_tables
+    }
+}
+
 pub struct LoraExecution {
     #[cfg(feature = "cuda")]
     execution_id: u64,
     runtime_id: LoraRuntimeId,
-    row_slots: Arc<[Option<LoraSlotId>]>,
-    rows_by_slot: BTreeMap<LoraSlotId, Arc<[usize]>>,
-    adapters: HashMap<LoraSlotId, Arc<LoraAdapterWeights>>,
-    weights: HashMap<(u32, LoraSlotId), Arc<LoraWeights>>,
-    expert_weights: HashMap<(u32, LoraSlotId), Arc<LoraExpertWeights>>,
+    row_slots: Arc<[LoraSlotId]>,
+    resident: Arc<LoraResidentSet>,
+    rows_by_slot: OnceLock<BTreeMap<LoraSlotId, Arc<[usize]>>>,
     row_indices: Mutex<HashMap<(DeviceLocation, LoraSlotId), Tensor>>,
+    device_row_slots: Mutex<HashMap<DeviceLocation, Tensor>>,
+    staged_row_slots: bool,
     row_remaps: Mutex<HashMap<LoraRowRemap, Arc<LoraExecution>>>,
     #[cfg(feature = "cuda")]
-    prepared_expert_adapters: Mutex<HashMap<u32, Arc<PreparedExpertAdapters>>>,
+    retained: Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
     arena: Arc<LoraExecutionArena>,
+}
+
+impl std::fmt::Debug for LoraExecution {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LoraExecution")
+            .field("runtime_id", &self.runtime_id)
+            .field("row_slots", &self.row_slots)
+            .field("resident", &self.resident)
+            .field("staged_row_slots", &self.staged_row_slots)
+            .finish_non_exhaustive()
+    }
+}
+
+fn sentinel_slots(slots: impl IntoIterator<Item = Option<LoraSlotId>>) -> Arc<[LoraSlotId]> {
+    slots
+        .into_iter()
+        .map(|slot| slot.unwrap_or(LORA_BASE_SLOT))
+        .collect()
 }
 
 impl LoraExecution {
@@ -217,28 +473,28 @@ impl LoraExecution {
         row_slots: Vec<Option<LoraSlotId>>,
         arena: Arc<LoraExecutionArena>,
     ) -> Self {
-        let mut rows_by_slot = BTreeMap::<LoraSlotId, Vec<usize>>::new();
-        for (row, slot) in row_slots.iter().enumerate() {
-            if let Some(slot) = slot {
-                rows_by_slot.entry(*slot).or_default().push(row);
-            }
-        }
+        Self::from_row_slots(runtime_id, sentinel_slots(row_slots), arena)
+    }
+
+    /// `row_slots` holds one resident slot per row, or `LORA_BASE_SLOT`.
+    pub fn from_row_slots(
+        runtime_id: LoraRuntimeId,
+        row_slots: Arc<[LoraSlotId]>,
+        arena: Arc<LoraExecutionArena>,
+    ) -> Self {
         Self {
             #[cfg(feature = "cuda")]
             execution_id: NEXT_LORA_EXECUTION_ID.fetch_add(1, Ordering::Relaxed),
             runtime_id,
-            row_slots: row_slots.into(),
-            rows_by_slot: rows_by_slot
-                .into_iter()
-                .map(|(slot, rows)| (slot, rows.into()))
-                .collect(),
-            adapters: HashMap::new(),
-            weights: HashMap::new(),
-            expert_weights: HashMap::new(),
+            row_slots,
+            resident: arena.resident(),
+            rows_by_slot: OnceLock::new(),
             row_indices: Mutex::new(HashMap::new()),
+            device_row_slots: Mutex::new(HashMap::new()),
+            staged_row_slots: false,
             row_remaps: Mutex::new(HashMap::new()),
             #[cfg(feature = "cuda")]
-            prepared_expert_adapters: Mutex::new(HashMap::new()),
+            retained: Mutex::new(Vec::new()),
             arena,
         }
     }
@@ -248,11 +504,12 @@ impl LoraExecution {
         sequence_slots: &[Option<LoraSlotId>],
         sequence_length: usize,
     ) -> Self {
-        let row_slots = sequence_slots
-            .iter()
-            .flat_map(|slot| std::iter::repeat_n(*slot, sequence_length))
-            .collect();
-        Self::new(runtime_id, row_slots)
+        Self::from_sequence_slots_with_arena(
+            runtime_id,
+            sequence_slots,
+            sequence_length,
+            Arc::new(LoraExecutionArena::new()),
+        )
     }
 
     pub fn from_sequence_slots_with_arena(
@@ -263,9 +520,8 @@ impl LoraExecution {
     ) -> Self {
         let row_slots = sequence_slots
             .iter()
-            .flat_map(|slot| std::iter::repeat_n(*slot, sequence_length))
-            .collect();
-        Self::new_with_arena(runtime_id, row_slots, arena)
+            .flat_map(|slot| std::iter::repeat_n(*slot, sequence_length));
+        Self::from_row_slots(runtime_id, sentinel_slots(row_slots), arena)
     }
 
     pub fn from_ragged_sequence_slots_with_arena(
@@ -278,9 +534,18 @@ impl LoraExecution {
         let row_slots = sequence_slots
             .iter()
             .zip(sequence_lengths)
-            .flat_map(|(slot, &length)| std::iter::repeat_n(*slot, length))
-            .collect();
-        Self::new_with_arena(runtime_id, row_slots, arena)
+            .flat_map(|(slot, &length)| std::iter::repeat_n(*slot, length));
+        Self::from_row_slots(runtime_id, sentinel_slots(row_slots), arena)
+    }
+
+    /// Reads row slots only from `buffers`, which the caller rewrites before each graph replay.
+    pub fn with_staged_row_slots(
+        mut self,
+        buffers: impl IntoIterator<Item = (DeviceLocation, Tensor)>,
+    ) -> Self {
+        self.device_row_slots = Mutex::new(buffers.into_iter().collect());
+        self.staged_row_slots = true;
+        self
     }
 
     pub fn runtime_id(&self) -> LoraRuntimeId {
@@ -296,11 +561,52 @@ impl LoraExecution {
         &self.arena
     }
 
-    pub fn row_slots(&self) -> &[Option<LoraSlotId>] {
+    pub fn resident(&self) -> &Arc<LoraResidentSet> {
+        &self.resident
+    }
+
+    pub fn row_slots(&self) -> &[LoraSlotId] {
         &self.row_slots
     }
 
+    pub fn has_adapter_rows(&self) -> bool {
+        self.row_slots.iter().any(|slot| *slot != LORA_BASE_SLOT)
+    }
+
+    // A repeated staged row is a device copy, redone on every scope entry so a capture records it.
+    fn restage_repeated_row(&self, source: &Self, row: usize) -> Result<()> {
+        let source = source
+            .device_row_slots
+            .lock()
+            .expect("LoRA row slot buffers poisoned");
+        let mut repeated = self
+            .device_row_slots
+            .lock()
+            .expect("LoRA row slot buffers poisoned");
+        let rows = self.row_slots.len();
+        for (location, buffer) in source.iter() {
+            let slots = buffer.narrow(0, row, 1)?.broadcast_as(rows)?.contiguous()?;
+            match repeated.get(location) {
+                Some(target) => target.slice_set(&slots, 0, 0)?,
+                None => {
+                    repeated.insert(*location, slots);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn remap_rows(&self, remap: LoraRowRemap) -> Result<Arc<Self>> {
+        let execution = self.cached_remap(remap)?;
+        if let (true, LoraRowRemap::Repeat { row, rows }) = (self.staged_row_slots, remap) {
+            if rows != 0 {
+                execution.restage_repeated_row(self, row)?;
+            }
+        }
+        Ok(execution)
+    }
+
+    fn cached_remap(&self, remap: LoraRowRemap) -> Result<Arc<Self>> {
         if let Some(execution) = self
             .row_remaps
             .lock()
@@ -309,7 +615,7 @@ impl LoraExecution {
         {
             return Ok(execution.clone());
         }
-        let row_slots = match remap {
+        let row_slots: Arc<[LoraSlotId]> = match remap {
             LoraRowRemap::Range { start, end } => {
                 if start > end {
                     candle_core::bail!("LoRA route row range is reversed");
@@ -322,7 +628,7 @@ impl LoraExecution {
                             self.row_slots.len()
                         ))
                     })?
-                    .to_vec()
+                    .into()
             }
             LoraRowRemap::Repeat { row, rows } => {
                 let slot = self.row_slots.get(row).copied().ok_or_else(|| {
@@ -331,13 +637,23 @@ impl LoraExecution {
                         self.row_slots.len()
                     ))
                 })?;
-                vec![slot; rows]
+                vec![slot; rows].into()
             }
         };
-        let mut execution = Self::new_with_arena(self.runtime_id, row_slots, self.arena.clone());
-        execution.adapters = self.adapters.clone();
-        execution.weights = self.weights.clone();
-        execution.expert_weights = self.expert_weights.clone();
+        let mut execution = Self::from_row_slots(self.runtime_id, row_slots, self.arena.clone());
+        execution.resident = self.resident.clone();
+        execution.staged_row_slots = self.staged_row_slots;
+        if let (true, LoraRowRemap::Range { start, end }) = (self.staged_row_slots, remap) {
+            let staged = self
+                .device_row_slots
+                .lock()
+                .expect("LoRA row slot buffers poisoned");
+            let narrowed = staged
+                .iter()
+                .map(|(location, buffer)| Ok((*location, buffer.narrow(0, start, end - start)?)))
+                .collect::<Result<_>>()?;
+            execution.device_row_slots = Mutex::new(narrowed);
+        }
         let execution = Arc::new(execution);
         let mut cache = self
             .row_remaps
@@ -347,7 +663,18 @@ impl LoraExecution {
     }
 
     pub(crate) fn rows_by_slot(&self) -> &BTreeMap<LoraSlotId, Arc<[usize]>> {
-        &self.rows_by_slot
+        self.rows_by_slot.get_or_init(|| {
+            let mut rows_by_slot = BTreeMap::<LoraSlotId, Vec<usize>>::new();
+            for (row, slot) in self.row_slots.iter().enumerate() {
+                if *slot != LORA_BASE_SLOT {
+                    rows_by_slot.entry(*slot).or_default().push(row);
+                }
+            }
+            rows_by_slot
+                .into_iter()
+                .map(|(slot, rows)| (slot, rows.into()))
+                .collect()
+        })
     }
 
     #[cfg(feature = "cuda")]
@@ -360,8 +687,17 @@ impl LoraExecution {
             .expect("expert LoRA CUDA arena poisoned")
     }
 
+    /// Keeps device state a captured launch points at alive for as long as this execution.
+    #[cfg(feature = "cuda")]
+    pub(super) fn retain(&self, resource: Arc<dyn std::any::Any + Send + Sync>) {
+        let mut retained = self.retained.lock().expect("LoRA retained set poisoned");
+        if !retained.iter().any(|known| Arc::ptr_eq(known, &resource)) {
+            retained.push(resource);
+        }
+    }
+
     pub(crate) fn row_indices(&self, slot: LoraSlotId, device: &Device) -> Result<Option<Tensor>> {
-        let Some(rows) = self.rows_by_slot.get(&slot) else {
+        let Some(rows) = self.rows_by_slot().get(&slot) else {
             return Ok(None);
         };
         let key = (device.location(), slot);
@@ -372,6 +708,7 @@ impl LoraExecution {
         if let Some(indices) = cache.get(&key) {
             return Ok(Some(indices.clone()));
         }
+        bail_if_capturing(device, "LoRA row indices")?;
         let rows = rows
             .iter()
             .map(|row| u32::try_from(*row).map_err(candle_core::Error::wrap))
@@ -380,6 +717,36 @@ impl LoraExecution {
         let indices = Tensor::from_vec(rows, row_count, device)?;
         cache.insert(key, indices.clone());
         Ok(Some(indices))
+    }
+
+    /// The row slots as a `u32` tensor on `device`.
+    pub fn device_row_slots(&self, device: &Device) -> Result<Tensor> {
+        let mut buffers = self
+            .device_row_slots
+            .lock()
+            .expect("LoRA row slot buffers poisoned");
+        if let Some(buffer) = buffers.get(&device.location()) {
+            return Ok(buffer.clone());
+        }
+        if self.staged_row_slots {
+            candle_core::bail!(
+                "LoRA row slots were not staged on {:?} for {} rows",
+                device.location(),
+                self.row_slots.len()
+            );
+        }
+        bail_if_capturing(device, "LoRA row slots")?;
+        let buffer = self.arena.shared_row_slots(&self.row_slots, device)?;
+        buffers.insert(device.location(), buffer.clone());
+        Ok(buffer)
+    }
+
+    fn refresh_resident(&mut self) {
+        self.resident = self.arena.resident();
+        self.row_remaps
+            .get_mut()
+            .expect("LoRA row remap cache poisoned")
+            .clear();
     }
 
     pub fn insert(
@@ -398,21 +765,20 @@ impl LoraExecution {
         weights: Arc<LoraWeights>,
     ) -> Result<()> {
         let site_id = self.site_id(site)?;
-        if self.adapters.contains_key(&slot) {
-            candle_core::bail!("LoRA adapter weights were already installed for slot");
+        let installed = self.arena.resident();
+        if !installed
+            .weights(site_id, slot)
+            .is_some_and(|installed| Arc::ptr_eq(installed, &weights))
+        {
+            self.arena.assemble_slot(self.runtime_id, slot, |adapter| {
+                if adapter.weights.contains_key(&site_id) {
+                    candle_core::bail!("LoRA weights were already installed for site and slot");
+                }
+                adapter.weights.insert(site_id, weights);
+                Ok(())
+            })?;
         }
-        match self.weights.entry((site_id, slot)) {
-            Entry::Occupied(_) => {
-                candle_core::bail!("LoRA weights were already installed for site and slot")
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(weights);
-            }
-        }
-        self.row_remaps
-            .get_mut()
-            .expect("LoRA row remap cache poisoned")
-            .clear();
+        self.refresh_resident();
         Ok(())
     }
 
@@ -424,33 +790,13 @@ impl LoraExecution {
         if weights.runtime_id != self.runtime_id {
             candle_core::bail!("LoRA adapter weights belong to a different runtime");
         }
-        if self
-            .weights
-            .keys()
-            .any(|(_, installed_slot)| *installed_slot == slot)
-            || self
-                .expert_weights
-                .keys()
-                .any(|(_, installed_slot)| *installed_slot == slot)
-        {
-            candle_core::bail!("LoRA site weights were already installed for slot");
+        match self.arena.resident().adapter(slot) {
+            Some(installed) if Arc::ptr_eq(installed, &weights) => {}
+            Some(_) => candle_core::bail!("LoRA adapter slot was already installed"),
+            None => self.arena.install_adapter(slot, weights)?,
         }
-        match self.adapters.entry(slot) {
-            Entry::Occupied(_) => candle_core::bail!("LoRA adapter slot was already installed"),
-            Entry::Vacant(entry) => {
-                entry.insert(weights);
-                self.row_remaps
-                    .get_mut()
-                    .expect("LoRA row remap cache poisoned")
-                    .clear();
-                #[cfg(feature = "cuda")]
-                self.prepared_expert_adapters
-                    .get_mut()
-                    .expect("expert LoRA prepared cache poisoned")
-                    .clear();
-                Ok(())
-            }
-        }
+        self.refresh_resident();
+        Ok(())
     }
 
     pub fn weights(
@@ -459,10 +805,7 @@ impl LoraExecution {
         slot: LoraSlotId,
     ) -> Result<Option<&Arc<LoraWeights>>> {
         let site_id = self.site_id(site)?;
-        Ok(self
-            .weights
-            .get(&(site_id, slot))
-            .or_else(|| self.adapters.get(&slot)?.weights(site_id)))
+        Ok(self.resident.weights(site_id, slot))
     }
 
     pub fn insert_expert(
@@ -482,26 +825,22 @@ impl LoraExecution {
     ) -> Result<()> {
         let site_id = self.expert_site_id(site)?;
         weights.validate_for_site(site)?;
-        if self.adapters.contains_key(&slot) {
-            candle_core::bail!("LoRA adapter weights were already installed for slot");
+        let installed = self.arena.resident();
+        if !installed
+            .expert_weights(site_id, slot)
+            .is_some_and(|installed| Arc::ptr_eq(installed, &weights))
+        {
+            self.arena.assemble_slot(self.runtime_id, slot, |adapter| {
+                if adapter.expert_weights.contains_key(&site_id) {
+                    candle_core::bail!(
+                        "expert LoRA weights were already installed for site and slot"
+                    );
+                }
+                adapter.expert_weights.insert(site_id, weights);
+                Ok(())
+            })?;
         }
-        match self.expert_weights.entry((site_id, slot)) {
-            Entry::Occupied(_) => {
-                candle_core::bail!("expert LoRA weights were already installed for site and slot")
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(weights);
-                self.row_remaps
-                    .get_mut()
-                    .expect("LoRA row remap cache poisoned")
-                    .clear();
-                #[cfg(feature = "cuda")]
-                self.prepared_expert_adapters
-                    .get_mut()
-                    .expect("expert LoRA prepared cache poisoned")
-                    .remove(&site_id);
-            }
-        }
+        self.refresh_resident();
         Ok(())
     }
 
@@ -511,70 +850,45 @@ impl LoraExecution {
         slot: LoraSlotId,
     ) -> Result<Option<&Arc<LoraExpertWeights>>> {
         let site_id = self.expert_site_id(site)?;
-        Ok(self
-            .expert_weights
-            .get(&(site_id, slot))
-            .or_else(|| self.adapters.get(&slot)?.expert_weights(site_id)))
+        Ok(self.resident.expert_weights(site_id, slot))
     }
 
-    #[cfg(feature = "cuda")]
-    pub(super) fn prepared_expert_adapters(
-        &self,
-        site: &LoraExpertSiteHandle,
-    ) -> Result<Arc<PreparedExpertAdapters>> {
-        let site_id = self.expert_site_id(site)?;
-        let mut cache = self
-            .prepared_expert_adapters
-            .lock()
-            .expect("expert LoRA prepared cache poisoned");
-        if let Some(prepared) = cache.get(&site_id) {
-            return Ok(prepared.clone());
-        }
-        let mut slots = Vec::new();
-        for slot in self.rows_by_slot.keys() {
-            if let Some(weights) = self.expert_weights(site, *slot)? {
-                slots.push((*slot, weights.clone()));
-            }
-        }
-        let compact = slots
-            .iter()
-            .enumerate()
-            .map(|(index, (slot, _))| (*slot, index as u32))
-            .collect::<HashMap<_, _>>();
-        let token_slots = self
-            .row_slots
-            .iter()
-            .map(|slot| {
-                slot.and_then(|slot| compact.get(&slot).copied())
-                    .unwrap_or(super::ROUTED_LORA_BASE_SLOT)
-            })
-            .collect();
-        let prepared = Arc::new(PreparedExpertAdapters { slots, token_slots });
-        cache.insert(site_id, prepared.clone());
-        Ok(prepared)
-    }
-
+    /// Whether any resident adapter targets `site`, whichever rows this step routes.
     pub fn site_is_active(&self, site: &LoraSiteHandle) -> Result<bool> {
         let site_id = self.site_id(site)?;
-        Ok(self.rows_by_slot.keys().any(|slot| {
-            self.weights.contains_key(&(site_id, *slot))
-                || self
-                    .adapters
-                    .get(slot)
-                    .is_some_and(|adapter| adapter.weights(site_id).is_some())
-        }))
+        Ok(self.resident.linear_sites.contains(&site_id))
+    }
+
+    /// Whether a row selects an adapter targeting `site`; staged rows count every resident adapter.
+    pub fn site_is_routed(&self, site: &LoraSiteHandle) -> Result<bool> {
+        let site_id = self.site_id(site)?;
+        let targeted = self.resident.linear_sites.contains(&site_id);
+        if self.staged_row_slots || !targeted {
+            return Ok(targeted);
+        }
+        Ok(self
+            .rows_by_slot()
+            .keys()
+            .any(|slot| self.resident.weights(site_id, *slot).is_some()))
     }
 
     pub fn expert_site_is_active(&self, site: &LoraExpertSiteHandle) -> Result<bool> {
         let site_id = self.expert_site_id(site)?;
-        Ok(self.rows_by_slot.keys().any(|slot| {
-            self.expert_weights.contains_key(&(site_id, *slot))
-                || self
-                    .adapters
-                    .get(slot)
-                    .is_some_and(|adapter| adapter.expert_weights(site_id).is_some())
-        }))
+        Ok(self.resident.expert_sites.contains(&site_id))
     }
+}
+
+// A host upload inside a capture would be baked into the graph as a constant.
+pub(super) fn bail_if_capturing(device: &Device, what: &str) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(device) = device {
+        if crate::cuda_memory::stream_capturing(device) {
+            candle_core::bail!("{what} cannot be uploaded while capturing a CUDA graph");
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (device, what);
+    Ok(())
 }
 
 thread_local! {
@@ -604,6 +918,26 @@ pub fn with_lora_execution<T>(execution: Option<Arc<LoraExecution>>, f: impl FnO
     };
     LORA_EXECUTIONS.with(|executions| executions.borrow_mut().push(execution));
     let _guard = ExecutionGuard { count: 1 };
+    f()
+}
+
+struct SuspendedExecutions {
+    executions: Vec<Arc<LoraExecution>>,
+}
+
+impl Drop for SuspendedExecutions {
+    fn drop(&mut self) {
+        LORA_EXECUTIONS.with(|executions| {
+            *executions.borrow_mut() = std::mem::take(&mut self.executions);
+        });
+    }
+}
+
+/// Runs `f` with no execution in scope, for a network that shares layers with the adapted model.
+pub fn without_lora_execution<T>(f: impl FnOnce() -> T) -> T {
+    let executions =
+        LORA_EXECUTIONS.with(|executions| std::mem::take(&mut *executions.borrow_mut()));
+    let _guard = SuspendedExecutions { executions };
     f()
 }
 
@@ -674,6 +1008,13 @@ mod tests {
     };
 
     use super::*;
+
+    fn optional_slots(row_slots: &[LoraSlotId]) -> Vec<Option<LoraSlotId>> {
+        row_slots
+            .iter()
+            .map(|slot| (*slot != LORA_BASE_SLOT).then_some(*slot))
+            .collect()
+    }
     use crate::{
         DynamicLoraWeights, LoraExpertProjectionNames, LoraExpertProjectionWeights,
         LoraExpertSiteSpec, LoraLayerRegistry, Shard,
@@ -702,8 +1043,8 @@ mod tests {
         );
 
         assert_eq!(
-            execution.row_slots(),
-            &[Some(3), Some(3), None, Some(7), Some(7), Some(7)]
+            optional_slots(execution.row_slots()),
+            [Some(3), Some(3), None, Some(7), Some(7), Some(7)]
         );
         assert_eq!(execution.rows_by_slot()[&3].as_ref(), &[0, 1]);
         assert_eq!(execution.rows_by_slot()[&7].as_ref(), &[3, 4, 5]);
@@ -771,20 +1112,20 @@ mod tests {
                 with_lora_execution_row_range(1..4, || {
                     let first = current_lora_execution(first_id).unwrap();
                     let second = current_lora_execution(second_id).unwrap();
-                    assert_eq!(first.row_slots(), &[None, Some(3), Some(3)]);
+                    assert_eq!(optional_slots(first.row_slots()), [None, Some(3), Some(3)]);
                     assert_eq!(first.rows_by_slot()[&3].as_ref(), &[1, 2]);
-                    assert_eq!(second.row_slots(), &[Some(6), Some(6), None]);
+                    assert_eq!(optional_slots(second.row_slots()), [Some(6), Some(6), None]);
                     assert_eq!(second.rows_by_slot()[&6].as_ref(), &[0, 1]);
                     Ok(())
                 })?;
 
                 assert_eq!(
-                    current_lora_execution(first_id).unwrap().row_slots(),
-                    &[Some(1), None, Some(3), Some(3)]
+                    optional_slots(current_lora_execution(first_id).unwrap().row_slots()),
+                    [Some(1), None, Some(3), Some(3)]
                 );
                 assert_eq!(
-                    current_lora_execution(second_id).unwrap().row_slots(),
-                    &[Some(5), Some(6), Some(6), None]
+                    optional_slots(current_lora_execution(second_id).unwrap().row_slots()),
+                    [Some(5), Some(6), Some(6), None]
                 );
                 Result::<()>::Ok(())
             })
@@ -798,7 +1139,10 @@ mod tests {
         with_lora_execution(Some(execution), || {
             with_lora_execution_repeated_row(2, 4, || {
                 let scoped = current_lora_execution(runtime_id).unwrap();
-                assert_eq!(scoped.row_slots(), &[Some(7), Some(7), Some(7), Some(7)]);
+                assert_eq!(
+                    optional_slots(scoped.row_slots()),
+                    [Some(7), Some(7), Some(7), Some(7)]
+                );
                 assert_eq!(scoped.rows_by_slot()[&7].as_ref(), &[0, 1, 2, 3]);
                 Ok(())
             })
@@ -817,8 +1161,11 @@ mod tests {
 
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &repeated));
-        assert_eq!(first.row_slots(), &[None, Some(7), Some(7)]);
-        assert_eq!(repeated.row_slots(), &[Some(7), Some(7), Some(7)]);
+        assert_eq!(optional_slots(first.row_slots()), [None, Some(7), Some(7)]);
+        assert_eq!(
+            optional_slots(repeated.row_slots()),
+            [Some(7), Some(7), Some(7)]
+        );
         execution.insert(&site, 7, scalar_weights(2.0)?)?;
         let refreshed = execution.remap_rows(range)?;
         assert!(!Arc::ptr_eq(&first, &refreshed));
@@ -858,6 +1205,46 @@ mod tests {
     }
 
     #[test]
+    fn suspension_hides_every_scope_and_restores_them() {
+        let registry = LoraLayerRegistry::new();
+        let outer = Arc::new(LoraExecution::new(registry.runtime_id(), vec![Some(1)]));
+        let inner = Arc::new(LoraExecution::new(registry.runtime_id(), vec![Some(2); 3]));
+        with_lora_execution(Some(outer.clone()), || {
+            with_lora_execution(Some(inner.clone()), || {
+                without_lora_execution(|| {
+                    assert!(!has_active_lora_execution());
+                    assert!(current_lora_execution(registry.runtime_id()).is_none());
+                    with_lora_execution(Some(outer.clone()), || {
+                        let current = current_lora_execution(registry.runtime_id()).unwrap();
+                        assert!(Arc::ptr_eq(&current, &outer));
+                    });
+                    assert!(!has_active_lora_execution());
+                });
+                let current = current_lora_execution(registry.runtime_id()).unwrap();
+                assert!(Arc::ptr_eq(&current, &inner));
+            });
+            let current = current_lora_execution(registry.runtime_id()).unwrap();
+            assert!(Arc::ptr_eq(&current, &outer));
+        });
+        assert!(!has_active_lora_execution());
+    }
+
+    #[test]
+    fn suspension_is_lifted_after_panic() {
+        let registry = LoraLayerRegistry::new();
+        let execution = Arc::new(LoraExecution::new(registry.runtime_id(), vec![Some(1)]));
+        with_lora_execution(Some(execution.clone()), || {
+            let result = std::panic::catch_unwind(|| {
+                without_lora_execution(|| panic!("suspended scope panic"));
+            });
+            assert!(result.is_err());
+            let current = current_lora_execution(registry.runtime_id()).unwrap();
+            assert!(Arc::ptr_eq(&current, &execution));
+        });
+        assert!(!has_active_lora_execution());
+    }
+
+    #[test]
     fn scope_is_restored_after_panic() {
         let runtime_id = LoraLayerRegistry::new().runtime_id();
         let execution = Arc::new(LoraExecution::new(runtime_id, vec![Some(1)]));
@@ -882,8 +1269,8 @@ mod tests {
             }));
             assert!(result.is_err());
             assert_eq!(
-                current_lora_execution(runtime_id).unwrap().row_slots(),
-                &[Some(1), Some(2), Some(3)]
+                optional_slots(current_lora_execution(runtime_id).unwrap().row_slots()),
+                [Some(1), Some(2), Some(3)]
             );
         });
         assert!(current_lora_execution(runtime_id).is_none());
@@ -941,14 +1328,52 @@ mod tests {
     }
 
     #[test]
-    fn persistent_adapter_table_for_an_unrouted_slot_is_inactive() -> Result<()> {
+    fn site_activity_follows_the_resident_set() -> Result<()> {
         let (registry, site) = finalized_site()?;
         let adapter = adapter_weights(&registry, site.clone(), 2.0)?;
-        let mut execution = LoraExecution::new(registry.runtime_id(), vec![Some(3)]);
-        execution.insert_adapter(4, adapter)?;
+        let arena = Arc::new(LoraExecutionArena::new());
+        let execution = |arena: &Arc<LoraExecutionArena>| {
+            LoraExecution::new_with_arena(registry.runtime_id(), vec![Some(3)], arena.clone())
+        };
+        assert!(!execution(&arena).site_is_active(&site)?);
 
-        assert!(!execution.site_is_active(&site)?);
-        assert!(execution.weights(&site, 4)?.is_some());
+        arena.install_adapter(4, adapter.clone())?;
+        let resident = execution(&arena);
+        assert!(resident.site_is_active(&site)?);
+        assert!(!resident.site_is_routed(&site)?);
+        let routed =
+            LoraExecution::new_with_arena(registry.runtime_id(), vec![Some(4)], arena.clone());
+        assert!(routed.site_is_routed(&site)?);
+        assert!(execution(&arena)
+            .with_staged_row_slots([])
+            .site_is_routed(&site)?);
+        assert!(resident.weights(&site, 3)?.is_none());
+        assert!(resident.weights(&site, 4)?.is_some());
+
+        let installed_epoch = arena.epoch();
+        arena.release_adapter(4, &adapter);
+        assert_ne!(arena.epoch(), installed_epoch);
+        assert!(!execution(&arena).site_is_active(&site)?);
+        assert!(resident.site_is_active(&site)?);
+        assert_eq!(resident.resident().epoch(), installed_epoch);
+        Ok(())
+    }
+
+    #[test]
+    fn slot_reuse_replaces_the_resident_adapter() -> Result<()> {
+        let (registry, site) = finalized_site()?;
+        let first = adapter_weights(&registry, site.clone(), 2.0)?;
+        let second = adapter_weights(&registry, site.clone(), 5.0)?;
+        let arena = LoraExecutionArena::with_slot_capacity(2);
+        arena.install_adapter(1, first.clone())?;
+        assert!(arena.install_adapter(2, second.clone()).is_err());
+        arena.install_adapter(1, second.clone())?;
+        arena.release_adapter(1, &first);
+
+        let resident = arena.resident();
+        let installed = resident.adapter(1).expect("reused slot stays resident");
+        assert!(Arc::ptr_eq(installed, &second));
+        assert_eq!(resident.capacity(), 2);
         Ok(())
     }
 
@@ -1101,15 +1526,6 @@ mod tests {
             .weights(&site, 3)?
             .expect("site weights remain installed");
         assert_eq!(installed.a.to_vec2::<f32>()?, vec![vec![2.0]]);
-        Ok(())
-    }
-
-    #[test]
-    fn weights_for_an_unrouted_slot_do_not_activate_the_site() -> Result<()> {
-        let (registry, site) = finalized_site()?;
-        let mut execution = LoraExecution::new(registry.runtime_id(), vec![Some(3)]);
-        execution.insert(&site, 4, scalar_weights(2.0)?)?;
-        assert!(!execution.site_is_active(&site)?);
         Ok(())
     }
 

@@ -79,6 +79,17 @@ pub mod paged_attention {
             candle_core::bail!("Paged attention requires the CUDA or Metal feature flags.");
         }
 
+        pub fn gather_kv(
+            &self,
+            _key_cache: &Tensor,
+            _value_cache: &Tensor,
+            _block_tables: &Tensor,
+            _kv_lens: &[usize],
+            _dtype: candle_core::DType,
+        ) -> Result<(Tensor, Tensor)> {
+            candle_core::bail!("Paged attention requires the CUDA or Metal feature flags.");
+        }
+
         #[allow(unused_variables)]
         pub fn gather_canvas_kv(
             &self,

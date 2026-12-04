@@ -17,7 +17,7 @@ use thiserror::Error;
 use super::{
     registry::{
         AdapterBudgetError, AdapterLease, AdapterRegistry, AdapterRegistryError,
-        ResidentAdapterGeneration, ResidentBudget,
+        ResidentAdapterGeneration, ResidentAdapterSpec, ResidentBudget,
     },
     AdapterGenerationId, LoraAdapterInfo, LoraResidentGenerationInfo,
 };
@@ -301,7 +301,7 @@ impl DynamicLoraRuntime {
             limits,
             live_updates,
             mutation_lock: Mutex::new(()),
-            execution_arena: Arc::new(LoraExecutionArena::new()),
+            execution_arena: Arc::new(LoraExecutionArena::with_slot_capacity(limits.max_adapters)),
         })
     }
 
@@ -351,15 +351,21 @@ impl DynamicLoraRuntime {
                 .map_err(LoraAdapterError::Load)?,
         );
         let slot = self.adapters.allocate_slot()?;
-        let resident = Arc::new(ResidentAdapterGeneration::new(
-            self.layers.runtime_id(),
-            generation,
-            slot,
-            rank,
-            bytes,
-            weights,
-            reservation,
-        ));
+        let resident = Arc::new(
+            ResidentAdapterGeneration::new(
+                ResidentAdapterSpec {
+                    runtime_id: self.layers.runtime_id(),
+                    generation,
+                    slot,
+                    rank,
+                    bytes,
+                    weights,
+                },
+                reservation,
+                self.execution_arena.clone(),
+            )
+            .map_err(LoraAdapterError::Load)?,
+        );
         self.adapters
             .register(alias.clone(), source, revision, resident)?;
         self.adapters.info(&alias).map_err(Into::into)
@@ -606,14 +612,13 @@ impl DynamicLoraRuntime {
             .iter()
             .map(|lease| lease.as_ref().map(AdapterLease::slot))
             .collect::<Vec<_>>();
-        let mut execution = LoraExecution::from_sequence_slots_with_arena(
+        self.validate_leases(adapter_leases)?;
+        Ok(Arc::new(LoraExecution::from_sequence_slots_with_arena(
             self.layers.runtime_id(),
             &sequence_slots,
             sequence_length,
             self.execution_arena.clone(),
-        );
-        self.install_execution_adapters(adapter_leases, &mut execution)?;
-        Ok(Arc::new(execution))
+        )))
     }
 
     pub(crate) fn ragged_execution(
@@ -632,37 +637,61 @@ impl DynamicLoraRuntime {
             .iter()
             .map(|lease| lease.as_ref().map(AdapterLease::slot))
             .collect::<Vec<_>>();
-        let mut execution = LoraExecution::from_ragged_sequence_slots_with_arena(
-            self.layers.runtime_id(),
-            &sequence_slots,
-            sequence_lengths,
-            self.execution_arena.clone(),
-        );
-        self.install_execution_adapters(adapter_leases, &mut execution)?;
-        Ok(Arc::new(execution))
+        self.validate_leases(adapter_leases)?;
+        Ok(Arc::new(
+            LoraExecution::from_ragged_sequence_slots_with_arena(
+                self.layers.runtime_id(),
+                &sequence_slots,
+                sequence_lengths,
+                self.execution_arena.clone(),
+            ),
+        ))
     }
 
-    fn install_execution_adapters(
-        &self,
-        adapter_leases: &[Option<AdapterLease>],
-        execution: &mut LoraExecution,
-    ) -> candle_core::Result<()> {
-        let mut installed = HashSet::new();
+    fn validate_leases(&self, adapter_leases: &[Option<AdapterLease>]) -> candle_core::Result<()> {
         for lease in adapter_leases.iter().flatten() {
-            let slot = lease.slot();
-            if !installed.insert(slot) {
-                continue;
-            }
-            let resident = lease.resident();
-            if resident.runtime_id() != self.layers.runtime_id() {
+            if lease.resident().runtime_id() != self.layers.runtime_id() {
                 candle_core::bail!(
                     "adapter generation `{}` belongs to a different runtime",
                     lease.generation()
                 );
             }
-            execution.insert_adapter(slot, resident.weights().clone())?;
         }
         Ok(())
+    }
+
+    /// Changes whenever an adapter generation becomes resident or is released.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn resident_epoch(&self) -> u64 {
+        self.execution_arena.epoch()
+    }
+
+    /// Wakes one waiter after the resident epoch changes, keeping a permit if nobody waits yet.
+    pub(crate) fn resident_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.budget.changed()
+    }
+
+    /// An execution for a captured forward: it reads row slots only from the restaged buffers.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn graph_execution(
+        &self,
+        row_slots: &[mistralrs_quant::LoraSlotId],
+        row_slot_buffers: impl IntoIterator<Item = (candle_core::DeviceLocation, candle_core::Tensor)>,
+    ) -> Arc<LoraExecution> {
+        Arc::new(
+            LoraExecution::from_row_slots(
+                self.layers.runtime_id(),
+                row_slots.into(),
+                self.execution_arena.clone(),
+            )
+            .with_staged_row_slots(row_slot_buffers),
+        )
+    }
+
+    /// Devices holding at least one adaptable site.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn site_devices(&self) -> Vec<candle_core::Device> {
+        self.layers.site_devices()
     }
 }
 

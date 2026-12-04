@@ -2208,7 +2208,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ReasoningEffort",
-                "description": "mistral.rs extension for local reasoning effort. \"none\" aliases \"off\"; \"max\" aliases \"xhigh\"."
+                "description": "mistral.rs extension for local reasoning effort. \"none\" aliases \"off\"; \"max\" aliases \"xhigh\"; Inkling 2 also takes \"minimal\"."
               },
               {
                 "type": "null"
@@ -3411,7 +3411,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ReasoningEffort",
-                "description": "Reasoning effort level for models and templates that support it.\nValid values are \"off\", \"low\", \"medium\", \"high\", and \"xhigh\".\n\"none\" is accepted as an alias for \"off\"."
+                "description": "Reasoning effort level for models and templates that support it.\nValid values are \"off\", \"low\", \"medium\", \"high\", and \"xhigh\".\n\"none\" is accepted as an alias for \"off\". \"minimal\" is accepted only by Inkling templates."
               },
               {
                 "type": "null"
@@ -3749,6 +3749,16 @@
           },
           "system_fingerprint": {
             "type": "string"
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompletionUsageResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -7840,7 +7850,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ReasoningEffort",
-                "description": "Effort level for reasoning (off, low, medium, high, xhigh). \"none\" aliases \"off\"."
+                "description": "Effort level for reasoning (off, low, medium, high, xhigh). \"none\" aliases \"off\"; Inkling 2 also takes \"minimal\"."
               },
               {
                 "type": "null"
@@ -7866,6 +7876,7 @@
         "enum": [
           "off",
           "none",
+          "minimal",
           "low",
           "medium",
           "high",

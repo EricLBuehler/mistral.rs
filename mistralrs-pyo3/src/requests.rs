@@ -586,6 +586,7 @@ mod tests {
         let cases = [
             ("off", ReasoningEffort::Off),
             ("none", ReasoningEffort::Off),
+            ("minimal", ReasoningEffort::Minimal),
             ("low", ReasoningEffort::Low),
             ("medium", ReasoningEffort::Medium),
             ("high", ReasoningEffort::High),

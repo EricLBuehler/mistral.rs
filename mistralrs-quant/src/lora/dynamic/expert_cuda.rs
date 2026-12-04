@@ -2,12 +2,12 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fmt,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use candle_core::{
     cuda::{
-        cudarc::driver::{CudaSlice, DevicePtr, DeviceRepr},
+        cudarc::driver::{CudaSlice, DeviceRepr},
         CudaDType,
     },
     CpuStorage, CudaDevice, CudaStorage, DType, DeviceLocation, InplaceOp1, Layout, Result,
@@ -17,16 +17,15 @@ use half::{bf16, f16};
 
 use crate::utils::{slice_ptr_mut_on_stream, slice_ptr_on_stream};
 
-use super::execution::PreparedExpertAdapters;
 use super::moe_cuda::prefer_small_batch_direct;
+use super::slot_table::{tensor_ptr, ExpertSlotTable};
 
 use super::{
     launch_routed_lora_direct, launch_routed_lora_grouped, LoraExecution, LoraExpertDelta,
     LoraExpertInputMode, LoraExpertProjection, LoraExpertProjectionWeights, LoraExpertSiteHandle,
-    LoraExpertWeights, LoraGateUpOrder, RoutedLoraAdapterWeight, RoutedLoraCudaMetadata,
-    RoutedLoraCudaWeightTable, RoutedLoraDirectLaunch, RoutedLoraGroupedLaunch,
-    RoutedLoraInputMode, RoutedLoraMetadataLayout, RoutedLoraProjectionLayout,
-    ROUTED_LORA_MAX_RANK, ROUTED_LORA_WMMA_RANK_CAP,
+    LoraGateUpOrder, RoutedLoraAdapterWeight, RoutedLoraCudaMetadata, RoutedLoraCudaWeightTable,
+    RoutedLoraDirectLaunch, RoutedLoraGroupedLaunch, RoutedLoraInputMode, RoutedLoraMetadataLayout,
+    RoutedLoraProjectionLayout, ROUTED_LORA_MAX_RANK, ROUTED_LORA_WMMA_RANK_CAP,
 };
 
 const NAIVE_DIRECT_SPARSITY_FACTOR: usize = 8;
@@ -40,7 +39,6 @@ const CUTILE_NATIVE_DIRECT_MIN_ROUTES: usize = 256;
 #[cfg(feature = "cutile")]
 const CUTILE_NATIVE_DIRECT_COMPUTE_MAJOR: i32 = 12;
 const EXPERT_CUDA_CACHE_CAPACITY: usize = 32;
-const EXPERT_CUDA_WEIGHT_CACHE_CAPACITY: usize = 256;
 
 fn supported_direct_dtype(dtype: DType) -> bool {
     matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
@@ -130,103 +128,32 @@ fn needs_grouped_metadata(
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct ResourceKey {
     device: DeviceLocation,
+    epoch: u64,
     num_tokens: usize,
     top_k: usize,
     num_experts: usize,
     num_adapter_slots: usize,
-    needs_metadata: bool,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct WeightTableKey {
-    device: DeviceLocation,
-    site_id: u32,
-    adapter_ids: Vec<usize>,
-}
-
-struct CachedWeightTable {
-    table: Arc<RoutedLoraCudaWeightTable>,
-    gate_up_rank: usize,
-    down_rank: usize,
-    adapters: Vec<Weak<LoraExpertWeights>>,
-}
-
-fn weak_identity_matches<T>(cached: &[Weak<T>], current: &[&Arc<T>]) -> bool {
-    cached.len() == current.len()
-        && cached.iter().zip(current).all(|(cached, current)| {
-            cached
-                .upgrade()
-                .is_some_and(|adapter| Arc::ptr_eq(&adapter, current))
-        })
-}
-
-struct WeightResources {
-    table: Option<Arc<RoutedLoraCudaWeightTable>>,
-    gate_up_active: bool,
-    down_active: bool,
-    gate_up_rank: usize,
-    down_rank: usize,
-    gate_up_scratch: Option<CudaSlice<f32>>,
-    down_scratch: Option<CudaSlice<f32>>,
-}
-
-impl WeightResources {
-    fn new() -> Self {
-        Self {
-            table: None,
-            gate_up_active: false,
-            down_active: false,
-            gate_up_rank: 0,
-            down_rank: 0,
-            gate_up_scratch: None,
-            down_scratch: None,
-        }
-    }
-
-    fn set_table(&mut self, weights: &Arc<CachedWeightTable>) {
-        self.gate_up_active = weights.gate_up_rank != 0;
-        self.down_active = weights.down_rank != 0;
-        self.gate_up_rank = weights.gate_up_rank;
-        self.down_rank = weights.down_rank;
-        self.table = Some(weights.table.clone());
-    }
 }
 
 struct ConfiguredSite {
     execution_id: u64,
     site_id: u32,
     source_topk_ptr: u64,
-    topk_ids: Tensor,
-    adapter_ids: Vec<usize>,
-    token_slots: Vec<u32>,
-    adapters: Vec<Weak<LoraExpertWeights>>,
+    capturing: bool,
 }
 
-struct PersistentDirectResource {
-    device: CudaDevice,
-    layout: RoutedLoraMetadataLayout,
-    configured: ConfiguredSite,
-    table: Arc<RoutedLoraCudaWeightTable>,
-    adapter: Arc<LoraExpertWeights>,
-}
-
-struct ExpertCudaResources {
-    device: CudaDevice,
-    layout: RoutedLoraMetadataLayout,
-    token_adapter_slots: CudaSlice<u32>,
-    host_token_adapter_slots: Vec<u32>,
-    metadata: Option<RoutedLoraCudaMetadata>,
-    weights: WeightResources,
+/// Pair-sorted routing state of the grouped kernels for one batch shape and resident epoch.
+struct GroupedResources {
+    metadata: RoutedLoraCudaMetadata,
+    gate_up_scratch: Option<CudaSlice<f32>>,
+    down_scratch: Option<CudaSlice<f32>>,
     configured: Option<ConfiguredSite>,
-    token_slot_uploads: usize,
     metadata_builds: usize,
 }
 
 #[derive(Default)]
 pub(super) struct ExpertCudaCache {
-    resources: HashMap<ResourceKey, ExpertCudaResources>,
-    weight_tables: HashMap<WeightTableKey, Arc<CachedWeightTable>>,
-    weight_table_uploads: usize,
+    resources: HashMap<ResourceKey, Arc<Mutex<GroupedResources>>>,
 }
 
 impl ExpertCudaCache {
@@ -234,18 +161,18 @@ impl ExpertCudaCache {
         self.resources.len()
     }
 
-    pub(super) fn stats(&self) -> (usize, usize, usize, usize, usize) {
+    /// Cached grouped resources and the metadata builds they ran.
+    pub(super) fn stats(&self) -> (usize, usize) {
         (
             self.resources.len(),
-            self.weight_tables.len(),
-            self.weight_table_uploads,
             self.resources
                 .values()
-                .map(|resource| resource.token_slot_uploads)
-                .sum(),
-            self.resources
-                .values()
-                .map(|resource| resource.metadata_builds)
+                .map(|resource| {
+                    resource
+                        .lock()
+                        .expect("expert LoRA CUDA resource poisoned")
+                        .metadata_builds
+                })
                 .sum(),
         )
     }
@@ -258,28 +185,6 @@ impl fmt::Debug for ExpertCudaCache {
             .field("resources", &self.resources.len())
             .finish()
     }
-}
-
-fn tensor_ptr(
-    tensor: &Tensor,
-    stream: &candle_core::cuda::cudarc::driver::CudaStream,
-) -> Result<Option<u64>> {
-    if !tensor.is_contiguous() {
-        return Ok(None);
-    }
-    let (storage, layout) = tensor.storage_and_layout();
-    let Storage::Cuda(storage) = &*storage else {
-        return Ok(None);
-    };
-    let offset = layout.start_offset();
-    let pointer = match tensor.dtype() {
-        DType::F32 => slice_ptr_on_stream(storage.as_cuda_slice::<f32>()?, offset, stream).0,
-        DType::F16 => slice_ptr_on_stream(storage.as_cuda_slice::<f16>()?, offset, stream).0,
-        DType::BF16 => slice_ptr_on_stream(storage.as_cuda_slice::<bf16>()?, offset, stream).0,
-        DType::U32 => slice_ptr_on_stream(storage.as_cuda_slice::<u32>()?, offset, stream).0,
-        _ => return Ok(None),
-    };
-    Ok(Some(pointer))
 }
 
 fn descriptor(
@@ -318,150 +223,50 @@ fn descriptor(
     }))
 }
 
-fn projection_descriptors(
-    adapters: &PreparedExpertAdapters,
-    projection: LoraExpertProjection,
-    dtype: DType,
-    stream: &candle_core::cuda::cudarc::driver::CudaStream,
-) -> Result<Option<Vec<RoutedLoraAdapterWeight>>> {
-    let mut descriptors = Vec::with_capacity(adapters.slots.len());
-    for (_, adapter) in &adapters.slots {
-        let Some(weights) = adapter.projection(projection) else {
-            descriptors.push(RoutedLoraAdapterWeight::empty());
-            continue;
-        };
-        let Some(descriptor) = descriptor(weights, dtype, stream)? else {
-            return Ok(None);
-        };
-        descriptors.push(descriptor);
-    }
-    Ok(Some(descriptors))
-}
+const EXPERT_TABLE_PROJECTIONS: [LoraExpertProjection; 3] = [
+    LoraExpertProjection::Gate,
+    LoraExpertProjection::Up,
+    LoraExpertProjection::Down,
+];
 
-fn persistent_single_adapter_table(
-    adapter: &Arc<LoraExpertWeights>,
-    dtype: DType,
-    device: &CudaDevice,
-) -> Result<Option<(Arc<RoutedLoraCudaWeightTable>, bool)>> {
-    let mut cache = adapter.cuda_table();
-    if let Some(table) = cache.as_ref() {
-        return Ok(Some((table.clone(), false)));
-    }
-    let stream = device.cuda_stream();
-    let mut descriptors = Vec::with_capacity(3);
-    for projection in [
-        LoraExpertProjection::Gate,
-        LoraExpertProjection::Up,
-        LoraExpertProjection::Down,
-    ] {
-        let Some(weights) = adapter.projection(projection) else {
-            descriptors.push(RoutedLoraAdapterWeight::empty());
-            continue;
-        };
-        let Some(descriptor) = descriptor(weights, dtype, &stream)? else {
-            return Ok(None);
-        };
-        descriptors.push(descriptor);
-    }
-    let table = Arc::new(RoutedLoraCudaWeightTable::new(device, &descriptors, 3, 1)?);
-    *cache = Some(table.clone());
-    Ok(Some((table, true)))
-}
-
-fn cached_weight_table(
-    cache: &mut ExpertCudaCache,
-    adapters: &PreparedExpertAdapters,
+// None when a resident adapter at the site has a layout the kernels cannot read.
+fn build_slot_table(
+    execution: &LoraExecution,
     site: &LoraExpertSiteHandle,
     dtype: DType,
     device: &CudaDevice,
-) -> Result<Option<Arc<CachedWeightTable>>> {
-    let gate_up_rank = adapters
-        .slots
-        .iter()
-        .flat_map(|(_, adapter)| [adapter.gate(), adapter.up()].into_iter().flatten())
-        .map(LoraExpertProjectionWeights::rank)
-        .max()
-        .unwrap_or(0);
-    let down_rank = adapters
-        .slots
-        .iter()
-        .filter_map(|(_, adapter)| adapter.down())
-        .map(LoraExpertProjectionWeights::rank)
-        .max()
-        .unwrap_or(0);
-    if adapters.slots.len() == 1 {
-        let adapter = &adapters.slots[0].1;
-        let Some((table, uploaded)) = persistent_single_adapter_table(adapter, dtype, device)?
-        else {
-            return Ok(None);
-        };
-        cache.weight_table_uploads += usize::from(uploaded);
-        return Ok(Some(Arc::new(CachedWeightTable {
-            table,
-            gate_up_rank,
-            down_rank,
-            adapters: vec![Arc::downgrade(adapter)],
-        })));
-    }
-    let adapter_ids = adapters
-        .slots
-        .iter()
-        .map(|(_, adapter)| Arc::as_ptr(adapter) as usize)
-        .collect::<Vec<_>>();
-    let key = WeightTableKey {
-        device: site.device().location(),
-        site_id: site.id()?,
-        adapter_ids,
-    };
-    let current_adapters = adapters
-        .slots
-        .iter()
-        .map(|(_, adapter)| adapter)
-        .collect::<Vec<_>>();
-    if let Some(weights) = cache.weight_tables.get(&key) {
-        if weak_identity_matches(&weights.adapters, &current_adapters) {
-            return Ok(Some(weights.clone()));
-        }
-        cache.weight_tables.remove(&key);
-    }
+) -> Result<Option<ExpertSlotTable>> {
+    let capacity = execution.resident().capacity();
     let stream = device.cuda_stream();
-    let Some(gate) = projection_descriptors(adapters, LoraExpertProjection::Gate, dtype, &stream)?
-    else {
-        return Ok(None);
-    };
-    let Some(up) = projection_descriptors(adapters, LoraExpertProjection::Up, dtype, &stream)?
-    else {
-        return Ok(None);
-    };
-    let Some(down) = projection_descriptors(adapters, LoraExpertProjection::Down, dtype, &stream)?
-    else {
-        return Ok(None);
-    };
-    let descriptors = gate.into_iter().chain(up).chain(down).collect::<Vec<_>>();
-    let table = Arc::new(RoutedLoraCudaWeightTable::new(
-        device,
-        &descriptors,
-        3,
-        adapters.slots.len(),
-    )?);
-    let weights = Arc::new(CachedWeightTable {
-        table,
-        gate_up_rank,
-        down_rank,
-        adapters: adapters
-            .slots
-            .iter()
-            .map(|(_, adapter)| Arc::downgrade(adapter))
-            .collect(),
-    });
-    if cache.weight_tables.len() >= EXPERT_CUDA_WEIGHT_CACHE_CAPACITY {
-        if let Some(evicted) = cache.weight_tables.keys().next().cloned() {
-            cache.weight_tables.remove(&evicted);
+    let mut descriptors =
+        vec![RoutedLoraAdapterWeight::empty(); EXPERT_TABLE_PROJECTIONS.len() * capacity];
+    let mut ranks = [0usize; EXPERT_TABLE_PROJECTIONS.len()];
+    for slot in 0..capacity {
+        let Some(adapter) = execution.expert_weights(site, slot as u32)? else {
+            continue;
+        };
+        for (slice, projection) in EXPERT_TABLE_PROJECTIONS.into_iter().enumerate() {
+            let Some(weights) = adapter.projection(projection) else {
+                continue;
+            };
+            let Some(descriptor) = descriptor(weights, dtype, &stream)? else {
+                return Ok(None);
+            };
+            descriptors[slice * capacity + slot] = descriptor;
+            ranks[slice] = ranks[slice].max(weights.rank());
         }
     }
-    cache.weight_tables.insert(key, weights.clone());
-    cache.weight_table_uploads += 1;
-    Ok(Some(weights))
+    Ok(Some(ExpertSlotTable {
+        table: RoutedLoraCudaWeightTable::new(
+            device,
+            &descriptors,
+            EXPERT_TABLE_PROJECTIONS.len(),
+            capacity,
+        )?,
+        dtype,
+        gate_up_rank: ranks[0].max(ranks[1]),
+        down_rank: ranks[2],
+    }))
 }
 
 fn normalize_topk(topk_ids: &Tensor) -> Result<Option<Tensor>> {
@@ -476,228 +281,180 @@ fn normalize_topk(topk_ids: &Tensor) -> Result<Option<Tensor>> {
     Ok(Some(topk_ids.contiguous()?))
 }
 
-fn persistent_direct_resource(
-    execution: &LoraExecution,
-    site: &LoraExpertSiteHandle,
-    topk_ids: &Tensor,
-    dtype: DType,
-) -> Result<Option<PersistentDirectResource>> {
-    let Some((&slot, _)) = execution.rows_by_slot().first_key_value() else {
-        return Ok(None);
-    };
-    if execution.rows_by_slot().len() != 1
-        || execution
-            .row_slots()
-            .iter()
-            .any(|row_slot| *row_slot != Some(slot))
-    {
-        return Ok(None);
-    }
-    let Some(adapter) = execution.expert_weights(site, slot)?.cloned() else {
-        return Ok(None);
-    };
-    let Some(topk_ids) = normalize_topk(topk_ids)? else {
-        return Ok(None);
-    };
-    let (num_tokens, top_k) = topk_ids.dims2()?;
-    let layout = RoutedLoraMetadataLayout::new(num_tokens, top_k, site.spec().num_experts(), 1)?;
-    let device = topk_ids.device().as_cuda_device()?.clone();
-    let Some((table, _)) = persistent_single_adapter_table(&adapter, dtype, &device)? else {
-        return Ok(None);
-    };
-    let source_topk_ptr = tensor_ptr(&topk_ids, &device.cuda_stream())?.unwrap_or(0);
-    Ok(Some(PersistentDirectResource {
-        device,
-        layout,
-        configured: ConfiguredSite {
-            execution_id: execution.execution_id(),
-            site_id: site.id()?,
-            source_topk_ptr,
-            topk_ids,
-            adapter_ids: vec![Arc::as_ptr(&adapter) as usize],
-            token_slots: vec![0; execution.row_slots().len()],
-            adapters: vec![Arc::downgrade(&adapter)],
-        },
-        table,
-        adapter,
-    }))
+/// Everything one expert site's launches read, none of it chosen by which adapters a step routes.
+struct PreparedSite {
+    device: CudaDevice,
+    layout: RoutedLoraMetadataLayout,
+    table: Arc<ExpertSlotTable>,
+    row_slots: Tensor,
+    topk_ids: Tensor,
+    grouped: Option<Arc<Mutex<GroupedResources>>>,
 }
 
-fn configure_resource(
-    resource: &mut ExpertCudaResources,
-    execution_id: u64,
+fn grouped_resources(
+    execution: &LoraExecution,
     site: &LoraExpertSiteHandle,
-    adapters: &PreparedExpertAdapters,
-    weights: &Arc<CachedWeightTable>,
-    topk_ids: &Tensor,
-    source_topk_ptr: u64,
-) -> Result<Option<()>> {
+    layout: RoutedLoraMetadataLayout,
+    device: &CudaDevice,
+) -> Result<Arc<Mutex<GroupedResources>>> {
+    let key = ResourceKey {
+        device: site.device().location(),
+        epoch: execution.resident().epoch(),
+        num_tokens: layout.num_tokens(),
+        top_k: layout.top_k(),
+        num_experts: layout.num_experts(),
+        num_adapter_slots: layout.num_adapter_slots(),
+    };
+    let mut cache = execution.expert_cuda_cache();
+    if let Some(resource) = cache.resources.get(&key) {
+        return Ok(resource.clone());
+    }
+    super::execution::bail_if_capturing(site.device(), "routed LoRA grouped metadata")?;
+    if cache.resources.len() >= EXPERT_CUDA_CACHE_CAPACITY {
+        let stale = cache
+            .resources
+            .keys()
+            .find(|cached| cached.epoch != key.epoch)
+            .or_else(|| cache.resources.keys().next())
+            .copied();
+        if let Some(evicted) = stale {
+            cache.resources.remove(&evicted);
+        }
+    }
+    let resource = Arc::new(Mutex::new(GroupedResources {
+        metadata: RoutedLoraCudaMetadata::new(device, layout)?,
+        gate_up_scratch: None,
+        down_scratch: None,
+        configured: None,
+        metadata_builds: 0,
+    }));
+    cache.resources.insert(key, resource.clone());
+    Ok(resource)
+}
+
+// Rebuilds the pair-sorted metadata unless this forward already built it for the same routes.
+fn configure_grouped(
+    resource: &mut GroupedResources,
+    execution: &LoraExecution,
+    site: &LoraExpertSiteHandle,
+    prepared: &PreparedSite,
+) -> Result<()> {
+    let stream = prepared.device.cuda_stream();
     let site_id = site.id()?;
-    let adapter_ids = adapters
-        .slots
-        .iter()
-        .map(|(_, adapter)| Arc::as_ptr(adapter) as usize)
-        .collect::<Vec<_>>();
-    resource.weights.set_table(weights);
+    let source_topk_ptr = tensor_ptr(&prepared.topk_ids, &stream)?.unwrap_or(0);
+    // A warmup build is not part of the graph, so a capture has to record its own.
+    let capturing = crate::cuda_memory::stream_capturing(&prepared.device);
     if resource.configured.as_ref().is_some_and(|configured| {
-        configured.execution_id == execution_id
+        configured.execution_id == execution.execution_id()
             && configured.site_id == site_id
             && source_topk_ptr != 0
             && configured.source_topk_ptr == source_topk_ptr
-            && configured.adapter_ids == adapter_ids
-            && configured.token_slots == adapters.token_slots
+            && configured.capturing == capturing
     }) {
-        return Ok(Some(()));
+        return Ok(());
     }
-
-    let stream = resource.device.cuda_stream();
-    if resource.host_token_adapter_slots != adapters.token_slots {
-        resource
-            .device
-            .memcpy_htod(&adapters.token_slots, &mut resource.token_adapter_slots)?;
-        resource
-            .host_token_adapter_slots
-            .clone_from(&adapters.token_slots);
-        resource.token_slot_uploads += 1;
+    let (slots_storage, slots_layout) = prepared.row_slots.storage_and_layout();
+    let Storage::Cuda(slots_storage) = &*slots_storage else {
+        candle_core::bail!("routed LoRA row slots are not CUDA");
+    };
+    let (slots_ptr, _slots_guard) = slice_ptr_on_stream(
+        slots_storage.as_cuda_slice::<u32>()?,
+        slots_layout.start_offset(),
+        &stream,
+    );
+    let (topk_storage, topk_layout) = prepared.topk_ids.storage_and_layout();
+    let Storage::Cuda(topk_storage) = &*topk_storage else {
+        candle_core::bail!("normalized routed LoRA topk IDs are not CUDA");
+    };
+    let (topk_ptr, _topk_guard) = slice_ptr_on_stream(
+        topk_storage.as_cuda_slice::<u32>()?,
+        topk_layout.start_offset(),
+        &stream,
+    );
+    unsafe {
+        resource.metadata.build(slots_ptr, topk_ptr)?;
     }
-
-    if let Some(metadata) = &mut resource.metadata {
-        let (token_slots_ptr, _token_slots_guard) =
-            resource.token_adapter_slots.device_ptr(&stream);
-        let (topk_storage, topk_layout) = topk_ids.storage_and_layout();
-        let Storage::Cuda(topk_storage) = &*topk_storage else {
-            return Ok(None);
-        };
-        let topk_slice = topk_storage.as_cuda_slice::<u32>()?;
-        let (topk_ptr, _topk_guard) =
-            slice_ptr_on_stream(topk_slice, topk_layout.start_offset(), &stream);
-        unsafe {
-            metadata.build(token_slots_ptr, topk_ptr)?;
-        }
-        resource.metadata_builds += 1;
-    }
+    resource.metadata_builds += 1;
     resource.configured = Some(ConfiguredSite {
-        execution_id,
+        execution_id: execution.execution_id(),
         site_id,
         source_topk_ptr,
-        topk_ids: topk_ids.clone(),
-        adapter_ids,
-        token_slots: adapters.token_slots.clone(),
-        adapters: adapters
-            .slots
-            .iter()
-            .map(|(_, adapter)| Arc::downgrade(adapter))
-            .collect(),
+        capturing,
     });
-    Ok(Some(()))
+    Ok(())
 }
 
-fn with_prepared_resource<T>(
+fn prepare_site(
     execution: &LoraExecution,
     site: &LoraExpertSiteHandle,
     topk_ids: &Tensor,
     dtype: DType,
-    f: impl FnOnce(&mut ExpertCudaResources) -> Result<Option<T>>,
-) -> Result<Option<T>> {
-    if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+) -> Result<Option<PreparedSite>> {
+    if !supported_direct_dtype(dtype)
         || !topk_ids.device().is_cuda()
         || site.device().location() != topk_ids.device().location()
         || execution.row_slots().len() != topk_ids.dim(0)?
     {
         return Ok(None);
     }
-    let adapters = execution.prepared_expert_adapters(site)?;
-    if adapters.slots.is_empty() {
-        return Ok(None);
-    }
     let Some(topk_ids) = normalize_topk(topk_ids)? else {
         return Ok(None);
     };
     let (num_tokens, top_k) = topk_ids.dims2()?;
+    let device = topk_ids.device().as_cuda_device()?.clone();
+    let resident = execution.resident();
+    let table = resident.cuda_tables().expert(site.id()?, &device, || {
+        build_slot_table(execution, site, dtype, &device)
+    })?;
+    let Some(table) = table.filter(|table| table.dtype == dtype) else {
+        return Ok(None);
+    };
     let layout = RoutedLoraMetadataLayout::new(
         num_tokens,
         top_k,
         site.spec().num_experts(),
-        adapters.slots.len(),
+        resident.capacity(),
     )?;
-    let device = topk_ids.device().as_cuda_device()?;
-    let mut cache = execution.expert_cuda_cache();
-    let Some(weights) = cached_weight_table(&mut cache, &adapters, site, dtype, device)? else {
-        return Ok(None);
-    };
     let hidden = site.spec().hidden_size();
     let intermediate = site.spec().local_intermediate_size();
     #[cfg(feature = "cutile")]
-    let cutile_compute_major = Some(crate::cuda_device::cuda_device_info(device).major);
+    let cutile_compute_major = Some(crate::cuda_device::cuda_device_info(&device).major);
     #[cfg(not(feature = "cutile"))]
     let cutile_compute_major = None;
     let needs_metadata = [
         NativeDirectShape {
-            max_rank: weights.gate_up_rank,
+            max_rank: table.gate_up_rank,
             strongly_contracts_features: strongly_contracts_features(hidden, intermediate),
         },
         NativeDirectShape {
-            max_rank: weights.down_rank,
+            max_rank: table.down_rank,
             strongly_contracts_features: strongly_contracts_features(intermediate, hidden),
         },
     ]
     .into_iter()
     .filter(|shape| shape.max_rank != 0)
     .any(|shape| needs_grouped_metadata(layout, dtype, shape, cutile_compute_major));
-    let key = ResourceKey {
-        device: topk_ids.device().location(),
-        num_tokens,
-        top_k,
-        num_experts: site.spec().num_experts(),
-        num_adapter_slots: adapters.slots.len(),
-        needs_metadata,
+    let row_slots = execution.device_row_slots(topk_ids.device())?;
+    let mut prepared = PreparedSite {
+        device,
+        layout,
+        table,
+        row_slots,
+        topk_ids,
+        grouped: None,
     };
-    let source_topk_ptr = if topk_ids.dtype() == DType::U32 && topk_ids.is_contiguous() {
-        tensor_ptr(&topk_ids, &device.cuda_stream())?.unwrap_or(0)
-    } else {
-        0
-    };
-    if !cache.resources.contains_key(&key) && cache.resources.len() >= EXPERT_CUDA_CACHE_CAPACITY {
-        if let Some(evicted) = cache.resources.keys().next().copied() {
-            cache.resources.remove(&evicted);
-        }
+    if needs_metadata {
+        let resource = grouped_resources(execution, site, layout, &prepared.device)?;
+        execution.retain(resource.clone());
+        configure_grouped(
+            &mut resource.lock().expect("expert LoRA CUDA resource poisoned"),
+            execution,
+            site,
+            &prepared,
+        )?;
+        prepared.grouped = Some(resource);
     }
-    let resource = match cache.resources.entry(key) {
-        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            let token_adapter_slots = unsafe { device.alloc::<u32>(num_tokens)? };
-            let metadata = if needs_metadata {
-                Some(RoutedLoraCudaMetadata::new(device, layout)?)
-            } else {
-                None
-            };
-            entry.insert(ExpertCudaResources {
-                device: device.clone(),
-                layout,
-                token_adapter_slots,
-                host_token_adapter_slots: Vec::new(),
-                metadata,
-                weights: WeightResources::new(),
-                configured: None,
-                token_slot_uploads: 0,
-                metadata_builds: 0,
-            })
-        }
-    };
-    if configure_resource(
-        resource,
-        execution.execution_id(),
-        site,
-        &adapters,
-        &weights,
-        &topk_ids,
-        source_topk_ptr,
-    )?
-    .is_none()
-    {
-        return Ok(None);
-    }
-    f(resource)
+    Ok(Some(prepared))
 }
 
 fn validate_launch(
@@ -763,6 +520,8 @@ struct ProjectionRun<'a> {
     output_features: usize,
     output_row_stride: usize,
     output_slice_stride: usize,
+    // Only the direct kernel strides its output columns, so anything but 1 needs a decode-sized batch.
+    output_column_stride: usize,
     num_slices: usize,
     max_rank: usize,
     weight_slice_offset: usize,
@@ -770,15 +529,9 @@ struct ProjectionRun<'a> {
 }
 
 struct ProjectionCudaContext<'a> {
-    device: &'a CudaDevice,
-    metadata_layout: RoutedLoraMetadataLayout,
-    token_adapter_slots: Option<&'a CudaSlice<u32>>,
-    metadata: Option<&'a RoutedLoraCudaMetadata>,
-    configured: &'a ConfiguredSite,
-    table: &'a RoutedLoraCudaWeightTable,
-    scratch: &'a mut Option<CudaSlice<f32>>,
-    #[cfg(feature = "cutile")]
-    use_direct: bool,
+    prepared: &'a PreparedSite,
+    grouped: Option<MutexGuard<'a, GroupedResources>>,
+    projection: LoraExpertProjection,
 }
 
 fn launch_projection<T: RoutedLoraElement>(
@@ -787,6 +540,10 @@ fn launch_projection<T: RoutedLoraElement>(
     output_storage: &mut CudaStorage,
     output_layout: &Layout,
 ) -> Result<()> {
+    let prepared = context.prepared;
+    let device = &prepared.device;
+    let table = &prepared.table.table;
+    let metadata_layout = prepared.layout;
     let projection_layout = RoutedLoraProjectionLayout::new(
         run.input_features,
         run.output_features,
@@ -806,19 +563,19 @@ fn launch_projection<T: RoutedLoraElement>(
     }
     let output = output_storage.as_cuda_slice_mut::<T>()?;
 
-    let stream = context.device.cuda_stream();
+    let stream = device.cuda_stream();
     let (input_ptr, _input_guard) =
         slice_ptr_on_stream(input_slice, input_layout.start_offset(), &stream);
     let (output_ptr, output_guard) =
         slice_ptr_mut_on_stream(output, output_layout.start_offset(), &stream);
-    let (token_slots_ptr, _token_slots_guard) = match context.token_adapter_slots {
-        Some(token_adapter_slots) => {
-            let (pointer, guard) = token_adapter_slots.device_ptr(&stream);
-            (pointer, Some(guard))
-        }
-        None => (0, None),
+    let (slots_storage, slots_layout) = prepared.row_slots.storage_and_layout();
+    let Storage::Cuda(slots_storage) = &*slots_storage else {
+        candle_core::bail!("routed LoRA row slots are not CUDA");
     };
-    let (topk_storage, topk_layout) = context.configured.topk_ids.storage_and_layout();
+    let slots_slice = slots_storage.as_cuda_slice::<u32>()?;
+    let (token_slots_ptr, _token_slots_guard) =
+        slice_ptr_on_stream(slots_slice, slots_layout.start_offset(), &stream);
+    let (topk_storage, topk_layout) = prepared.topk_ids.storage_and_layout();
     let Storage::Cuda(topk_storage) = &*topk_storage else {
         candle_core::bail!("normalized routed LoRA topk IDs are not CUDA");
     };
@@ -840,57 +597,6 @@ fn launch_projection<T: RoutedLoraElement>(
         }
         None => (0, None),
     };
-    let adapters = context
-        .configured
-        .adapters
-        .iter()
-        .map(Weak::upgrade)
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| candle_core::Error::msg("routed LoRA adapter expired before launch"))?;
-    let mut weight_storage = Vec::new();
-    for adapter in &adapters {
-        for slice in run.weight_slice_offset..run.weight_slice_offset + run.num_slices {
-            let projection = match slice {
-                0 => LoraExpertProjection::Gate,
-                1 => LoraExpertProjection::Up,
-                2 => LoraExpertProjection::Down,
-                _ => candle_core::bail!("invalid routed LoRA descriptor slice"),
-            };
-            if let Some(weights) = adapter.projection(projection) {
-                weight_storage.push((weights.a().storage_and_layout(), weights.a().dtype()));
-                weight_storage.push((weights.b().storage_and_layout(), weights.b().dtype()));
-                weight_storage.push((
-                    weights.scales().storage_and_layout(),
-                    weights.scales().dtype(),
-                ));
-            }
-        }
-    }
-    let mut _weight_guards = Vec::with_capacity(weight_storage.len());
-    for ((storage, layout), dtype) in &weight_storage {
-        let Storage::Cuda(storage) = &**storage else {
-            candle_core::bail!("routed LoRA adapter weights are not CUDA");
-        };
-        let (_, guard) = match dtype {
-            DType::F32 => slice_ptr_on_stream(
-                storage.as_cuda_slice::<f32>()?,
-                layout.start_offset(),
-                &stream,
-            ),
-            DType::F16 => slice_ptr_on_stream(
-                storage.as_cuda_slice::<f16>()?,
-                layout.start_offset(),
-                &stream,
-            ),
-            DType::BF16 => slice_ptr_on_stream(
-                storage.as_cuda_slice::<bf16>()?,
-                layout.start_offset(),
-                &stream,
-            ),
-            dtype => candle_core::bail!("invalid routed LoRA weight dtype {dtype:?}"),
-        };
-        _weight_guards.push(guard);
-    }
 
     let native_shape = NativeDirectShape {
         max_rank: run.max_rank,
@@ -901,27 +607,27 @@ fn launch_projection<T: RoutedLoraElement>(
     };
     #[cfg(feature = "cutile")]
     let native_over_cutile = prefer_native_over_cutile(
-        crate::cuda_device::cuda_device_info(context.device).major,
-        context.metadata_layout,
+        crate::cuda_device::cuda_device_info(device).major,
+        metadata_layout,
         run.input.dtype(),
         native_shape,
     );
+    #[cfg(feature = "cutile")]
+    let use_direct = prefer_unsorted_direct(metadata_layout, run.input.dtype(), run.max_rank);
 
     unsafe {
         #[cfg(feature = "cutile")]
         let cutile_launched = if run.input.dtype() != DType::BF16 || native_over_cutile {
             false
-        } else if context.use_direct
-            && !prefer_small_batch_direct(context.metadata_layout, run.max_rank)
-        {
+        } else if use_direct && !prefer_small_batch_direct(metadata_layout, run.max_rank) {
             matches!(
                 crate::cutile::try_cutile_routed_lora_no_sort(
-                    context.device,
-                    context.metadata_layout,
-                    context.token_adapter_slots,
+                    device,
+                    metadata_layout,
+                    Some((slots_slice, slots_layout.start_offset())),
                     topk_slice,
                     topk_layout.start_offset(),
-                    context.table,
+                    table,
                     crate::cutile::CutileRoutedLoraLaunch {
                         input: input_ptr,
                         output: output_ptr,
@@ -935,12 +641,16 @@ fn launch_projection<T: RoutedLoraElement>(
                 )?,
                 crate::cutile::CutileRoutedLoraStatus::Launched
             )
-        } else if !context.use_direct {
+        } else if !use_direct {
             matches!(
                 crate::cutile::try_cutile_routed_lora(
-                    context.device,
-                    context.metadata.expect("grouped routed LoRA metadata"),
-                    context.table,
+                    device,
+                    &context
+                        .grouped
+                        .as_ref()
+                        .expect("grouped routed LoRA metadata")
+                        .metadata,
+                    table,
                     crate::cutile::CutileRoutedLoraLaunch {
                         input: input_ptr,
                         output: output_ptr,
@@ -961,7 +671,7 @@ fn launch_projection<T: RoutedLoraElement>(
         let cutile_launched = false;
 
         if !cutile_launched {
-            if prefer_native_direct(context.metadata_layout, run.input.dtype(), native_shape) {
+            if prefer_native_direct(metadata_layout, run.input.dtype(), native_shape) {
                 let launch = RoutedLoraDirectLaunch {
                     input: input_ptr,
                     output: output_ptr,
@@ -971,32 +681,48 @@ fn launch_projection<T: RoutedLoraElement>(
                     route_output_rows: 0,
                     route_output_scales: routed_weights_ptr,
                     dtype: run.input.dtype(),
-                    metadata: context.metadata_layout,
+                    metadata: metadata_layout,
                     projection: projection_layout,
                     weight_slice_offset: run.weight_slice_offset,
                     output_splits: None,
+                    output_column_stride: run.output_column_stride,
                 };
-                launch_routed_lora_direct(context.table, launch)?;
+                launch_routed_lora_direct(table, launch)?;
             } else {
-                let scratch_elements = context
-                    .metadata_layout
-                    .hidden_elements(run.num_slices, run.max_rank)?;
-                if context
-                    .scratch
+                let grouped = context
+                    .grouped
+                    .as_mut()
+                    .expect("grouped routed LoRA metadata");
+                let GroupedResources {
+                    metadata,
+                    gate_up_scratch,
+                    down_scratch,
+                    ..
+                } = &mut **grouped;
+                let scratch = match context.projection {
+                    LoraExpertProjection::Gate | LoraExpertProjection::Up => gate_up_scratch,
+                    LoraExpertProjection::Down => down_scratch,
+                };
+                let scratch_elements =
+                    metadata_layout.hidden_elements(run.num_slices, run.max_rank)?;
+                if scratch
                     .as_ref()
                     .is_none_or(|scratch| scratch.len() < scratch_elements)
                 {
-                    *context.scratch = Some(context.device.alloc::<f32>(scratch_elements)?);
+                    super::execution::bail_if_capturing(
+                        run.input.device(),
+                        "routed LoRA grouped scratch",
+                    )?;
+                    *scratch = Some(device.alloc::<f32>(scratch_elements)?);
                 }
-                let (hidden_ptr, hidden_guard) = context
-                    .scratch
+                let (hidden_ptr, hidden_guard) = scratch
                     .as_mut()
                     .map(|scratch| slice_ptr_mut_on_stream(scratch, 0, &stream))
                     .map(|(pointer, guard)| (pointer, Some(guard)))
                     .unwrap_or((0, None));
                 launch_routed_lora_grouped(
-                    context.metadata.expect("grouped routed LoRA metadata"),
-                    context.table,
+                    metadata,
+                    table,
                     RoutedLoraGroupedLaunch {
                         input: input_ptr,
                         hidden: hidden_ptr,
@@ -1042,79 +768,29 @@ impl InplaceOp1 for RoutedLoraInplace<'_> {
     }
 }
 
-fn run_projection(context: ProjectionCudaContext<'_>, run: ProjectionRun<'_>) -> Result<Tensor> {
+fn run_projection(
+    prepared: &PreparedSite,
+    projection: LoraExpertProjection,
+    run: ProjectionRun<'_>,
+) -> Result<Tensor> {
     let output = if run.in_place {
         run.base_output.clone()
     } else {
         run.base_output.copy()?
+    };
+    let context = ProjectionCudaContext {
+        prepared,
+        grouped: prepared
+            .grouped
+            .as_ref()
+            .map(|grouped| grouped.lock().expect("expert LoRA CUDA resource poisoned")),
+        projection,
     };
     output.inplace_op1(&RoutedLoraInplace {
         context: RefCell::new(context),
         run: &run,
     })?;
     Ok(output)
-}
-
-fn run_persistent_direct(
-    resource: &PersistentDirectResource,
-    run: ProjectionRun<'_>,
-) -> Result<Tensor> {
-    let mut scratch = None;
-    let context = ProjectionCudaContext {
-        device: &resource.device,
-        metadata_layout: resource.layout,
-        token_adapter_slots: None,
-        metadata: None,
-        configured: &resource.configured,
-        table: &resource.table,
-        scratch: &mut scratch,
-        #[cfg(feature = "cutile")]
-        use_direct: true,
-    };
-    run_projection(context, run)
-}
-
-fn run_for_dtype(
-    resource: &mut ExpertCudaResources,
-    projection: LoraExpertProjection,
-    run: ProjectionRun<'_>,
-) -> Result<Tensor> {
-    let ExpertCudaResources {
-        device,
-        layout,
-        token_adapter_slots,
-        metadata,
-        weights,
-        configured,
-        ..
-    } = resource;
-    let table = weights
-        .table
-        .as_ref()
-        .expect("active routed LoRA projection table");
-    let scratch = match projection {
-        LoraExpertProjection::Gate | LoraExpertProjection::Up => &mut weights.gate_up_scratch,
-        LoraExpertProjection::Down => &mut weights.down_scratch,
-    };
-    let configured = configured
-        .as_ref()
-        .expect("routed LoRA resource is configured");
-    #[cfg(feature = "cutile")]
-    let use_direct = prefer_unsorted_direct(*layout, run.input.dtype(), run.max_rank);
-    run_projection(
-        ProjectionCudaContext {
-            device,
-            metadata_layout: *layout,
-            token_adapter_slots: Some(token_adapter_slots),
-            metadata: metadata.as_ref(),
-            configured,
-            table,
-            scratch,
-            #[cfg(feature = "cutile")]
-            use_direct,
-        },
-        run,
-    )
 }
 
 pub(super) fn try_add_delta(
@@ -1131,70 +807,49 @@ pub(super) fn try_add_delta(
         routed_weights,
         input_mode,
     } = delta;
-    if *projection != LoraExpertProjection::Down
-        || !validate_launch(
-            site,
-            input,
-            base_output,
-            topk_ids,
-            *projection,
-            *input_mode,
-            *routed_weights,
-        )?
-    {
+    if !validate_launch(
+        site,
+        input,
+        base_output,
+        topk_ids,
+        *projection,
+        *input_mode,
+        *routed_weights,
+    )? {
         return Ok(None);
     }
     let (_, output_features) = site.spec().projection_shape(*projection);
-    if let Some(resource) = persistent_direct_resource(execution, site, topk_ids, input.dtype())? {
-        let Some(weights) = resource.adapter.down() else {
-            return Ok(Some(base_output.clone()));
-        };
-        if prefer_unsorted_direct(resource.layout, input.dtype(), weights.rank()) {
-            return run_persistent_direct(
-                &resource,
-                ProjectionRun {
-                    input,
-                    base_output,
-                    routed_weights: *routed_weights,
-                    input_mode: routed_input_mode(*input_mode),
-                    input_features: input.dim(candle_core::D::Minus1)?,
-                    output_features,
-                    output_row_stride: output_features,
-                    output_slice_stride: 0,
-                    num_slices: 1,
-                    max_rank: weights.rank(),
-                    weight_slice_offset: 2,
-                    in_place,
-                },
-            )
-            .map(Some);
-        }
+    let Some(prepared) = prepare_site(execution, site, topk_ids, input.dtype())? else {
+        return Ok(None);
+    };
+    let (max_rank, weight_slice_offset) = match projection {
+        LoraExpertProjection::Gate => (prepared.table.gate_up_rank, 0),
+        LoraExpertProjection::Up => (prepared.table.gate_up_rank, 1),
+        LoraExpertProjection::Down => (prepared.table.down_rank, 2),
+    };
+    if max_rank == 0 {
+        return Ok(Some(base_output.clone()));
     }
-    with_prepared_resource(execution, site, topk_ids, input.dtype(), |resource| {
-        if !resource.weights.down_active {
-            return Ok(Some(base_output.clone()));
-        }
-        let max_rank = resource.weights.down_rank;
-        run_for_dtype(
-            resource,
-            *projection,
-            ProjectionRun {
-                input,
-                base_output,
-                routed_weights: *routed_weights,
-                input_mode: routed_input_mode(*input_mode),
-                input_features: input.dim(candle_core::D::Minus1)?,
-                output_features,
-                output_row_stride: output_features,
-                output_slice_stride: 0,
-                num_slices: 1,
-                max_rank,
-                weight_slice_offset: 2,
-                in_place,
-            },
-        )
-        .map(Some)
-    })
+    run_projection(
+        &prepared,
+        *projection,
+        ProjectionRun {
+            input,
+            base_output,
+            routed_weights: *routed_weights,
+            input_mode: routed_input_mode(*input_mode),
+            input_features: input.dim(candle_core::D::Minus1)?,
+            output_features,
+            output_row_stride: output_features,
+            output_slice_stride: 0,
+            output_column_stride: 1,
+            num_slices: 1,
+            max_rank,
+            weight_slice_offset,
+            in_place,
+        },
+    )
+    .map(Some)
 }
 
 fn gate_up_for_kernel(
@@ -1248,6 +903,42 @@ pub(super) fn try_add_gate_up_delta_combined(
     topk_ids: &Tensor,
     in_place: bool,
 ) -> Result<Option<Tensor>> {
+    let output = try_add_gate_up_delta_packed(
+        execution,
+        site,
+        GateUpRun {
+            input,
+            base_gate_up,
+            topk_ids,
+            in_place,
+            keep_order: false,
+        },
+    )?;
+    Ok(output.map(|(gate_up, _)| gate_up))
+}
+
+pub(super) struct GateUpRun<'a> {
+    pub(super) input: &'a Tensor,
+    pub(super) base_gate_up: &'a Tensor,
+    pub(super) topk_ids: &'a Tensor,
+    pub(super) in_place: bool,
+    /// Lets the result stay in the site's own gate/up order when that saves reordering it.
+    pub(super) keep_order: bool,
+}
+
+/// The gate/up values with their deltas added, and the order they come back in.
+pub(super) fn try_add_gate_up_delta_packed(
+    execution: &LoraExecution,
+    site: &LoraExpertSiteHandle,
+    run: GateUpRun<'_>,
+) -> Result<Option<(Tensor, LoraGateUpOrder)>> {
+    let GateUpRun {
+        input,
+        base_gate_up,
+        topk_ids,
+        in_place,
+        keep_order,
+    } = run;
     let intermediate = site.spec().local_intermediate_size();
     let expected = topk_ids.elem_count() * intermediate * 2;
     if input.dims2()? != (topk_ids.dim(0)?, site.spec().hidden_size())
@@ -1264,71 +955,42 @@ pub(super) fn try_add_gate_up_delta_combined(
     {
         return Ok(None);
     }
-    let base_gate_up = gate_up_for_kernel(site, base_gate_up, topk_ids)?;
-    let persistent = persistent_direct_resource(execution, site, topk_ids, input.dtype())?;
-    let persistent_rank = persistent
-        .as_ref()
-        .map(|resource| {
-            [resource.adapter.gate(), resource.adapter.up()]
-                .into_iter()
-                .flatten()
-                .map(LoraExpertProjectionWeights::rank)
-                .max()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-    if persistent.is_some() && persistent_rank == 0 {
-        return Ok(Some(base_gate_up));
-    }
-    let output = if persistent.as_ref().is_some_and(|resource| {
-        prefer_unsorted_direct(resource.layout, input.dtype(), persistent_rank)
-    }) {
-        let resource = persistent.as_ref().expect("checked persistent resource");
-        Some(run_persistent_direct(
-            resource,
-            ProjectionRun {
-                input,
-                base_output: &base_gate_up,
-                routed_weights: None,
-                input_mode: RoutedLoraInputMode::TokenRows,
-                input_features: site.spec().hidden_size(),
-                output_features: intermediate,
-                output_row_stride: intermediate * 2,
-                output_slice_stride: intermediate,
-                num_slices: 2,
-                max_rank: persistent_rank,
-                weight_slice_offset: 0,
-                in_place,
-            },
-        )?)
-    } else {
-        with_prepared_resource(execution, site, topk_ids, input.dtype(), |resource| {
-            if !resource.weights.gate_up_active {
-                return Ok(Some(base_gate_up.clone()));
-            }
-            let max_rank = resource.weights.gate_up_rank;
-            run_for_dtype(
-                resource,
-                LoraExpertProjection::Gate,
-                ProjectionRun {
-                    input,
-                    base_output: &base_gate_up,
-                    routed_weights: None,
-                    input_mode: RoutedLoraInputMode::TokenRows,
-                    input_features: site.spec().hidden_size(),
-                    output_features: intermediate,
-                    output_row_stride: intermediate * 2,
-                    output_slice_stride: intermediate,
-                    num_slices: 2,
-                    max_rank,
-                    weight_slice_offset: 0,
-                    in_place,
-                },
-            )
-            .map(Some)
-        })?
+    let Some(prepared) = prepare_site(execution, site, topk_ids, input.dtype())? else {
+        return Ok(None);
     };
-    Ok(output)
+    let max_rank = prepared.table.gate_up_rank;
+    let interleaved = keep_order
+        && site.spec().gate_up_order() == LoraGateUpOrder::Interleaved
+        && (max_rank == 0 || prefer_small_batch_direct(prepared.layout, max_rank));
+    let (base_gate_up, order, output_slice_stride, output_column_stride) = if interleaved {
+        (base_gate_up.clone(), LoraGateUpOrder::Interleaved, 1, 2)
+    } else {
+        let base_gate_up = gate_up_for_kernel(site, base_gate_up, topk_ids)?;
+        (base_gate_up, LoraGateUpOrder::Concatenated, intermediate, 1)
+    };
+    if max_rank == 0 {
+        return Ok(Some((base_gate_up, order)));
+    }
+    let output = run_projection(
+        &prepared,
+        LoraExpertProjection::Gate,
+        ProjectionRun {
+            input,
+            base_output: &base_gate_up,
+            routed_weights: None,
+            input_mode: RoutedLoraInputMode::TokenRows,
+            input_features: site.spec().hidden_size(),
+            output_features: intermediate,
+            output_row_stride: intermediate * 2,
+            output_slice_stride,
+            output_column_stride,
+            num_slices: 2,
+            max_rank,
+            weight_slice_offset: 0,
+            in_place,
+        },
+    )?;
+    Ok(Some((output, order)))
 }
 
 pub(super) fn try_add_gate_up_delta(
@@ -1500,16 +1162,5 @@ mod tests {
             ));
         }
         Ok(())
-    }
-
-    #[test]
-    fn weak_identity_rejects_expired_and_reordered_entries() {
-        let first = Arc::new(1u8);
-        let second = Arc::new(2u8);
-        let cached = vec![Arc::downgrade(&first), Arc::downgrade(&second)];
-        assert!(weak_identity_matches(&cached, &[&first, &second]));
-        assert!(!weak_identity_matches(&cached, &[&second, &first]));
-        drop(first);
-        assert!(!weak_identity_matches(&cached, &[&second, &second]));
     }
 }

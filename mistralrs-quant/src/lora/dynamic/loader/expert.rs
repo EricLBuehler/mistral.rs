@@ -374,6 +374,15 @@ pub(super) fn plan_expert_site(
 ) -> Result<Option<ExpertSiteLoadPlan>> {
     let gate_up_path = format!("{}.gate_up_proj", meta.path);
     let down_path = format!("{}.down_proj", meta.path);
+    // PEFT nests one wrapper per targeted parameter: the outer owns the bare keys, the inner sits under base_layer.
+    let bare_is_down = config.targets_parameter(&down_path);
+    let mut gate_up_tensor_paths = vec![format!("{}.base_layer", meta.path), gate_up_path.clone()];
+    let mut down_tensor_paths = vec![down_path.clone()];
+    if bare_is_down {
+        down_tensor_paths.push(meta.path.to_string());
+    } else {
+        gate_up_tensor_paths.push(meta.path.to_string());
+    }
     let gate_up = fused_pair_plan(
         meta,
         config,
@@ -381,7 +390,7 @@ pub(super) fn plan_expert_site(
         weights,
         FusedPairSpec {
             projection_path: &gate_up_path,
-            tensor_paths: &[format!("{}.base_layer", meta.path), gate_up_path.clone()],
+            tensor_paths: &gate_up_tensor_paths,
             input: meta.hidden_size,
             output: meta
                 .intermediate_size
@@ -396,7 +405,7 @@ pub(super) fn plan_expert_site(
         weights,
         FusedPairSpec {
             projection_path: &down_path,
-            tensor_paths: &[meta.path.to_string(), down_path.clone()],
+            tensor_paths: &down_tensor_paths,
             input: meta.intermediate_size,
             output: meta.hidden_size,
         },
@@ -613,8 +622,9 @@ fn load_fused_b(
                     &pair.b_name,
                     shard,
                 )?
-                .reshape((local_output, meta.num_experts, pair.rank))?
-                .permute((1, 0, 2))?
+                // PEFT lays flat B columns out rank-major: column = rank_index * experts + expert.
+                .reshape((local_output, pair.rank, meta.num_experts))?
+                .permute((2, 0, 1))?
                 .contiguous()?
                 .to_device(meta.device)
         }
@@ -853,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_flat_fused_b_with_expert_major_rank_columns_after_tp_slice() -> Result<()> {
+    fn loads_flat_fused_b_with_rank_major_columns_after_tp_slice() -> Result<()> {
         let device = Device::Cpu;
         let name = "model.layers.0.mlp.experts.lora_B.weight";
         let backend = HashMap::from([(
@@ -883,8 +893,8 @@ mod tests {
         assert_eq!(
             loaded.to_vec3::<f32>()?,
             vec![
-                vec![vec![12., 13., 14.], vec![18., 19., 20.]],
-                vec![vec![15., 16., 17.], vec![21., 22., 23.]],
+                vec![vec![12., 14., 16.], vec![18., 20., 22.]],
+                vec![vec![13., 15., 17.], vec![19., 21., 23.]],
             ]
         );
         Ok(())
@@ -1115,6 +1125,40 @@ mod tests {
             down_delta.to_vec3::<f32>()?,
             vec![vec![vec![480., 640.], vec![2852., 3772.]]]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bare_keys_follow_the_only_targeted_parameter() -> Result<()> {
+        let device = Device::Cpu;
+        let root = "model.layers.0.mlp.experts";
+        for (parameter, input, output) in [("gate_up_proj", 2, 8), ("down_proj", 4, 2)] {
+            let backend = HashMap::from([
+                (
+                    format!("{root}.lora_A.weight"),
+                    Tensor::ones((2, input), DType::F32, &device)?,
+                ),
+                (
+                    format!("{root}.lora_B.weight"),
+                    Tensor::ones((output, 2), DType::F32, &device)?,
+                ),
+            ]);
+            let weights = ShardedSafeTensors::wrap(backend, DType::F32, device.clone());
+            let tensors = AdapterTensorIndex::new(weights.tensor_names().unwrap());
+            let config = config(serde_json::json!({
+                "r": 1,
+                "lora_alpha": 1,
+                "target_parameters": [format!("mlp.experts.{parameter}")]
+            }));
+            let site = meta(&device, GateUpOrder::Concatenated);
+            let plan = plan_expert_site(site, &config, &tensors, &weights)?.expect("expert plan");
+            assert_eq!(plan.consumed().len(), 2);
+            let loaded = load_expert_site(site, plan, &weights)?;
+            let is_gate_up = parameter == "gate_up_proj";
+            assert_eq!(loaded.gate.is_some(), is_gate_up);
+            assert_eq!(loaded.up.is_some(), is_gate_up);
+            assert_eq!(loaded.down.is_some(), !is_gate_up);
+        }
         Ok(())
     }
 

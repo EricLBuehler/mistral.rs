@@ -8,7 +8,7 @@ use super::{
     logging::log_attach, SpeculativeAttachInfo, SpeculativeBatchObservation, SpeculativeBatchPlan,
     SpeculativeCommitRow, SpeculativeConfig, SpeculativeGraphPlan, SpeculativePrefillCtx,
     SpeculativeProposalBatch, SpeculativeProposeBatchCtx, SpeculativeProposePreparation,
-    SpeculativeProposePrepareCtx,
+    SpeculativeProposePrepareCtx, SpeculativeSkipCtx,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,19 +32,19 @@ impl SpeculativePrefixReplay {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpeculativePrefixCheckpointPolicy {
     fallback_replay: SpeculativePrefixReplay,
-    text_auxiliary_state: bool,
+    auxiliary_state: bool,
 }
 
 impl SpeculativePrefixCheckpointPolicy {
-    pub fn new(fallback_replay: SpeculativePrefixReplay, text_auxiliary_state: bool) -> Self {
+    pub fn new(fallback_replay: SpeculativePrefixReplay, auxiliary_state: bool) -> Self {
         Self {
             fallback_replay,
-            text_auxiliary_state,
+            auxiliary_state,
         }
     }
 
-    pub fn replay_for(self, modality_signature: u8) -> SpeculativePrefixReplay {
-        if self.uses_auxiliary_state(modality_signature) {
+    pub fn replay(self) -> SpeculativePrefixReplay {
+        if self.auxiliary_state {
             SpeculativePrefixReplay::NotRequired
         } else {
             self.fallback_replay
@@ -55,8 +55,8 @@ impl SpeculativePrefixCheckpointPolicy {
         self.fallback_replay
     }
 
-    pub fn uses_auxiliary_state(self, modality_signature: u8) -> bool {
-        self.text_auxiliary_state && modality_signature == 0
+    pub fn uses_auxiliary_state(self) -> bool {
+        self.auxiliary_state
     }
 }
 
@@ -213,6 +213,11 @@ pub trait SpeculativeTargetMixin {
         self.flush_recurrent_speculative_transitions(seq_ids)
     }
 
+    /// The step decodes without drafting although the last target forward could have been drafted from.
+    fn speculative_skip_step(&mut self, ctx: SpeculativeSkipCtx<'_>) -> Result<()> {
+        self.speculative_bypass(ctx.seq_ids)
+    }
+
     fn release_speculative_sequences(&mut self, seq_ids: &[usize]) -> Result<()> {
         self.flush_recurrent_speculative_transitions(seq_ids)
     }
@@ -266,7 +271,8 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     use super::{
-        clamp_speculative_prefix_cache_hit, SpeculativePrefixReplay, SpeculativeTargetMixin,
+        clamp_speculative_prefix_cache_hit, SpeculativePrefixCheckpointPolicy,
+        SpeculativePrefixReplay, SpeculativeTargetMixin,
     };
 
     struct NoSpeculativeProposer;
@@ -309,6 +315,19 @@ mod tests {
             clamp_speculative_prefix_cache_hit(4096, 32, SpeculativePrefixReplay::Full),
             0
         );
+    }
+
+    #[test]
+    fn auxiliary_state_replaces_the_fallback_replay() {
+        let fallback = SpeculativePrefixReplay::Full;
+        let checkpointed = SpeculativePrefixCheckpointPolicy::new(fallback, true);
+        assert!(checkpointed.uses_auxiliary_state());
+        assert_eq!(checkpointed.replay(), SpeculativePrefixReplay::NotRequired);
+        assert_eq!(checkpointed.fallback_replay(), fallback);
+
+        let replayed = SpeculativePrefixCheckpointPolicy::new(fallback, false);
+        assert!(!replayed.uses_auxiliary_state());
+        assert_eq!(replayed.replay(), fallback);
     }
 
     #[test]

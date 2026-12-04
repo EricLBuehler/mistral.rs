@@ -14,6 +14,10 @@ __global__ void indexed_row_copy_kernel(const T *src, T *dst,
   }
   int row = static_cast<int>(idx / row_elements);
   int64_t column = idx - static_cast<int64_t>(row) * row_elements;
+  // GDN_PAD_SLOT: padded decode-graph rows carry no destination
+  if (dst_rows[row] == UINT32_MAX) {
+    return;
+  }
   dst[static_cast<int64_t>(dst_rows[row]) * row_elements + column] = src[idx];
 }
 

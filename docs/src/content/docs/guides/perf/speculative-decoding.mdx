@@ -47,7 +47,7 @@ For a built-in head, pass `.with_mtp_config(mistralrs::MtpConfig::builtin(None))
 </TabItem>
 </Tabs>
 
-Speculative decoding is set when the model loads, and then every request uses it. There's no per-request switch. It works with batched requests and constrained decoding, but it needs [paged attention](/guides/perf/paged-attention/), so it doesn't run on CPU or with `--paged-attn off`, and it can't be combined with dynamic LoRA.
+Speculative decoding is set when the model loads, and then every request uses it. There's no per-request switch. It works with batched requests, constrained decoding, and [LoRA adapters](/guides/customize/lora-adapters/), but it needs [paged attention](/guides/perf/paged-attention/), so it doesn't run on CPU or with `--paged-attn off`.
 
 ## How much it helps
 

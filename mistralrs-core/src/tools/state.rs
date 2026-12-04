@@ -3,7 +3,8 @@ use llguidance::api::TopLevelGrammar;
 
 use crate::tools::{
     strategy::{
-        AtemToolCallStrategy, HarmonyToolCallStrategy, TextToolCallStrategy, ToolCallStrategy,
+        AtemToolCallStrategy, HarmonyToolCallStrategy, InklingToolCallStrategy,
+        TextToolCallStrategy, ToolCallStrategy,
     },
     ToolCallFormat, ToolCallResponse, ToolCallingMatcher, ToolChoice,
 };
@@ -102,6 +103,13 @@ impl ToolCallState {
                     None
                 }))
             }
+            Some(ToolCallFormat::Inkling) => Box::new(InklingToolCallStrategy::new(
+                if matcher.allows_tool_call() {
+                    matcher.tools()
+                } else {
+                    None
+                },
+            )),
             _ => Box::new(TextToolCallStrategy::new(preferred_format)),
         };
         Ok(Self {

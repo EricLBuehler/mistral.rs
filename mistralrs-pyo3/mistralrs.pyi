@@ -177,7 +177,8 @@ class ChatCompletionRequest:
     Reasoning controls:
 
     - `reasoning_effort` accepts `off`, `low`, `medium`, `high`, and `xhigh`. `none` means `off` and
-      `max` means `xhigh`. Case and surrounding spaces are ignored.
+      `max` means `xhigh`. Inkling 2 models also take `minimal`. Case and surrounding spaces are
+      ignored.
     - If you set neither control, thinking is on for text output and off for speech output.
     - Contradictory values, such as `enable_thinking=False` with `reasoning_effort="high"`, raise `ValueError`.
     - `reasoning_max_tokens` caps reasoning before the engine closes the reasoning section and continues with the answer.
@@ -256,7 +257,7 @@ class ChatCompletionRequest:
     truncate_sequence: bool = False
     """If the prompt is too long for the model, drop tokens from its start instead of failing."""
     reasoning_effort: (
-        Literal["off", "none", "low", "medium", "high", "xhigh", "max"] | None
+        Literal["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"] | None
     ) = None
     """How much a reasoning model thinks. See the reasoning controls above."""
     max_tool_rounds: int | None = None
@@ -495,6 +496,7 @@ class MultimodalArchitecture(Enum):
     Gemma4 = "Gemma4"
     MuseGlimmer = "MuseGlimmer"
     DiffusionGemma = "DiffusionGemma"
+    Inkling2 = "Inkling2"
 
 @dataclass
 class DiffusionArchitecture(Enum):

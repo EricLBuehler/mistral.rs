@@ -1914,20 +1914,101 @@ pub(crate) mod tests {
         }
     }
 
+    struct TokenizerEnv(toktrie::TokTrie);
+    impl toktrie::TokenizerEnv for TokenizerEnv {
+        fn tok_trie(&self) -> &toktrie::TokTrie {
+            &self.0
+        }
+        fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<u32> {
+            self.0.greedy_tokenize(bytes)
+        }
+        fn tokenize_is_canonical(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn inkling_required_grammar_ends_the_turn_after_the_call() {
+        use crate::tools::parsers::inkling::{
+            MESSAGE_END, MESSAGE_START, TOOL_CALL_START, TURN_END,
+        };
+        let mut tokens = (0_u8..=127).map(|byte| vec![byte]).collect::<Vec<_>>();
+        let pad = u32::try_from(tokens.len()).unwrap();
+        for marker in [
+            "<|endoftext|>",
+            MESSAGE_START,
+            MESSAGE_END,
+            TURN_END,
+            TOOL_CALL_START,
+        ] {
+            let mut bytes = vec![toktrie::TokTrie::SPECIAL_TOKEN_MARKER];
+            bytes.extend_from_slice(marker.as_bytes());
+            tokens.push(bytes);
+        }
+        let trie = toktrie::TokTrie::from(
+            &toktrie::TokRxInfo::new(u32::try_from(tokens.len()).unwrap(), pad),
+            &tokens,
+        );
+        let special = |marker: &str| trie.get_special_token(marker).unwrap();
+        let eos = [special(TURN_END)];
+        let env: toktrie::TokEnv = Arc::new(TokenizerEnv(trie.clone()));
+        let factory = Arc::new(llguidance::ParserFactory::new_simple(&env).unwrap());
+        let tools = [weather_tool()];
+        let format = Some(crate::tools::ToolCallFormat::Inkling);
+
+        let mut seq = terminal_test_sequence(vec![], Some(256), false);
+        let mut state = ToolCallState::new(ToolChoice::Required, Some(&tools), format).unwrap();
+        let mut grammar = state.maybe_force_required_grammar(0, 256, true).unwrap();
+        crate::tools::specialize_tool_call_grammar(&mut grammar, &trie);
+        let mut matcher =
+            crate::pipeline::llg::constraint_from_llg_grammar(&factory, grammar).unwrap();
+        let mut call = vec![special(MESSAGE_START)];
+        call.extend(trie.greedy_tokenize(b"get_weather"));
+        call.push(special(TOOL_CALL_START));
+        call.extend(trie.greedy_tokenize(br#"{"name":"get_weather","args":{}}"#));
+        call.push(special(MESSAGE_END));
+        for token in call {
+            matcher.consume_token(token).unwrap();
+            state.observe_token(token, &trie.decode(&[token]));
+        }
+        state.mark_grammar_active(true);
+        seq.tool_call_state = Some(state);
+        seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
+
+        let mut logits = vec![0.0; trie.vocab_size()];
+        logits[usize::from(b'a')] = 10.0;
+        let logits =
+            Tensor::from_vec(logits, (1, 1, trie.vocab_size()), &candle_core::Device::Cpu).unwrap();
+        let sampled = sample_sequence(
+            logits,
+            &mut seq,
+            false,
+            Some(&eos),
+            Some(factory),
+            1024,
+            Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(0))),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sampled.token, eos[0]);
+        assert!(matches!(seq.recognizer, SequenceRecognizer::None));
+        assert_eq!(
+            seq.is_done(sampled.token, Some(&eos), 1024),
+            Some(StopReason::Eos)
+        );
+        let mut state = seq.tool_call_state.take().unwrap();
+        state.observe_token(sampled.token, TURN_END.as_bytes());
+        let calls = state.finalize_for_response("", None, None, None).unwrap();
+        assert_eq!(calls.tool_calls.len(), 1);
+        assert_eq!(calls.tool_calls[0].function.name, "get_weather");
+    }
+
     #[tokio::test]
     async fn flint_completed_tool_grammar_allows_all_model_stop_tokens() {
-        struct TokenizerEnv(toktrie::TokTrie);
-        impl toktrie::TokenizerEnv for TokenizerEnv {
-            fn tok_trie(&self) -> &toktrie::TokTrie {
-                &self.0
-            }
-            fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<u32> {
-                self.0.greedy_tokenize(bytes)
-            }
-            fn tokenize_is_canonical(&self) -> bool {
-                false
-            }
-        }
         let mut tokens = (0_u8..=127).map(|byte| vec![byte]).collect::<Vec<_>>();
         let eos = u32::try_from(tokens.len()).unwrap();
         for marker in [

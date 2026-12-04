@@ -40,6 +40,43 @@ pub(crate) struct Mxfp8Linear {
     native_mma: bool,
 }
 
+const DENSE_FALLBACK_NOTE: &str =
+    "MXFP8 weights run dequantized on this device, which has no MXFP8 kernels; pass --isq to pack them.";
+
+/// Layer for host-resident MXFP8 expert weights, served on `device`: packed where MXFP8 kernels exist,
+/// else the same weights dequantized.
+pub fn mxfp8_expert_linear_on(
+    weight: Tensor,
+    scales: Tensor,
+    dtype: DType,
+    device: &Device,
+) -> Result<Arc<dyn QuantMethod>> {
+    if !device.is_metal() {
+        return Ok(Arc::new(Mxfp8Linear::from_parts(
+            weight.to_device(device)?,
+            scales.to_device(device)?,
+            None,
+            dtype,
+        )?));
+    }
+    crate::utils::log::once_log_info(DENSE_FALLBACK_NOTE);
+    dense_expert_linear(weight, scales, dtype, device)
+}
+
+fn dense_expert_linear(
+    weight: Tensor,
+    scales: Tensor,
+    dtype: DType,
+    device: &Device,
+) -> Result<Arc<dyn QuantMethod>> {
+    let weight = Mxfp8Linear::from_parts(weight, scales, None, dtype)?
+        .dequantize_w()?
+        .to_device(device)?;
+    Ok(Arc::new(crate::UnquantLinear::new(
+        QuantMethodConfig::Unquantized(Linear::new(weight, None)),
+    )?))
+}
+
 impl Mxfp8Linear {
     pub(crate) fn from_parts(
         weight: Tensor,
@@ -665,5 +702,33 @@ impl CustomOp3 for Matmul {
             scale_layout: sl,
             indices: self.indices.as_ref(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_expert_fallback_matches_the_packed_layer() -> Result<()> {
+        const EXPERTS: usize = 3;
+        const OUT: usize = 5;
+        const IN: usize = 2 * MXFP8_BLOCK_SIZE;
+        let device = Device::Cpu;
+        let values: Vec<F8E4M3> = (0..EXPERTS * OUT * IN)
+            .map(|i| F8E4M3::from_f32(((i * 37 % 61) as f32 - 30.0) / 8.0))
+            .collect();
+        let weight = Tensor::from_vec(values, (EXPERTS, OUT, IN), &device)?;
+        let scales: Vec<u8> = (0..EXPERTS * OUT * IN / MXFP8_BLOCK_SIZE)
+            .map(|i| 124 + (i % 5) as u8)
+            .collect();
+        let scales = Tensor::from_vec(scales, (EXPERTS, OUT, IN / MXFP8_BLOCK_SIZE), &device)?;
+        let packed = Mxfp8Linear::from_parts(weight.clone(), scales.clone(), None, DType::F32)?
+            .dequantize_w()?;
+        let dense = dense_expert_linear(weight, scales, DType::F32, &device)?.dequantize_w()?;
+        assert_eq!(dense.dims(), [EXPERTS, OUT, IN]);
+        let diff = (dense - packed)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert_eq!(diff, 0.0);
+        Ok(())
     }
 }

@@ -29,7 +29,8 @@ pub use proposer::{
     SparseSpeculativeProbs, SpeculativeCommitRow, SpeculativeKvCache, SpeculativePrefillCtx,
     SpeculativeProposal, SpeculativeProposalBatch, SpeculativeProposalDistribution,
     SpeculativeProposeBatchCtx, SpeculativeProposePreparation, SpeculativeProposePrepareCtx,
-    SpeculativeProposer, SpeculativeTokens, TargetAttentionInputs, TargetTokenEmbedder,
+    SpeculativeProposer, SpeculativeSkipCtx, SpeculativeTokens, TargetAttentionInputs,
+    TargetTokenEmbedder,
 };
 pub use target::{
     SpeculativeGraphState, SpeculativePrefixCheckpointPolicy, SpeculativePrefixReplay,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use candle_core::{
-    cuda::cudarc::driver::{CudaSlice, DevicePtr, DeviceRepr},
+    cuda::cudarc::driver::{sys, CudaSlice, DevicePtr, DeviceRepr},
     CudaDevice, DType, Device, Result, Tensor, D,
 };
 use half::{bf16, f16};
@@ -14,7 +14,8 @@ use mistralrs_quant::{
     LoraExpertSiteHandle, LoraExpertSiteSpec, LoraExpertWeights, LoraGateUpOrder,
     LoraLayerRegistry, LoraSiteKey, RoutedLoraAdapterWeight, RoutedLoraCudaMetadata,
     RoutedLoraCudaWeightTable, RoutedLoraGroupedLaunch, RoutedLoraInputMode,
-    RoutedLoraMetadataLayout, RoutedLoraProjectionLayout, Shard, ROUTED_LORA_WMMA_RANK_CAP,
+    RoutedLoraMetadataLayout, RoutedLoraProjectionLayout, Shard, LORA_BASE_SLOT,
+    ROUTED_LORA_WMMA_RANK_CAP,
 };
 
 const NUM_EXPERTS: usize = 4;
@@ -554,37 +555,38 @@ fn check_case_with_order(
         &device,
     )?
     .to_dtype(dtype)?;
-    let shaped_gate_up = base_gate_up.reshape((num_tokens, TOP_K, INTERMEDIATE * 2))?;
-    let (base_gate, base_up) = match gate_up_order {
-        LoraGateUpOrder::Concatenated => (
-            shaped_gate_up
-                .narrow(D::Minus1, 0, INTERMEDIATE)?
-                .contiguous()?,
-            shaped_gate_up
-                .narrow(D::Minus1, INTERMEDIATE, INTERMEDIATE)?
-                .contiguous()?,
-        ),
-        LoraGateUpOrder::Interleaved => {
-            let gate_up = shaped_gate_up.reshape((num_tokens, TOP_K, INTERMEDIATE, 2))?;
-            (
-                gate_up
-                    .narrow(D::Minus1, 0, 1)?
-                    .squeeze(D::Minus1)?
+    let split = |gate_up: &Tensor, order: LoraGateUpOrder| -> Result<(Tensor, Tensor)> {
+        let shaped = gate_up.reshape((num_tokens, TOP_K, INTERMEDIATE * 2))?;
+        Ok(match order {
+            LoraGateUpOrder::Concatenated => (
+                shaped.narrow(D::Minus1, 0, INTERMEDIATE)?.contiguous()?,
+                shaped
+                    .narrow(D::Minus1, INTERMEDIATE, INTERMEDIATE)?
                     .contiguous()?,
-                gate_up
-                    .narrow(D::Minus1, 1, 1)?
-                    .squeeze(D::Minus1)?
-                    .contiguous()?,
-            )
-        }
+            ),
+            LoraGateUpOrder::Interleaved => {
+                let gate_up = shaped.reshape((num_tokens, TOP_K, INTERMEDIATE, 2))?;
+                (
+                    gate_up
+                        .narrow(D::Minus1, 0, 1)?
+                        .squeeze(D::Minus1)?
+                        .contiguous()?,
+                    gate_up
+                        .narrow(D::Minus1, 1, 1)?
+                        .squeeze(D::Minus1)?
+                        .contiguous()?,
+                )
+            }
+        })
     };
+    let (base_gate, base_up) = split(&base_gate_up, gate_up_order)?;
     let expected_gate = add_expert_delta_reference(
         &execution,
         &site,
         LoraExpertDelta::new(
             LoraExpertProjection::Gate,
             &input,
-            base_gate,
+            base_gate.clone(),
             &topk_ids,
             LoraExpertInputMode::TokenRows,
         ),
@@ -595,7 +597,7 @@ fn check_case_with_order(
         LoraExpertDelta::new(
             LoraExpertProjection::Up,
             &input,
-            base_up,
+            base_up.clone(),
             &topk_ids,
             LoraExpertInputMode::TokenRows,
         ),
@@ -603,10 +605,40 @@ fn check_case_with_order(
     let (gate, up) = with_lora_execution(Some(execution.clone()), || -> Result<_> {
         LoraExpertExecution::current(&site)?
             .expect("expert LoRA site is active")
-            .add_gate_up_delta(&input, base_gate_up, &topk_ids)
+            .add_gate_up_delta(&input, base_gate_up.clone(), &topk_ids)
     })?;
     assert_close(&gate, &expected_gate, tolerance)?;
     assert_close(&up, &expected_up, tolerance)?;
+
+    // Decode-sized batches add the deltas without leaving the site's own gate/up order.
+    let (packed, packed_order) = with_lora_execution(Some(execution.clone()), || -> Result<_> {
+        LoraExpertExecution::current(&site)?
+            .expect("expert LoRA site is active")
+            .add_gate_up_delta_packed_owned(&input, base_gate_up.copy()?, &topk_ids)
+    })?;
+    assert_eq!(packed_order, gate_up_order);
+    let (packed_gate, packed_up) = split(&packed, packed_order)?;
+    assert_close(&packed_gate, &expected_gate, tolerance)?;
+    assert_close(&packed_up, &expected_up, tolerance)?;
+
+    for (projection, base, expected) in [
+        (LoraExpertProjection::Gate, base_gate, &expected_gate),
+        (LoraExpertProjection::Up, base_up, &expected_up),
+    ] {
+        let alone = with_lora_execution(Some(execution.clone()), || -> Result<_> {
+            LoraExpertExecution::current(&site)?
+                .expect("expert LoRA site is active")
+                .add_delta(
+                    projection,
+                    &input,
+                    base,
+                    &topk_ids,
+                    None,
+                    LoraExpertInputMode::TokenRows,
+                )
+        })?;
+        assert_close(&alone, expected, tolerance)?;
+    }
 
     let down_input = Tensor::from_vec(
         values(num_tokens * TOP_K * INTERMEDIATE, 47, 0.5),
@@ -844,43 +876,54 @@ fn check_rank_boundary_case(
     assert_close(&down, &expected_down, 0.3)
 }
 
+// A context-wide synchronize from another test invalidates a stream capture, so captures run alone.
+static CAPTURE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[test]
 fn direct_f16_matches_reference_with_mixed_adapters() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     check_case(4, DType::F16, 0.04)
 }
 
 #[test]
 fn direct_bf16_matches_reference_with_mixed_adapters() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     check_case(4, DType::BF16, 0.12)
 }
 
 #[test]
 fn grouped_f16_matches_reference_with_mixed_adapters() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     check_case(24, DType::F16, 0.08)
 }
 
 #[test]
 fn grouped_bf16_matches_reference_with_mixed_adapters() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     check_case(24, DType::BF16, 0.3)
 }
 
 #[test]
 fn grouped_f32_matches_reference_with_mixed_adapters() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     check_case(24, DType::F32, 2e-4)
 }
 
 #[test]
 fn direct_bf16_interleaved_gate_up_matches_reference() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     check_case_with_order(4, DType::BF16, 0.12, LoraGateUpOrder::Interleaved)
 }
 
 #[test]
 fn grouped_bf16_interleaved_gate_up_matches_reference() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     check_case_with_order(24, DType::BF16, 0.3, LoraGateUpOrder::Interleaved)
 }
 
 #[test]
 fn persistent_arena_reuses_allocations_and_reconfigures_mapping() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     let device = Device::new_cuda(0)?;
     let registry = LoraLayerRegistry::new();
     let site = registry.register_expert(
@@ -971,7 +1014,7 @@ fn persistent_arena_reuses_allocations_and_reconfigures_mapping() -> Result<()> 
     let first_stats = arena.cuda_stats();
     assert_eq!(first_stats.cached_routing_resources, 1);
     assert_eq!(first_stats.weight_table_uploads, 1);
-    assert_eq!(first_stats.token_slot_uploads, 1);
+    assert_eq!(first_stats.row_slot_uploads, 1);
     assert_eq!(first_stats.metadata_builds, 1);
 
     let second_rows = (0..num_tokens)
@@ -985,24 +1028,27 @@ fn persistent_arena_reuses_allocations_and_reconfigures_mapping() -> Result<()> 
     check_gate_up_execution(second, &site, &input, &base, &topk_ids, 0.08)?;
     let second_stats = arena.cuda_stats();
     assert_eq!(second_stats.weight_table_uploads, 1);
-    assert_eq!(second_stats.token_slot_uploads, 2);
+    assert_eq!(second_stats.row_slot_uploads, 2);
     assert_eq!(second_stats.metadata_builds, 2);
 
     let replacement_three = Arc::new(make_adapter(101, false)?);
     let replacement_seven = Arc::new(make_adapter(131, false)?);
+    for slot in [3, 7] {
+        let released = arena.resident().adapter(slot).cloned().unwrap();
+        arena.release_adapter(slot, &released);
+    }
     let third = make_execution(second_rows, replacement_three, replacement_seven)?;
     check_gate_up_execution(third, &site, &input, &base, &topk_ids, 0.08)?;
     let third_stats = arena.cuda_stats();
-    assert_eq!(third_stats.cached_routing_resources, 1);
-    assert_eq!(third_stats.cached_weight_tables, 2);
-    assert_eq!(third_stats.weight_table_uploads, 2);
-    assert_eq!(third_stats.token_slot_uploads, 2);
-    assert_eq!(third_stats.metadata_builds, 3);
+    assert_eq!(third_stats.cached_weight_tables, 1);
+    assert_eq!(third_stats.weight_table_uploads, 1);
+    assert_eq!(third_stats.row_slot_uploads, 2);
     Ok(())
 }
 
 #[test]
 fn rank_padding_tails_and_dispatch_boundaries_match_reference() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     for (num_tokens, rank) in [(8, 64), (9, 64), (24, 17), (24, 128), (24, 129)] {
         check_rank_boundary_case(num_tokens, TOP_K, 3, rank, DType::F16)?;
     }
@@ -1016,6 +1062,7 @@ fn rank_padding_tails_and_dispatch_boundaries_match_reference() -> Result<()> {
 
 #[test]
 fn grouped_wmma_padded_rank_stride_matches_reference() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     check_grouped_wmma_padded::<f16>(96, 112)?;
     check_grouped_wmma_padded::<bf16>(96, 112)?;
     check_grouped_wmma_padded::<f16>(128, 144)?;
@@ -1024,6 +1071,7 @@ fn grouped_wmma_padded_rank_stride_matches_reference() -> Result<()> {
 
 #[test]
 fn grouped_owned_api_accumulates_in_place_while_safe_api_preserves_aliases() -> Result<()> {
+    let _shared = CAPTURE_LOCK.read().unwrap();
     let device = Device::new_cuda(0)?;
     let num_tokens = 24;
     let (execution, site, topk_ids) = setup_with_order(
@@ -1127,4 +1175,274 @@ fn grouped_owned_api_accumulates_in_place_while_safe_api_preserves_aliases() -> 
             )
     })?;
     assert_close(&owned_down_alias, &down, 0.0)
+}
+
+// Gate and up through the combined call, the down projection, then gate and up on their own.
+fn expert_capture_reference(
+    execution: &LoraExecution,
+    site: &Arc<LoraExpertSiteHandle>,
+    inputs: &ExpertCaptureInputs,
+) -> Result<Vec<Tensor>> {
+    let (num_tokens, top_k) = inputs.topk_ids.dims2()?;
+    let shaped = inputs
+        .base_gate_up
+        .reshape((num_tokens, top_k, INTERMEDIATE * 2))?;
+    let gate_up = [LoraExpertProjection::Gate, LoraExpertProjection::Up]
+        .into_iter()
+        .enumerate()
+        .map(|(half, projection)| {
+            add_expert_delta_reference(
+                execution,
+                site,
+                LoraExpertDelta::new(
+                    projection,
+                    &inputs.input,
+                    shaped
+                        .narrow(D::Minus1, half * INTERMEDIATE, INTERMEDIATE)?
+                        .contiguous()?,
+                    &inputs.topk_ids,
+                    LoraExpertInputMode::TokenRows,
+                ),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let down = add_expert_delta_reference(
+        execution,
+        site,
+        LoraExpertDelta::new(
+            LoraExpertProjection::Down,
+            &inputs.down_input,
+            inputs.base_down.clone(),
+            &inputs.topk_ids,
+            LoraExpertInputMode::RoutedRows,
+        ),
+    )?;
+    Ok(vec![
+        gate_up[0].clone(),
+        gate_up[1].clone(),
+        down,
+        gate_up[0].clone(),
+        gate_up[1].clone(),
+    ])
+}
+
+fn expert_capture_forward(
+    execution: &Arc<LoraExecution>,
+    site: &Arc<LoraExpertSiteHandle>,
+    inputs: &ExpertCaptureInputs,
+) -> Result<Vec<Tensor>> {
+    let (num_tokens, top_k) = inputs.topk_ids.dims2()?;
+    let shaped = inputs
+        .base_gate_up
+        .reshape((num_tokens, top_k, INTERMEDIATE * 2))?;
+    with_lora_execution(Some(execution.clone()), || {
+        let expert = LoraExpertExecution::current(site)?.expect("expert LoRA site is active");
+        let (gate, up) = expert.add_gate_up_delta(
+            &inputs.input,
+            inputs.base_gate_up.clone(),
+            &inputs.topk_ids,
+        )?;
+        let down = expert.add_delta(
+            LoraExpertProjection::Down,
+            &inputs.down_input,
+            inputs.base_down.clone(),
+            &inputs.topk_ids,
+            None,
+            LoraExpertInputMode::RoutedRows,
+        )?;
+        let mut outputs = vec![gate, up, down];
+        for (half, projection) in [LoraExpertProjection::Gate, LoraExpertProjection::Up]
+            .into_iter()
+            .enumerate()
+        {
+            outputs.push(
+                expert.add_delta(
+                    projection,
+                    &inputs.input,
+                    shaped
+                        .narrow(D::Minus1, half * INTERMEDIATE, INTERMEDIATE)?
+                        .contiguous()?,
+                    &inputs.topk_ids,
+                    None,
+                    LoraExpertInputMode::TokenRows,
+                )?,
+            );
+        }
+        Ok(outputs)
+    })
+}
+
+struct ExpertCaptureInputs {
+    topk_ids: Tensor,
+    input: Tensor,
+    base_gate_up: Tensor,
+    down_input: Tensor,
+    base_down: Tensor,
+}
+
+// Captures the routed expert deltas reading staged row slots, then replays other slot assignments.
+fn check_captured_expert_replay(
+    num_tokens: usize,
+    rank: usize,
+    dtype: DType,
+    tolerance: f32,
+) -> Result<()> {
+    let grouped = rank > ROUTED_LORA_WMMA_RANK_CAP;
+    const SLOTS: [u32; 3] = [3, LORA_BASE_SLOT, 7];
+    let device = Device::new_cuda_with_stream(0)?;
+    let registry = LoraLayerRegistry::new();
+    let site = registry.register_expert(
+        LoraSiteKey::new("model.layers.0.mlp.experts"),
+        LoraExpertSiteSpec::new(
+            NUM_EXPERTS,
+            HIDDEN,
+            INTERMEDIATE,
+            LoraExpertProjectionNames::new("gate_proj", "up_proj", "down_proj"),
+            Shard::default(),
+            Shard::default(),
+        )?,
+        dtype,
+        device.clone(),
+    )?;
+    registry.finalize()?;
+    let arena = Arc::new(LoraExecutionArena::new());
+    let ranked_projection = |input: usize, output: usize, salt: usize| -> Result<_> {
+        LoraExpertProjectionWeights::new(
+            Tensor::from_vec(
+                values(NUM_EXPERTS * rank * input, salt, 0.2),
+                (NUM_EXPERTS, rank, input),
+                &device,
+            )?
+            .to_dtype(dtype)?,
+            Tensor::from_vec(
+                values(NUM_EXPERTS * output * rank, salt + 1, 0.15),
+                (NUM_EXPERTS, output, rank),
+                &device,
+            )?
+            .to_dtype(dtype)?,
+            Tensor::from_vec(vec![0.7f32, 0.0, -0.3, 0.5], NUM_EXPERTS, &device)?,
+        )
+    };
+    // The second adapter lacks the gate projection.
+    let adapters = [(3, 11, false), (7, 29, true)]
+        .into_iter()
+        .map(|(slot, salt, missing_gate)| {
+            let gate = (!missing_gate)
+                .then(|| ranked_projection(HIDDEN, INTERMEDIATE, salt))
+                .transpose()?;
+            let weights = LoraExpertWeights::new(
+                &site,
+                gate,
+                Some(ranked_projection(HIDDEN, INTERMEDIATE, salt + 2)?),
+                Some(ranked_projection(INTERMEDIATE, HIDDEN, salt + 4)?),
+            )?;
+            Ok((slot, Arc::new(weights)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let execution_for = |row_slots: Vec<u32>| -> Result<LoraExecution> {
+        let mut execution =
+            LoraExecution::from_row_slots(registry.runtime_id(), row_slots.into(), arena.clone());
+        for (slot, weights) in &adapters {
+            execution.insert_expert_shared(&site, *slot, weights.clone())?;
+        }
+        Ok(execution)
+    };
+    let slots_rotated = |rotation: usize| -> Vec<u32> {
+        (0..num_tokens)
+            .map(|token| SLOTS[(token + rotation) % SLOTS.len()])
+            .collect()
+    };
+    let tensor = |shape: &[usize], salt: usize, scale: f32| -> Result<Tensor> {
+        Tensor::from_vec(values(shape.iter().product(), salt, scale), shape, &device)?
+            .to_dtype(dtype)
+    };
+    let inputs = ExpertCaptureInputs {
+        topk_ids: Tensor::from_vec(
+            (0..num_tokens * TOP_K)
+                .map(|route| ((route * 3 + route / TOP_K) % NUM_EXPERTS) as u32)
+                .collect::<Vec<_>>(),
+            (num_tokens, TOP_K),
+            &device,
+        )?,
+        input: tensor(&[num_tokens, HIDDEN], 73, 0.8)?,
+        base_gate_up: tensor(&[num_tokens * TOP_K, INTERMEDIATE * 2], 79, 0.3)?,
+        down_input: tensor(&[num_tokens, TOP_K, INTERMEDIATE], 83, 0.6)?,
+        base_down: tensor(&[num_tokens, TOP_K, HIDDEN], 89, 0.3)?,
+    };
+
+    let staged = Tensor::from_vec(slots_rotated(0), num_tokens, &device)?;
+    let execution = Arc::new(
+        execution_for(slots_rotated(0))?
+            .with_staged_row_slots([(device.location(), staged.clone())]),
+    );
+    let check = |outputs: &[Tensor], rotation: usize| -> Result<()> {
+        let reference =
+            expert_capture_reference(&execution_for(slots_rotated(rotation))?, &site, &inputs)?;
+        assert_eq!(outputs.len(), reference.len());
+        for (output, reference) in outputs.iter().zip(&reference) {
+            assert_close(output, reference, tolerance)?;
+        }
+        Ok(())
+    };
+
+    let cuda = device.as_cuda_device()?;
+    // Strided copies upload their layout, which a capture may only read from what the warmup cached.
+    let _htod_cache = cuda.enable_cuda_graph_htod_cache();
+    check(&expert_capture_forward(&execution, &site, &inputs)?, 0)?;
+    let warmup_builds = arena.cuda_stats().metadata_builds;
+    assert_eq!(warmup_builds != 0, grouped);
+    device.synchronize()?;
+    let stream = cuda.cuda_stream();
+    let tracking = stream.context().is_event_tracking();
+    if tracking {
+        unsafe { stream.context().disable_event_tracking() };
+    }
+    let began = stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED);
+    let captured = began
+        .is_ok()
+        .then(|| expert_capture_forward(&execution, &site, &inputs));
+    let graph = stream.end_capture(
+        sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+    );
+    if tracking {
+        unsafe { stream.context().enable_event_tracking() };
+    }
+    began.map_err(candle_core::Error::wrap)?;
+    let captured = captured.expect("capture began")?;
+    let graph = graph
+        .map_err(candle_core::Error::wrap)?
+        .expect("captured routed LoRA graph");
+    // The grouped path sorts its routes on the device, so the capture has to record a build of its own.
+    assert_eq!(arena.cuda_stats().metadata_builds > warmup_builds, grouped);
+
+    for rotation in [1, 2, 0] {
+        staged.slice_set(
+            &Tensor::from_vec(slots_rotated(rotation), num_tokens, &device)?,
+            0,
+            0,
+        )?;
+        device.synchronize()?;
+        graph.launch().map_err(candle_core::Error::wrap)?;
+        device.synchronize()?;
+        check(&captured, rotation)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn captured_grouped_path_replays_restaged_row_slots() -> Result<()> {
+    let _exclusive = CAPTURE_LOCK.write().unwrap();
+    for (dtype, tolerance) in [(DType::F16, 0.08), (DType::BF16, 0.6), (DType::F32, 2e-3)] {
+        check_captured_expert_replay(24, ARENA_GROUPED_RANK, dtype, tolerance)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn captured_direct_path_replays_restaged_row_slots() -> Result<()> {
+    let _exclusive = CAPTURE_LOCK.write().unwrap();
+    for (dtype, tolerance) in [(DType::F16, 0.04), (DType::BF16, 0.12), (DType::F32, 2e-4)] {
+        check_captured_expert_replay(2, RANK, dtype, tolerance)?;
+    }
+    Ok(())
 }

@@ -301,7 +301,7 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
 /// Reasoning configuration for models that support extended thinking
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 pub struct ReasoningConfig {
-    /// Effort level for reasoning (off, low, medium, high, xhigh). "none" aliases "off".
+    /// Effort level for reasoning (off, low, medium, high, xhigh). "none" aliases "off"; Inkling 2 also takes "minimal".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<crate::responses_types::enums::ReasoningEffort>,
     /// Accepted for compatibility; currently does not change the response.

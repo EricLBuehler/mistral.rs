@@ -4,8 +4,9 @@ use std::{
     sync::{Arc, Mutex, RwLock, Weak},
 };
 
-use mistralrs_quant::{LoraAdapterWeights, LoraRuntimeId, LoraSlotId};
+use mistralrs_quant::{LoraAdapterWeights, LoraExecutionArena, LoraRuntimeId, LoraSlotId};
 use thiserror::Error;
+use tokio::sync::Notify;
 
 use super::{AdapterGenerationId, LoraAdapterInfo, LoraResidentGenerationInfo};
 
@@ -13,6 +14,7 @@ use super::{AdapterGenerationId, LoraAdapterInfo, LoraResidentGenerationInfo};
 pub(crate) struct ResidentBudget {
     limits: super::LoraRuntimeConfig,
     state: Mutex<ResidentBudgetState>,
+    changed: Arc<Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -26,7 +28,13 @@ impl ResidentBudget {
         Self {
             limits,
             state: Mutex::new(ResidentBudgetState::default()),
+            changed: Arc::new(Notify::new()),
         }
+    }
+
+    /// Notified after a generation becomes resident or stops being resident.
+    pub(crate) fn changed(&self) -> Arc<Notify> {
+        self.changed.clone()
     }
 
     pub(crate) fn reserve(
@@ -128,21 +136,38 @@ pub(crate) struct ResidentAdapterGeneration {
     bytes: u64,
     weights: Arc<LoraAdapterWeights>,
     budget: Arc<ResidentBudget>,
+    arena: Arc<LoraExecutionArena>,
+}
+
+pub(crate) struct ResidentAdapterSpec {
+    pub(crate) runtime_id: LoraRuntimeId,
+    pub(crate) generation: AdapterGenerationId,
+    pub(crate) slot: LoraSlotId,
+    pub(crate) rank: usize,
+    pub(crate) bytes: u64,
+    pub(crate) weights: Arc<LoraAdapterWeights>,
 }
 
 impl ResidentAdapterGeneration {
+    /// Occupies the spec's slot in `arena` until the generation is dropped.
     pub(crate) fn new(
-        runtime_id: LoraRuntimeId,
-        generation: AdapterGenerationId,
-        slot: LoraSlotId,
-        rank: usize,
-        bytes: u64,
-        weights: Arc<LoraAdapterWeights>,
+        spec: ResidentAdapterSpec,
         reservation: ResidentReservation,
-    ) -> Self {
+        arena: Arc<LoraExecutionArena>,
+    ) -> candle_core::Result<Self> {
+        let ResidentAdapterSpec {
+            runtime_id,
+            generation,
+            slot,
+            rank,
+            bytes,
+            weights,
+        } = spec;
         assert_eq!(reservation.bytes, bytes, "LoRA reservation size mismatch");
+        arena.install_adapter(slot, weights.clone())?;
         let budget = reservation.commit();
-        Self {
+        budget.changed.notify_one();
+        Ok(Self {
             runtime_id,
             generation,
             slot,
@@ -150,7 +175,8 @@ impl ResidentAdapterGeneration {
             bytes,
             weights,
             budget,
-        }
+            arena,
+        })
     }
 
     pub(crate) fn generation(&self) -> AdapterGenerationId {
@@ -172,15 +198,13 @@ impl ResidentAdapterGeneration {
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
-
-    pub(crate) fn weights(&self) -> &Arc<LoraAdapterWeights> {
-        &self.weights
-    }
 }
 
 impl Drop for ResidentAdapterGeneration {
     fn drop(&mut self) {
+        self.arena.release_adapter(self.slot, &self.weights);
         self.budget.release(self.bytes);
+        self.budget.changed.notify_one();
     }
 }
 
@@ -221,7 +245,6 @@ struct AdapterRegistryState {
     aliases: HashMap<String, AdapterAlias>,
     generations: HashMap<AdapterGenerationId, Arc<ResidentAdapterGeneration>>,
     slots: HashMap<LoraSlotId, Weak<ResidentAdapterGeneration>>,
-    next_slot: LoraSlotId,
 }
 
 pub(crate) struct AdapterRegistry {
@@ -438,20 +461,17 @@ impl AdapterRegistry {
     }
 }
 
+// The lowest slot no live generation holds, so ids stay dense below the resident limit.
 fn allocate_slot(state: &mut AdapterRegistryState) -> Result<LoraSlotId, AdapterRegistryError> {
-    let reusable = state
-        .slots
-        .iter()
-        .find_map(|(slot, resident)| (resident.strong_count() == 0).then_some(*slot));
-    if let Some(slot) = reusable {
-        state.slots.remove(&slot);
-        return Ok(slot);
-    }
-    let slot = state.next_slot;
-    state.next_slot = state
-        .next_slot
-        .checked_add(1)
+    let slot = (0..mistralrs_quant::LORA_BASE_SLOT)
+        .find(|slot| {
+            state
+                .slots
+                .get(slot)
+                .is_none_or(|resident| resident.strong_count() == 0)
+        })
         .ok_or(AdapterRegistryError::SlotExhausted)?;
+    state.slots.remove(&slot);
     Ok(slot)
 }
 

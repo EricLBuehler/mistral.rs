@@ -1,7 +1,8 @@
 use candle_core::{DType, Module, Result, Tensor, D};
 
 use crate::{
-    GluActivationType, LoraExpertExecution, LoraExpertInputMode, LoraExpertProjection, QuantMethod,
+    GateUpLayout, GluActivationType, LoraExpertExecution, LoraExpertInputMode,
+    LoraExpertProjection, LoraGateUpOrder, QuantMethod,
 };
 
 #[cfg(feature = "cuda")]
@@ -201,6 +202,113 @@ impl RoutedExperts<'_> {
             down
         };
         topk_weight_reduce(&down, forward.topk_weights, forward.original_dtype)
+    }
+}
+
+/// Routed experts whose gate and up rows share one `[experts, 2 * mid, hidden]` projection.
+pub struct RoutedPackedExperts<'a> {
+    pub gate_up: &'a dyn QuantMethod,
+    pub down: &'a dyn QuantMethod,
+    pub num_experts: usize,
+    pub layout: GateUpLayout,
+    pub lora: Option<&'a LoraExpertExecution>,
+}
+
+/// Maps `[.., 2 * mid]` gate/up values in the given layout to `[.., mid]`.
+pub type PackedActivation<'a> = &'a dyn Fn(&Tensor, GateUpLayout) -> Result<Tensor>;
+
+impl RoutedPackedExperts<'_> {
+    /// Per-route outputs `[tokens, topk, hidden]` for `xs` `[tokens, hidden]`.
+    pub fn forward(
+        &self,
+        xs: &Tensor,
+        indices: &Tensor,
+        activate: PackedActivation<'_>,
+    ) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if crate::group_allowed(xs, &[self.gate_up, self.down]) {
+            if let Some(output) = self.forward_grouped(xs, indices, activate)? {
+                return Ok(output);
+            }
+        }
+        #[cfg(feature = "metal")]
+        if self.lora.is_none() && crate::group_allowed(xs, &[self.gate_up, self.down]) {
+            if let Some(output) = self.forward_metal_sorted(xs, indices, activate)? {
+                return Ok(output);
+            }
+        }
+        let gate_up = self.gate_up.gather_forward(&xs.unsqueeze(1)?, indices)?;
+        let activated = self.activate(xs, gate_up, indices, activate)?;
+        let down = self.down.gather_forward(&activated, indices)?;
+        self.add_down_delta(&activated, down, indices)
+    }
+
+    // `gate_up` holds one row per route in token-major order, whatever order the kernel visited them in.
+    fn activate(
+        &self,
+        xs: &Tensor,
+        gate_up: Tensor,
+        indices: &Tensor,
+        activate: PackedActivation<'_>,
+    ) -> Result<Tensor> {
+        let Some(lora) = self.lora else {
+            return activate(&gate_up, self.layout);
+        };
+        let dtype = lora.site().activation_dtype();
+        if gate_up.dtype() == dtype {
+            let (gate_up, order) = lora.add_gate_up_delta_packed_owned(xs, gate_up, indices)?;
+            let layout = match order {
+                LoraGateUpOrder::Concatenated => GateUpLayout::Split,
+                LoraGateUpOrder::Interleaved => GateUpLayout::Interleaved,
+            };
+            return activate(&gate_up, layout);
+        }
+        // A base output wider than the activation dtype keeps its precision: only the delta is narrowed.
+        let (tokens, topk) = indices.dims2()?;
+        let width = gate_up.dim(D::Minus1)?;
+        let gate_up = gate_up.reshape((tokens, topk, width))?;
+        let base = match self.layout {
+            GateUpLayout::Split => gate_up,
+            GateUpLayout::Interleaved => gate_up
+                .reshape((tokens, topk, width / 2, 2))?
+                .transpose(2, 3)?
+                .reshape((tokens, topk, width))?,
+        };
+        let delta = lora.add_gate_up_delta_combined_owned(
+            xs,
+            Tensor::zeros((tokens, topk, width), dtype, xs.device())?,
+            indices,
+        )?;
+        activate(
+            &(&base + delta.to_dtype(base.dtype())?)?,
+            GateUpLayout::Split,
+        )
+    }
+
+    fn add_down_delta(&self, activated: &Tensor, down: Tensor, indices: &Tensor) -> Result<Tensor> {
+        let Some(lora) = self.lora else {
+            return Ok(down);
+        };
+        let (tokens, topk) = indices.dims2()?;
+        let mid = activated.dim(D::Minus1)?;
+        let hidden = down.dim(D::Minus1)?;
+        let dtype = lora.site().activation_dtype();
+        let input = activated.reshape((tokens, topk, mid))?.to_dtype(dtype)?;
+        let add = |base: Tensor| {
+            lora.add_delta_owned(
+                LoraExpertProjection::Down,
+                &input,
+                base,
+                indices,
+                None,
+                LoraExpertInputMode::RoutedRows,
+            )
+        };
+        if down.dtype() == dtype {
+            return add(down);
+        }
+        let delta = add(Tensor::zeros((tokens, topk, hidden), dtype, down.device())?)?;
+        down.reshape((tokens, topk, hidden))? + delta.to_dtype(down.dtype())?
     }
 }
 

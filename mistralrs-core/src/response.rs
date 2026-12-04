@@ -313,6 +313,8 @@ pub struct CompletionChunkResponse {
     pub model: String,
     pub system_fingerprint: String,
     pub object: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
     /// Exact LoRA generation used for this chunk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter_generation: Option<String>,

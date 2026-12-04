@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
@@ -265,6 +265,8 @@ pub struct LoraLayerRegistry {
     runtime_id: LoraRuntimeId,
     state: Mutex<RegistryState>,
     site_prefix_alias: Option<LoraSitePrefixAlias>,
+    // checkpoint module names mapped to the names adapters use for them
+    site_segment_renames: HashMap<Arc<str>, Arc<str>>,
 }
 
 impl Default for LoraLayerRegistry {
@@ -289,7 +291,17 @@ impl LoraLayerRegistry {
             runtime_id: LoraRuntimeId::next(),
             state: Mutex::new(RegistryState::default()),
             site_prefix_alias: None,
+            site_segment_renames: HashMap::new(),
         }
+    }
+
+    /// Renames whole path segments of every site, after any prefix alias.
+    pub fn with_site_segment_renames(mut self, renames: &[(&str, &str)]) -> Self {
+        self.site_segment_renames = renames
+            .iter()
+            .map(|(source, target)| (Arc::from(*source), Arc::from(*target)))
+            .collect();
+        self
     }
 
     pub fn new_with_site_prefix_alias(
@@ -312,6 +324,7 @@ impl LoraLayerRegistry {
             runtime_id: LoraRuntimeId::next(),
             state: Mutex::new(RegistryState::default()),
             site_prefix_alias: Some(LoraSitePrefixAlias { source, target }),
+            site_segment_renames: HashMap::new(),
         })
     }
 
@@ -454,7 +467,48 @@ impl LoraLayerRegistry {
             .collect()
     }
 
+    /// Distinct devices holding at least one linear or expert site.
+    pub fn site_devices(&self) -> Vec<Device> {
+        let state = self.state.lock().expect("LoRA layer registry poisoned");
+        let mut devices = Vec::<Device>::new();
+        let site_devices = state
+            .sites
+            .values()
+            .map(|site| site.device())
+            .chain(state.expert_sites.values().map(|site| site.device()));
+        for device in site_devices {
+            if !devices
+                .iter()
+                .any(|known| known.location() == device.location())
+            {
+                devices.push(device.clone());
+            }
+        }
+        devices
+    }
+
     fn canonical_site_key(&self, key: LoraSiteKey) -> LoraSiteKey {
+        let key = self.aliased_site_key(key);
+        if self.site_segment_renames.is_empty() {
+            return key;
+        }
+        let path = key
+            .path()
+            .split('.')
+            .map(|segment| {
+                self.site_segment_renames
+                    .get(segment)
+                    .map_or(segment, |renamed| renamed.as_ref())
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        LoraSiteKey {
+            path: Arc::from(path),
+            slice: key.slice,
+        }
+    }
+
+    fn aliased_site_key(&self, key: LoraSiteKey) -> LoraSiteKey {
         let Some(alias) = &self.site_prefix_alias else {
             return key;
         };
@@ -575,6 +629,30 @@ mod tests {
                 Device::Cpu,
             )
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn site_segment_renames_apply_after_the_prefix_alias() -> Result<()> {
+        let registry = LoraLayerRegistry::new_with_site_prefix_alias("model.llm", "model.lm")?
+            .with_site_segment_renames(&[("attn", "self_attn"), ("wq_du", "q_proj")]);
+        let site = registry.register(
+            LoraSiteKey::new("model.llm.layers.0.attn.wq_du"),
+            LoraLinearSpec::replicated(4, 8),
+            DType::F32,
+            Device::Cpu,
+        )?;
+        assert_eq!(site.key().path(), "model.lm.layers.0.self_attn.q_proj");
+        let untouched = registry.register(
+            LoraSiteKey::new("model.llm.layers.0.attn_extra.wq_du_wide"),
+            LoraLinearSpec::replicated(4, 8),
+            DType::F32,
+            Device::Cpu,
+        )?;
+        assert_eq!(
+            untouched.key().path(),
+            "model.lm.layers.0.attn_extra.wq_du_wide"
+        );
         Ok(())
     }
 

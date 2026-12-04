@@ -67,6 +67,11 @@ impl StreamOutcomeHandle {
                     state.usage = Some(usage.clone());
                 }
             }
+            Response::CompletionChunk(chunk) => {
+                if let Some(usage) = &chunk.usage {
+                    state.usage = Some(usage.clone());
+                }
+            }
             Response::Done(done) => state.usage = Some(done.usage.clone()),
             Response::CompletionDone(done) => state.usage = Some(done.usage.clone()),
             Response::ModelError(msg, _) | Response::CompletionModelError(msg, _) => {

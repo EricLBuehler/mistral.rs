@@ -354,7 +354,7 @@ fn expert_site_meta(site: &LoraExpertSiteHandle) -> ExpertSiteMeta<'_> {
         gate_name: spec.name(LoraExpertProjection::Gate),
         up_name: spec.name(LoraExpertProjection::Up),
         down_name: spec.name(LoraExpertProjection::Down),
-        gate_up_order: match spec.gate_up_order() {
+        gate_up_order: match spec.adapter_gate_up_order() {
             LoraGateUpOrder::Concatenated => GateUpOrder::Concatenated,
             LoraGateUpOrder::Interleaved => GateUpOrder::Interleaved,
         },

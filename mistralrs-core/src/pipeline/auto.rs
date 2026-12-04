@@ -759,6 +759,7 @@ mod tests {
             MultimodalLoaderType::Lfm3Vl,
             MultimodalLoaderType::Gemma4,
             MultimodalLoaderType::MuseGlimmer,
+            MultimodalLoaderType::Inkling2,
         ] {
             assert!(supports_dynamic_lora(&Detected::Multimodal(loader)));
         }

@@ -2323,6 +2323,10 @@ impl Sequence {
         self.reasoning_budget = Some(ReasoningBudget::new_harmony(self.get_initial_prompt()));
     }
 
+    pub(crate) fn enable_inkling_reasoning_budget(&mut self) {
+        self.reasoning_budget = Some(ReasoningBudget::new_inkling(self.get_initial_prompt()));
+    }
+
     pub(crate) fn set_reasoning_budget(
         &mut self,
         limit: usize,
@@ -2729,7 +2733,8 @@ impl SequenceGroup {
             } else {
                 chunks.into_iter().map(|chunk| vec![chunk]).collect()
             };
-            for choices in responses {
+            let response_count = responses.len();
+            for (idx, choices) in responses.into_iter().enumerate() {
                 seq.responder()
                     .send(Response::CompletionChunk(CompletionChunkResponse {
                         id: seq.id.to_string(),
@@ -2738,6 +2743,9 @@ impl SequenceGroup {
                         model: model.clone(),
                         system_fingerprint: SYSTEM_FINGERPRINT.to_string(),
                         object: "text_completion".to_string(),
+                        usage: (idx + 1 == response_count)
+                            .then(|| usage_opt.clone())
+                            .flatten(),
                         adapter_generation: seq
                             .adapter_generation()
                             .map(|generation| generation.to_string()),

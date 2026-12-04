@@ -1,6 +1,8 @@
 use candle_core::{DType, Device, Result, Tensor, D};
 
-use super::{Execution, RoutedExperts, GROUPED_PREFILL_MIN_TOKENS};
+use super::{
+    Execution, PackedActivation, RoutedExperts, RoutedPackedExperts, GROUPED_PREFILL_MIN_TOKENS,
+};
 use crate::{GluActivationType, LoraExpertInputMode, LoraExpertProjection};
 
 const GROUPED_MMQ_MIN_REUSE: f64 = 1.25;
@@ -550,5 +552,84 @@ impl RoutedExperts<'_> {
         } else {
             Ok(Some(down.to_dtype(forward.original_dtype)?))
         }
+    }
+}
+
+impl RoutedPackedExperts<'_> {
+    pub(super) fn forward_grouped(
+        &self,
+        xs: &Tensor,
+        indices: &Tensor,
+        activate: PackedActivation<'_>,
+    ) -> Result<Option<Tensor>> {
+        let Device::Cuda(dev) = xs.device() else {
+            return Ok(None);
+        };
+        if self.gate_up.has_bias() || self.down.has_bias() {
+            return Ok(None);
+        }
+        let (Some(gate_up), Some(down)) = (self.gate_up.get_qtensor(), self.down.get_qtensor())
+        else {
+            return Ok(None);
+        };
+        if !crate::supports_mmq(gate_up.dtype()) || !crate::supports_mmq(down.dtype()) {
+            return Ok(None);
+        }
+        let (tokens, topk) = indices.dims2()?;
+        let bytes = |weight: &candle_core::quantized::QTensor| {
+            weight.shape().elem_count() / weight.dtype().block_size() * weight.dtype().type_size()
+        };
+        let shape = GroupedMmqShape {
+            tokens,
+            experts: self.num_experts,
+            topk,
+            gate_up_rows: gate_up.shape().dims()[1],
+            expert_bytes: (bytes(&gate_up) + bytes(&down)) / self.num_experts,
+        };
+        if tokens < GROUPED_PREFILL_MIN_TOKENS
+            && !shape.reuses_weights(crate::cuda_device::cuda_device_info(dev))
+        {
+            return Ok(None);
+        }
+        let routes = tokens * topk;
+        let ids = contiguous_ids(indices)?;
+        let (ids_storage, _) = ids.storage_and_layout();
+        let candle_core::Storage::Cuda(ids_cuda) = &*ids_storage else {
+            return Ok(None);
+        };
+        let (bounds, route_ids, token_ids) = crate::moe_dispatch_build(
+            ids_cuda.as_cuda_slice::<u32>()?,
+            routes,
+            self.num_experts,
+            topk,
+            dev,
+        )?;
+        let packed = crate::grouped_moe_mmq(
+            &gate_up,
+            xs,
+            &token_ids,
+            &route_ids,
+            &bounds,
+            routes,
+            tokens,
+            self.num_experts,
+            dev,
+        )?;
+        let activated = self.activate(xs, packed.to_dtype(xs.dtype())?, indices, activate)?;
+        let activated = activated.reshape((routes, activated.dim(D::Minus1)?))?;
+        let output = crate::grouped_moe_mmq(
+            &down,
+            &activated,
+            &route_ids,
+            &route_ids,
+            &bounds,
+            routes,
+            tokens,
+            self.num_experts,
+            dev,
+        )?;
+        let hidden = output.dim(D::Minus1)?;
+        self.add_down_delta(&activated, output.reshape((tokens, topk, hidden))?, indices)
+            .map(Some)
     }
 }

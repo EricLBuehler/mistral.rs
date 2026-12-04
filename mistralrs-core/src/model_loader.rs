@@ -665,6 +665,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                     args.jinja_explicit,
                 )
                 .with_lora(adapters, runtime_config)
+                .with_mtp(args.mtp)
                 .build(Some(arch))?
             } else {
                 let builder = AutoLoaderBuilder::new(
@@ -677,7 +678,8 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                     args.no_kv_cache,
                     args.jinja_explicit,
                 )
-                .with_lora(adapters, runtime_config);
+                .with_lora(adapters, runtime_config)
+                .with_mtp(args.mtp);
                 if let Some(path) = hf_cache_path {
                     builder.hf_cache_path(path).build()
                 } else {

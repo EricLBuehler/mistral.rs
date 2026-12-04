@@ -532,6 +532,14 @@ impl Loader for NormalLoader {
                 xlora_preload: crate::pipeline::XLoraPreload::Skip,
             }
         );
+        if self.mtp {
+            crate::pipeline::hf::fetch_mtp_sidecar(
+                &token_source,
+                &self.model_id,
+                revision.as_deref(),
+                silent,
+            )?;
+        }
         *self
             .token_source
             .write()
