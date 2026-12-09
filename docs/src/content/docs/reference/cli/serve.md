@@ -58,6 +58,7 @@ mistralrs serve [OPTIONS] [COMMAND]
 | `-p, --port <PORT>` | `1234` | HTTP server port |
 | `--host <HOST>` | `0.0.0.0` | Bind address |
 | `--no-ui` | `false` | Disable the built-in web UI (served at /ui by default) |
+| `--idle-unload-seconds <IDLE_UNLOAD_SECONDS>` |  | Unload each model after this many idle seconds. Zero disables automatic unloading |
 | `--mcp-port <MCP_PORT>` |  | Also expose the loaded model as an MCP server on this port (JSON-RPC 2.0 at POST /mcp) |
 | `--max-tool-rounds <MAX_TOOL_ROUNDS>` |  | Default maximum tool-call rounds for the agentic loop. Per-request values from the HTTP API override this. Safety cap: 256 if unset |
 | `--tool-dispatch-url <TOOL_DISPATCH_URL>` |  | URL to POST tool calls to for server-side execution. For security, this is only configurable server-side (not per-request via HTTP API) |

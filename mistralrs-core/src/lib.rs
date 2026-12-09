@@ -399,9 +399,22 @@ pub struct UnloadedModelState {
     pub mistralrs_config: MistralRsConfig,
 }
 
+#[derive(Clone)]
+struct EngineStores {
+    sessions: Arc<Mutex<engine::agentic_session::AgenticSessionStore>>,
+    files: files::FileStore,
+}
+
+#[derive(Clone)]
+struct UnloadedEngine {
+    model: UnloadedModelState,
+    stores: Option<EngineStores>,
+}
+
 /// Internal structure to hold per-engine state
 struct EngineInstance {
     sender: Sender<Request>,
+    idle: Arc<engine::idle::EngineIdle>,
     engine_handler: Option<JoinHandle<()>>,
     reboot_state: RebootState,
     adapter_runtime: Option<Arc<DynamicLoraRuntime>>,
@@ -465,7 +478,7 @@ impl EngineInstance {
 pub struct MistralRs {
     engines: RwLock<HashMap<String, EngineInstance>>,
     /// Models that have been unloaded but can be reloaded on demand
-    unloaded_models: RwLock<HashMap<String, UnloadedModelState>>,
+    unloaded_models: RwLock<HashMap<String, UnloadedEngine>>,
     /// Models currently being reloaded (to prevent concurrent reloads)
     reloading_models: RwLock<HashSet<String>>,
     default_engine_id: RwLock<Option<String>>,
@@ -1148,9 +1161,8 @@ impl MistralRs {
             Request::Normal(request) => request.model_id.clone(),
             _ => None,
         };
-        self.get_sender(requested_model.as_deref())?;
-
         let model_id = self.resolve_alias_or_default(requested_model.as_deref())?;
+        let sender = self.get_sender(Some(&model_id))?;
         let engines = self
             .engines
             .read()
@@ -1171,7 +1183,7 @@ impl MistralRs {
                 }
             }
         }
-        Ok(engine.sender.clone())
+        Ok(sender)
     }
 
     pub async fn shutdown(self: Arc<Self>) -> Result<(), String> {
@@ -1204,6 +1216,7 @@ impl MistralRs {
         method: SchedulerConfig,
         config: EngineConfig,
         reboot_state: RebootState,
+        stores: Option<EngineStores>,
     ) -> Result<EngineInstance, String> {
         let (tx, rx) = channel(DEFAULT_ENGINE_REQUEST_QUEUE_CAPACITY);
 
@@ -1257,18 +1270,21 @@ impl MistralRs {
             supports_reasoning_budget,
         };
 
-        // Shared between engine and EngineInstance so the SDK/HTTP API
-        // can access sessions without going through the request channel.
-        let session_store = Arc::new(std::sync::Mutex::new(
-            engine::agentic_session::AgenticSessionStore::new(),
-        ));
+        let EngineStores {
+            sessions: session_store,
+            files: file_store,
+        } = stores.unwrap_or_else(|| EngineStores {
+            sessions: Arc::new(Mutex::new(
+                engine::agentic_session::AgenticSessionStore::new(),
+            )),
+            files: files::FileStore::new(),
+        });
         let session_store_for_engine = Arc::clone(&session_store);
-        let file_store = files::FileStore::new();
         let file_store_for_engine = file_store.clone();
 
         let tx_for_engine = tx.clone();
         // Propagate Engine::new's outcome so a creation failure is a clean load error, not a zombie-engine panic.
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let engine_handler = thread::spawn(move || {
             candle_core::utils::init_global_threadpool();
             #[cfg(feature = "metal")]
@@ -1302,7 +1318,7 @@ impl MistralRs {
                         file_store_for_engine,
                     ) {
                         Ok(engine) => {
-                            let _ = ready_tx.send(Ok(()));
+                            let _ = ready_tx.send(Ok(engine.idle.clone()));
                             engine
                         }
                         Err(e) => {
@@ -1345,7 +1361,7 @@ impl MistralRs {
                         file_store_for_engine,
                     ) {
                         Ok(engine) => {
-                            let _ = ready_tx.send(Ok(()));
+                            let _ = ready_tx.send(Ok(engine.idle.clone()));
                             engine
                         }
                         Err(e) => {
@@ -1360,14 +1376,15 @@ impl MistralRs {
 
         // Wait for the engine thread to report whether Engine::new succeeded
         // Propagate failures here instead of leaving a dead engine that looks loaded and then panics on the first request.
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
+        let idle = match ready_rx.recv() {
+            Ok(Ok(idle)) => idle,
             Ok(Err(e)) => return Err(format!("Engine creation failed: {e}")),
             Err(_) => return Err("Engine thread exited before reporting readiness".to_string()),
-        }
+        };
 
         Ok(EngineInstance {
             sender: tx,
+            idle,
             engine_handler: Some(engine_handler),
             reboot_state,
             adapter_runtime,
@@ -1636,9 +1653,14 @@ impl MistralRs {
         };
 
         let pipeline_name = pipeline.lock().await.name();
-        let engine_instance =
-            Self::create_engine_instance(pipeline.clone(), method, engine_config, reboot_state)
-                .expect("Failed to create engine instance");
+        let engine_instance = Self::create_engine_instance(
+            pipeline.clone(),
+            method,
+            engine_config,
+            reboot_state,
+            None,
+        )
+        .expect("Failed to create engine instance");
 
         let (id, alias_map) = match model_id_override {
             Some(override_id) => {
@@ -1800,6 +1822,7 @@ impl MistralRs {
                 reboot_state.method.clone(),
                 engine_config,
                 reboot_state,
+                None,
             )
             .map_err(|e| {
                 tracing::error!("Failed to create new engine instance: {}", e);
@@ -1814,72 +1837,51 @@ impl MistralRs {
         }
     }
 
-    fn engine_dead(&self, model_id: &str) -> Result<bool, MistralRsError> {
-        let engines = self.engines.read().map_err(|_| {
-            tracing::warn!("Couldn't get read lock on engines!");
-            MistralRsError::EnginePoisoned
-        })?;
-
-        if let Some(engine_instance) = engines.get(model_id) {
-            Ok(engine_instance.is_finished())
-        } else {
-            Err(MistralRsError::EnginePoisoned)
-        }
-    }
-
     /// Get sender for a specific model. If model_id is None, uses default engine.
     /// If the model is unloaded, it will be automatically reloaded before returning the sender.
     pub fn get_sender(&self, model_id: Option<&str>) -> Result<Sender<Request>, MistralRsError> {
         let resolved_model_id = self.resolve_alias_or_default(model_id)?;
 
-        // Check if model is loaded
-        let is_loaded = {
-            let engines = self
-                .engines
-                .read()
-                .map_err(|_| MistralRsError::EnginePoisoned)?;
-            engines.contains_key(&resolved_model_id)
-        };
-
-        if is_loaded {
-            // Check if engine is dead and needs reboot
-            if self.engine_dead(&resolved_model_id)? {
-                tracing::warn!("Engine {} is dead, rebooting", resolved_model_id);
-                self.reboot_engine(&resolved_model_id)?
-            }
-
+        loop {
             let engines = self
                 .engines
                 .read()
                 .map_err(|_| MistralRsError::EnginePoisoned)?;
             if let Some(engine_instance) = engines.get(&resolved_model_id) {
-                return Ok(engine_instance.sender.clone());
+                if !engine_instance.is_finished() {
+                    return Ok(engine_instance.sender.clone());
+                }
+                drop(engines);
+                tracing::warn!("Engine {} is dead, rebooting", resolved_model_id);
+                self.reboot_engine(&resolved_model_id)?;
+                let engines = self
+                    .engines
+                    .read()
+                    .map_err(|_| MistralRsError::EnginePoisoned)?;
+                if let Some(engine_instance) = engines.get(&resolved_model_id) {
+                    return Ok(engine_instance.sender.clone());
+                }
+                continue;
             }
-        }
 
-        // Check if model is unloaded - trigger auto-reload
-        let is_unloaded = {
-            let unloaded = self
+            let is_unloaded = self
                 .unloaded_models
                 .read()
-                .map_err(|_| MistralRsError::EnginePoisoned)?;
-            unloaded.contains_key(&resolved_model_id)
-        };
+                .map_err(|_| MistralRsError::EnginePoisoned)?
+                .contains_key(&resolved_model_id);
+            drop(engines);
+            if !is_unloaded {
+                break;
+            }
 
-        if is_unloaded {
             tracing::info!(
                 "Model {} is unloaded, triggering auto-reload",
                 resolved_model_id
             );
-            self.reload_model_blocking(&resolved_model_id)?;
-
-            // After reload, get the sender
-            let engines = self
-                .engines
-                .read()
-                .map_err(|_| MistralRsError::EnginePoisoned)?;
-            if let Some(engine_instance) = engines.get(&resolved_model_id) {
-                return Ok(engine_instance.sender.clone());
+            match self.reload_model_blocking(&resolved_model_id) {
+                Err(MistralRsError::ModelNotFound(_))
+                    if self.is_model_loaded(&resolved_model_id)? => {}
+                result => result?,
             }
         }
 
@@ -1895,41 +1897,28 @@ impl MistralRs {
         Err(MistralRsError::ModelNotFound(resolved_model_id))
     }
 
-    /// Look up a file across all loaded engines. `None` if missing or expired.
+    /// Look up a file across all model stores. `None` if missing or expired.
     pub fn find_file(&self, id: &str) -> Option<Arc<files::File>> {
         self.try_find_file(id).ok().flatten()
     }
 
     /// Fallible variant of [`Self::find_file`].
     pub fn try_find_file(&self, id: &str) -> Result<Option<Arc<files::File>>, MistralRsError> {
-        let engines = self
-            .engines
-            .read()
-            .map_err(|_| MistralRsError::EnginePoisoned)?;
-        for instance in engines.values() {
-            if let Some(f) = instance.file_store.get(id) {
-                return Ok(Some(f));
-            }
-        }
-        Ok(None)
+        Ok(self.file_stores()?.iter().find_map(|store| store.get(id)))
     }
 
-    /// Every non-expired file across all loaded engines, including session-less runs. Order unspecified.
+    /// Every non-expired file across all model stores, including session-less runs. Order unspecified.
     pub fn list_files(&self) -> Vec<Arc<files::File>> {
         self.try_list_files().unwrap_or_default()
     }
 
     /// Fallible variant of [`Self::list_files`].
     pub fn try_list_files(&self) -> Result<Vec<Arc<files::File>>, MistralRsError> {
-        let mut out = Vec::new();
-        let engines = self
-            .engines
-            .read()
-            .map_err(|_| MistralRsError::EnginePoisoned)?;
-        for instance in engines.values() {
-            out.extend(instance.file_store.list_all());
-        }
-        Ok(out)
+        Ok(self
+            .file_stores()?
+            .iter()
+            .flat_map(files::FileStore::list_all)
+            .collect())
     }
 
     /// Returns whether the file existed.
@@ -1939,16 +1928,27 @@ impl MistralRs {
 
     /// Fallible variant of [`Self::remove_file`].
     pub fn try_remove_file(&self, id: &str) -> Result<bool, MistralRsError> {
+        Ok(self.file_stores()?.iter().any(|store| store.remove(id)))
+    }
+
+    fn file_stores(&self) -> Result<Vec<files::FileStore>, MistralRsError> {
         let engines = self
             .engines
             .read()
             .map_err(|_| MistralRsError::EnginePoisoned)?;
-        for instance in engines.values() {
-            if instance.file_store.remove(id) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let unloaded = self
+            .unloaded_models
+            .read()
+            .map_err(|_| MistralRsError::EnginePoisoned)?;
+        Ok(engines
+            .values()
+            .map(|instance| instance.file_store.clone())
+            .chain(
+                unloaded
+                    .values()
+                    .filter_map(|engine| engine.stores.as_ref().map(|stores| stores.files.clone())),
+            )
+            .collect())
     }
 
     pub fn insert_file(
@@ -1978,26 +1978,30 @@ impl MistralRs {
         model_id: Option<&str>,
     ) -> Result<Arc<std::sync::Mutex<engine::agentic_session::AgenticSessionStore>>, MistralRsError>
     {
-        let resolved_model_id = self.resolve_alias_or_default(model_id)?;
-        let engines = self
-            .engines
-            .read()
-            .map_err(|_| MistralRsError::EnginePoisoned)?;
-        engines
-            .get(&resolved_model_id)
-            .map(|e| Arc::clone(&e.session_store))
-            .ok_or(MistralRsError::ModelNotFound(resolved_model_id))
+        Ok(self.model_stores(model_id)?.sessions)
     }
 
     fn get_file_store(&self, model_id: Option<&str>) -> Result<files::FileStore, MistralRsError> {
+        Ok(self.model_stores(model_id)?.files)
+    }
+
+    fn model_stores(&self, model_id: Option<&str>) -> Result<EngineStores, MistralRsError> {
         let resolved_model_id = self.resolve_alias_or_default(model_id)?;
         let engines = self
             .engines
             .read()
             .map_err(|_| MistralRsError::EnginePoisoned)?;
-        engines
+        if let Some(engine) = engines.get(&resolved_model_id) {
+            return Ok(EngineStores {
+                sessions: engine.session_store.clone(),
+                files: engine.file_store.clone(),
+            });
+        }
+        self.unloaded_models
+            .read()
+            .map_err(|_| MistralRsError::EnginePoisoned)?
             .get(&resolved_model_id)
-            .map(|e| e.file_store.clone())
+            .and_then(|engine| engine.stores.clone())
             .ok_or(MistralRsError::ModelNotFound(resolved_model_id))
     }
 
@@ -2204,7 +2208,6 @@ impl MistralRs {
         if engines.contains_key(&resolved_model_id) {
             return Ok(true);
         }
-        drop(engines);
 
         let unloaded = self
             .unloaded_models
@@ -2243,10 +2246,16 @@ impl MistralRs {
             .read()
             .map_err(|_| MistralRsError::EnginePoisoned)?;
         if let Some(engine_instance) = engines.get(&resolved_model_id) {
-            Ok(engine_instance.category.clone())
-        } else {
-            Err(MistralRsError::EnginePoisoned)
+            return Ok(engine_instance.category.clone());
         }
+        let unloaded = self
+            .unloaded_models
+            .read()
+            .map_err(|_| MistralRsError::EnginePoisoned)?;
+        unloaded
+            .get(&resolved_model_id)
+            .map(|state| state.model.category.clone())
+            .ok_or(MistralRsError::EnginePoisoned)
     }
 
     /// Most tokens (prompt plus output) one request may use, if applicable.
@@ -2261,10 +2270,16 @@ impl MistralRs {
             .read()
             .map_err(|_| MistralRsError::EnginePoisoned)?;
         if let Some(engine_instance) = engines.get(&resolved_model_id) {
-            Ok(engine_instance.config.max_model_len)
-        } else {
-            Err(MistralRsError::EnginePoisoned)
+            return Ok(engine_instance.config.max_model_len);
         }
+        let unloaded = self
+            .unloaded_models
+            .read()
+            .map_err(|_| MistralRsError::EnginePoisoned)?;
+        unloaded
+            .get(&resolved_model_id)
+            .map(|state| state.model.mistralrs_config.max_model_len)
+            .ok_or(MistralRsError::EnginePoisoned)
     }
 
     pub fn next_request_id(&self) -> usize {
@@ -2349,7 +2364,7 @@ impl MistralRs {
         };
 
         let engine_instance =
-            Self::create_engine_instance(pipeline, method, engine_config, reboot_state)?;
+            Self::create_engine_instance(pipeline, method, engine_config, reboot_state, None)?;
 
         let mut engines = self
             .engines
@@ -2528,6 +2543,14 @@ impl MistralRs {
 
     /// Get the number of tools available for a specific model (including MCP tools)
     pub fn get_tools_count(&self, model_id: Option<&str>) -> Result<usize, String> {
+        self.with_model_tools(model_id, |callbacks, _| callbacks.len())
+    }
+
+    fn with_model_tools<T>(
+        &self,
+        model_id: Option<&str>,
+        read: impl FnOnce(&tools::ToolCallbacksWithTools, bool) -> T,
+    ) -> Result<T, String> {
         let resolved_model_id = self
             .resolve_alias_or_default(model_id)
             .map_err(|e| e.to_string())?;
@@ -2537,10 +2560,23 @@ impl MistralRs {
             .read()
             .map_err(|_| "Failed to acquire read lock on engines")?;
         if let Some(engine_instance) = engines.get(&resolved_model_id) {
-            Ok(engine_instance.reboot_state.tool_callbacks.len())
-        } else {
-            Err(format!("Model {resolved_model_id} not found"))
+            let state = &engine_instance.reboot_state;
+            return Ok(read(
+                &state.tool_callbacks,
+                state.mcp_client_config.is_some(),
+            ));
         }
+        let unloaded = self
+            .unloaded_models
+            .read()
+            .map_err(|_| "Failed to acquire read lock on unloaded models")?;
+        let state = unloaded
+            .get(&resolved_model_id)
+            .ok_or_else(|| format!("Model {resolved_model_id} not found"))?;
+        Ok(read(
+            &state.model.engine_config.tool_callbacks,
+            state.model.mcp_client_config.is_some(),
+        ))
     }
 
     /// MCP-provided tools registered for `model_id`. Excludes built-ins (web search, code exec). Returns `(name, description)` per tool.
@@ -2548,62 +2584,39 @@ impl MistralRs {
         &self,
         model_id: Option<&str>,
     ) -> Result<Vec<(String, Option<String>)>, String> {
-        let resolved_model_id = self
-            .resolve_alias_or_default(model_id)
-            .map_err(|e| e.to_string())?;
-
-        let engines = self
-            .engines
-            .read()
-            .map_err(|_| "Failed to acquire read lock on engines")?;
-        let engine_instance = engines
-            .get(&resolved_model_id)
-            .ok_or_else(|| format!("Model {resolved_model_id} not found"))?;
-
-        let mut tools: Vec<(String, Option<String>)> = engine_instance
-            .reboot_state
-            .tool_callbacks
-            .values()
-            .filter(|cb| {
-                let name = &cb.tool.function.name;
-                // Exclude built-in tools; everything else came from MCP.
-                !search::search_tool_called(name) && {
-                    #[cfg(feature = "code-execution")]
-                    {
-                        !mistralrs_code_exec::code_exec_tool_called(name)
-                    }
-                    #[cfg(not(feature = "code-execution"))]
-                    {
-                        true
-                    }
-                }
-            })
-            .map(|cb| {
-                (
-                    cb.tool.function.name.clone(),
-                    cb.tool.function.description.clone(),
-                )
-            })
-            .collect();
+        let mut tools: Vec<(String, Option<String>)> =
+            self.with_model_tools(model_id, |callbacks, _| {
+                callbacks
+                    .values()
+                    .filter(|cb| {
+                        let name = &cb.tool.function.name;
+                        // Exclude built-in tools; everything else came from MCP.
+                        !search::search_tool_called(name) && {
+                            #[cfg(feature = "code-execution")]
+                            {
+                                !mistralrs_code_exec::code_exec_tool_called(name)
+                            }
+                            #[cfg(not(feature = "code-execution"))]
+                            {
+                                true
+                            }
+                        }
+                    })
+                    .map(|cb| {
+                        (
+                            cb.tool.function.name.clone(),
+                            cb.tool.function.description.clone(),
+                        )
+                    })
+                    .collect()
+            })?;
         tools.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(tools)
     }
 
     /// Check if MCP client is configured for a specific model
     pub fn has_mcp_client(&self, model_id: Option<&str>) -> Result<bool, String> {
-        let resolved_model_id = self
-            .resolve_alias_or_default(model_id)
-            .map_err(|e| e.to_string())?;
-
-        let engines = self
-            .engines
-            .read()
-            .map_err(|_| "Failed to acquire read lock on engines")?;
-        if let Some(engine_instance) = engines.get(&resolved_model_id) {
-            Ok(engine_instance.reboot_state.mcp_client_config.is_some())
-        } else {
-            Err(format!("Model {resolved_model_id} not found"))
-        }
+        self.with_model_tools(model_id, |_, has_mcp| has_mcp)
     }
 
     /// Check if web search was configured for a model, through a search embedding model or callback
@@ -2620,15 +2633,14 @@ impl MistralRs {
             let state = &engine_instance.reboot_state;
             return Ok(state.search_embedding_model.is_some() || state.search_callback.is_some());
         }
-        drop(engines);
 
         let unloaded = self
             .unloaded_models
             .read()
             .map_err(|_| "Failed to acquire read lock on unloaded models")?;
         match unloaded.get(&resolved_model_id) {
-            Some(state) => Ok(state.engine_config.search_embedding_model.is_some()
-                || state.engine_config.search_callback.is_some()),
+            Some(state) => Ok(state.model.engine_config.search_embedding_model.is_some()
+                || state.model.engine_config.search_callback.is_some()),
             None => Err(format!("Model {resolved_model_id} not found")),
         }
     }
@@ -2646,7 +2658,6 @@ impl MistralRs {
         if let Some(engine_instance) = engines.get(&resolved_model_id) {
             return Ok(engine_instance.config.clone());
         }
-        drop(engines);
 
         let unloaded = self
             .unloaded_models
@@ -2654,7 +2665,7 @@ impl MistralRs {
             .map_err(|_| "Failed to acquire read lock on unloaded models")?;
         unloaded
             .get(&resolved_model_id)
-            .map(|state| state.mistralrs_config.clone())
+            .map(|state| state.model.mistralrs_config.clone())
             .ok_or_else(|| format!("Model {resolved_model_id} not found"))
     }
 
@@ -2665,36 +2676,70 @@ impl MistralRs {
     /// Note: The model must have been added with a `ModelLoaderConfig` for auto-reload to work.
     /// Models added via `MistralRsBuilder` without explicit loader config cannot be reloaded.
     pub fn unload_model(&self, model_id: &str) -> Result<(), MistralRsError> {
-        let resolved_model_id = self.resolve_alias(model_id)?;
-        // Check if already unloaded
-        {
-            let unloaded = self
-                .unloaded_models
-                .read()
-                .map_err(|_| MistralRsError::EnginePoisoned)?;
-            if unloaded.contains_key(&resolved_model_id) {
-                return Err(MistralRsError::ModelAlreadyUnloaded(
-                    resolved_model_id.clone(),
-                ));
-            }
-        }
+        self.unload_model_inner(model_id, None).map(|_| ())
+    }
 
-        // Get the engine instance and create UnloadedModelState
+    /// Unload a model after an uninterrupted idle period, preserving its default route.
+    pub fn unload_model_if_idle(
+        &self,
+        model_id: &str,
+        timeout: Duration,
+    ) -> Result<bool, MistralRsError> {
+        self.unload_model_inner(model_id, Some(timeout))
+    }
+
+    fn unload_model_inner(
+        &self,
+        model_id: &str,
+        idle_timeout: Option<Duration>,
+    ) -> Result<bool, MistralRsError> {
+        let resolved_model_id = self.resolve_alias(model_id)?;
         let mut engines = self
             .engines
             .write()
             .map_err(|_| MistralRsError::EnginePoisoned)?;
-
-        let engine_instance = engines
-            .get(&resolved_model_id)
-            .ok_or_else(|| MistralRsError::ModelNotFound(resolved_model_id.clone()))?;
+        let mut unloaded = self
+            .unloaded_models
+            .write()
+            .map_err(|_| MistralRsError::EnginePoisoned)?;
+        let Some(engine_instance) = engines.get(&resolved_model_id) else {
+            return if idle_timeout.is_some() {
+                if let Some(stores) = unloaded
+                    .get(&resolved_model_id)
+                    .and_then(|engine| engine.stores.as_ref())
+                {
+                    stores.files.cleanup_expired();
+                }
+                Ok(false)
+            } else if unloaded.contains_key(&resolved_model_id) {
+                Err(MistralRsError::ModelAlreadyUnloaded(resolved_model_id))
+            } else {
+                Err(MistralRsError::ModelNotFound(resolved_model_id))
+            };
+        };
+        if idle_timeout.is_some_and(|timeout| {
+            !engine_instance
+                .idle
+                .can_unload(&engine_instance.sender, timeout)
+        }) {
+            return Ok(false);
+        }
 
         let loader_config = engine_instance
             .reboot_state
             .loader_config
             .clone()
             .ok_or_else(|| MistralRsError::NoLoaderConfig(resolved_model_id.clone()))?;
-        let engine_instance = engines
+        let default_model = if idle_timeout.is_none() {
+            Some(
+                self.default_engine_id
+                    .write()
+                    .map_err(|_| MistralRsError::EnginePoisoned)?,
+            )
+        } else {
+            None
+        };
+        let mut engine_instance = engines
             .remove(&resolved_model_id)
             .expect("engine was present while holding the write lock");
 
@@ -2716,73 +2761,55 @@ impl MistralRs {
             category: engine_instance.category.clone(),
             mistralrs_config: engine_instance.config.clone(),
         };
+        let stores = idle_timeout.map(|_| EngineStores {
+            sessions: engine_instance.session_store.clone(),
+            files: engine_instance.file_store.clone(),
+        });
 
-        // Send terminate signal to the engine
-        let _ = engine_instance.sender.try_send(Request::Terminate);
-
-        drop(engines);
-
-        // Store the unloaded state
-        let mut unloaded = self
-            .unloaded_models
-            .write()
-            .map_err(|_| MistralRsError::EnginePoisoned)?;
-        unloaded.insert(resolved_model_id.to_string(), unloaded_state);
-
-        // Update default if needed
-        let mut default_lock = self
-            .default_engine_id
-            .write()
-            .map_err(|_| MistralRsError::EnginePoisoned)?;
-        if let Some(ref default_id) = *default_lock {
-            if default_id == &resolved_model_id {
-                // Set the first available engine as the new default
-                let engines = self
-                    .engines
-                    .read()
-                    .map_err(|_| MistralRsError::EnginePoisoned)?;
-                *default_lock = engines.keys().next().cloned();
+        if let Some(mut default_model) = default_model {
+            let _ = engine_instance.sender.try_send(Request::Terminate);
+            if default_model.as_deref() == Some(resolved_model_id.as_str()) {
+                *default_model = engines.keys().next().cloned();
             }
+        } else {
+            // Release the idle engine's weights before a request can reload them.
+            engine_instance.terminate();
+            engine_instance.join();
+            drop(engine_instance);
         }
-
+        unloaded.insert(
+            resolved_model_id.clone(),
+            UnloadedEngine {
+                model: unloaded_state,
+                stores,
+            },
+        );
         info!("Model {} unloaded successfully", resolved_model_id);
-        Ok(())
+        Ok(true)
     }
 
     /// Manually reload a previously unloaded model.
     /// This is also called automatically by `get_sender()` when a request targets an unloaded model.
     pub async fn reload_model(&self, model_id: &str) -> Result<(), MistralRsError> {
         let resolved_model_id = self.resolve_alias(model_id)?;
-        // Check if already reloading
-        {
-            let reloading = self
-                .reloading_models
-                .read()
-                .map_err(|_| MistralRsError::EnginePoisoned)?;
-            if reloading.contains(&resolved_model_id) {
-                return Err(MistralRsError::ModelReloading(resolved_model_id.clone()));
-            }
-        }
-
-        // Mark as reloading
-        {
+        let unloaded_state = {
             let mut reloading = self
                 .reloading_models
                 .write()
                 .map_err(|_| MistralRsError::EnginePoisoned)?;
-            reloading.insert(resolved_model_id.clone());
-        }
-
-        // Get the unloaded state
-        let unloaded_state = {
+            if reloading.contains(&resolved_model_id) {
+                return Err(MistralRsError::ModelReloading(resolved_model_id.clone()));
+            }
             let unloaded = self
                 .unloaded_models
                 .read()
                 .map_err(|_| MistralRsError::EnginePoisoned)?;
-            unloaded
+            let state = unloaded
                 .get(&resolved_model_id)
                 .cloned()
-                .ok_or_else(|| MistralRsError::ModelNotFound(resolved_model_id.clone()))?
+                .ok_or_else(|| MistralRsError::ModelNotFound(resolved_model_id.clone()))?;
+            reloading.insert(resolved_model_id.clone());
+            state
         };
 
         // Attempt to reload
@@ -2806,12 +2833,16 @@ impl MistralRs {
     async fn do_reload_model(
         &self,
         model_id: &str,
-        unloaded_state: UnloadedModelState,
+        unloaded: UnloadedEngine,
     ) -> Result<(), MistralRsError> {
         use crate::model_loader::LoaderBuilder;
 
         info!("Reloading model: {}", model_id);
 
+        let UnloadedEngine {
+            model: unloaded_state,
+            stores,
+        } = unloaded;
         let loader_config = &unloaded_state.loader_config;
 
         // Build the loader from the stored config
@@ -2898,24 +2929,20 @@ impl MistralRs {
             scheduler_config,
             unloaded_state.engine_config,
             reboot_state,
+            stores,
         )
         .map_err(|e| MistralRsError::ReloadFailed(format!("Failed to create engine: {e}")))?;
 
-        // Add to engines map
         {
             let mut engines = self
                 .engines
                 .write()
                 .map_err(|_| MistralRsError::EnginePoisoned)?;
-            engines.insert(model_id.to_string(), engine_instance);
-        }
-
-        // Remove from unloaded map
-        {
             let mut unloaded = self
                 .unloaded_models
                 .write()
                 .map_err(|_| MistralRsError::EnginePoisoned)?;
+            engines.insert(model_id.to_string(), engine_instance);
             unloaded.remove(model_id);
         }
 
@@ -2971,47 +2998,34 @@ impl MistralRs {
     /// Get the status of a model, or None if not found
     pub fn get_model_status(&self, model_id: &str) -> Result<Option<ModelStatus>, MistralRsError> {
         let resolved_model_id = self.resolve_alias(model_id)?;
-        // Check if reloading
-        {
-            let reloading = self
-                .reloading_models
-                .read()
-                .map_err(|_| MistralRsError::EnginePoisoned)?;
-            if reloading.contains(&resolved_model_id) {
-                return Ok(Some(ModelStatus::Reloading));
-            }
+        let reloading = self
+            .reloading_models
+            .read()
+            .map_err(|_| MistralRsError::EnginePoisoned)?;
+        if reloading.contains(&resolved_model_id) {
+            return Ok(Some(ModelStatus::Reloading));
         }
 
-        // Check if loaded
-        {
-            let engines = self
-                .engines
-                .read()
-                .map_err(|_| MistralRsError::EnginePoisoned)?;
-            if engines.contains_key(&resolved_model_id) {
-                return Ok(Some(ModelStatus::Loaded));
-            }
+        let engines = self
+            .engines
+            .read()
+            .map_err(|_| MistralRsError::EnginePoisoned)?;
+        if engines.contains_key(&resolved_model_id) {
+            return Ok(Some(ModelStatus::Loaded));
         }
-
-        // Check if unloaded
-        {
-            let unloaded = self
-                .unloaded_models
-                .read()
-                .map_err(|_| MistralRsError::EnginePoisoned)?;
-            if unloaded.contains_key(&resolved_model_id) {
-                return Ok(Some(ModelStatus::Unloaded));
-            }
-        }
-
-        Ok(None)
+        let unloaded = self
+            .unloaded_models
+            .read()
+            .map_err(|_| MistralRsError::EnginePoisoned)?;
+        Ok(unloaded
+            .contains_key(&resolved_model_id)
+            .then_some(ModelStatus::Unloaded))
     }
 
     /// List all models with their status
     pub fn list_models_with_status(&self) -> Result<Vec<(String, ModelStatus)>, MistralRsError> {
         let mut result = Vec::new();
 
-        // Get reloading models
         let reloading = self
             .reloading_models
             .read()
@@ -3019,26 +3033,21 @@ impl MistralRs {
         for model_id in reloading.iter() {
             result.push((model_id.clone(), ModelStatus::Reloading));
         }
-        drop(reloading);
-
-        // Get loaded models
         let engines = self
             .engines
             .read()
             .map_err(|_| MistralRsError::EnginePoisoned)?;
         for model_id in engines.keys() {
-            result.push((model_id.clone(), ModelStatus::Loaded));
+            if !reloading.contains(model_id) {
+                result.push((model_id.clone(), ModelStatus::Loaded));
+            }
         }
-        drop(engines);
-
-        // Get unloaded models
         let unloaded = self
             .unloaded_models
             .read()
             .map_err(|_| MistralRsError::EnginePoisoned)?;
         for model_id in unloaded.keys() {
-            // Skip if already in reloading
-            if !result.iter().any(|(id, _)| id == model_id) {
+            if !reloading.contains(model_id) {
                 result.push((model_id.clone(), ModelStatus::Unloaded));
             }
         }

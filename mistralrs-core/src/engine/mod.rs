@@ -77,6 +77,7 @@ mod step_memory;
 pub use agentic_loop::DEFAULT_MAX_TOOL_ROUNDS;
 pub(crate) mod agentic_session;
 mod file_tools;
+pub(crate) mod idle;
 mod logger;
 pub(crate) mod speech;
 mod tool_dispatch;
@@ -205,6 +206,7 @@ pub static ENGINE_INSTRUCTIONS: LazyLock<
 pub struct Engine {
     tx: Sender<Request>,
     rx: Arc<Mutex<Receiver<Request>>>,
+    pub(crate) idle: Arc<idle::EngineIdle>,
     pipeline: Arc<Mutex<dyn Pipeline>>,
     search_pipeline: Arc<Mutex<Option<SearchPipeline>>>,
     search_callback: Option<Arc<search::SearchCallback>>,
@@ -796,6 +798,7 @@ impl Engine {
         Ok(Self {
             tx,
             rx: Arc::new(Mutex::new(rx)),
+            idle: Arc::new(idle::EngineIdle::default()),
             pipeline,
             search_pipeline: Arc::new(Mutex::new(search_pipeline)),
             search_callback,
@@ -2034,7 +2037,7 @@ impl Engine {
                 }
                 let wait_for_request = async {
                     let mut rx = self.rx.lock().await;
-                    rx.recv().await
+                    std::future::poll_fn(|cx| self.idle.poll_recv(&mut rx, cx)).await
                 };
                 tokio::pin!(wait_for_request);
                 let wait_for_wake = self.pending_notify.notified();
@@ -2047,11 +2050,13 @@ impl Engine {
                 };
                 tokio::pin!(wait_for_adapters);
 
+                self.idle.park(Instant::now());
                 let event = select! {
                     res = &mut wait_for_request => WaitEvent::Request(res),
                     _ = &mut wait_for_wake => WaitEvent::Wake,
                     _ = &mut wait_for_adapters => WaitEvent::Wake,
                 };
+                self.idle.resume();
 
                 match event {
                     WaitEvent::Request(Some(request)) => {

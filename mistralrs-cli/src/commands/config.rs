@@ -60,6 +60,7 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
     let (model_configs, cpu) = build_model_configs(&models, &runtime, &global.token_source).await?;
 
     let mut builder = MistralRsForServerBuilder::new()
+        .with_idle_unload_seconds_optional(server.idle_unload_seconds)
         .with_max_seqs(runtime.max_seqs_for_serve())
         .with_max_num_batched_tokens(runtime.max_num_batched_tokens)
         .with_max_prefill_chunk_tokens(runtime.max_prefill_chunk_tokens)
@@ -90,6 +91,11 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
         .with_mtp_config_optional(runtime.mtp_config())
         .with_paged_attn_cache_type(paged_cache_type);
 
+    for model in &models {
+        if let Some(seconds) = model.idle_unload_seconds {
+            builder = builder.with_model_idle_unload_seconds(model.model_id.clone(), seconds);
+        }
+    }
     for config in model_configs {
         builder = builder.add_model_config(config);
     }

@@ -96,6 +96,9 @@ pub struct ModelEntry {
     pub hf_overrides: Option<mistralrs_core::HfConfigOverrides>,
     #[serde(default)]
     pub max_model_len: Option<usize>,
+    /// Per-model idle timeout in seconds for serve. Zero disables it for this model.
+    #[serde(default)]
+    pub idle_unload_seconds: Option<u64>,
     #[serde(default)]
     pub format: FormatOptions,
     #[serde(default)]
@@ -294,6 +297,37 @@ impl ModelEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_config_reads_default_and_per_model_idle_timeouts() {
+        let config: CliConfig = toml::from_str(
+            r#"
+command = "serve"
+
+[server]
+idle_unload_seconds = 300
+
+[[models]]
+model_id = "quick"
+idle_unload_seconds = 30
+
+[[models]]
+model_id = "resident"
+idle_unload_seconds = 0
+
+[[models]]
+model_id = "default"
+"#,
+        )
+        .unwrap();
+        let CliConfig::Serve(cfg) = config else {
+            panic!("expected serve config");
+        };
+        assert_eq!(cfg.server.idle_unload_seconds, Some(300));
+        assert_eq!(cfg.models[0].idle_unload_seconds, Some(30));
+        assert_eq!(cfg.models[1].idle_unload_seconds, Some(0));
+        assert_eq!(cfg.models[2].idle_unload_seconds, None);
+    }
 
     #[test]
     fn omitted_model_kind_defaults_to_auto() {

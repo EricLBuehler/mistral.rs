@@ -1388,7 +1388,9 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
     visible_req.response = user_sender.clone();
 
     let this_clone = this.clone();
+    let agentic_run = this.idle.start_agentic_run();
     let handle = tokio::spawn(async move {
+        let _agentic_run = agentic_run;
         let tool_call_ctx = mistralrs_mcp::ToolCallContext {
             session_id: Some(session_id.clone()),
             round: None,

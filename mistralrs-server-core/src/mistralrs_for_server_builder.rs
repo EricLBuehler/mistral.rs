@@ -1,6 +1,6 @@
 //! ## mistral.rs instance for server builder.
 
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use candle_core::Device;
@@ -13,10 +13,12 @@ use mistralrs_core::{
     PagedCacheType, PagedKvModelRequest, PrefixCacheCapacity, SchedulerConfig, SearchCallback,
     SearchEmbeddingModel, TokenSource,
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::types::{LoadedPipeline, SharedMistralRsState};
 use std::collections::{HashMap, HashSet};
+
+const IDLE_UNLOAD_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Configuration for a single model in a multi-model setup
 #[derive(Clone, serde::Deserialize)]
@@ -197,6 +199,9 @@ pub struct MistralRsForServerBuilder {
     /// Default model ID to use when none is specified in requests
     default_model_id: Option<String>,
 
+    idle_unload_seconds: Option<u64>,
+    model_idle_unload_seconds: HashMap<String, u64>,
+
     /// Maximum running sequences at any time. If the `tgt_non_granular_index` flag is set for X-LoRA models, this will be set to 1.
     max_seqs: usize,
 
@@ -296,6 +301,8 @@ impl Default for MistralRsForServerBuilder {
             model_id_override: None,
             models: Vec::new(),
             default_model_id: None,
+            idle_unload_seconds: None,
+            model_idle_unload_seconds: HashMap::new(),
             max_seqs: defaults::MAX_SEQS,
             max_num_batched_tokens: NonZeroUsize::new(defaults::MAX_NUM_BATCHED_TOKENS).unwrap(),
             max_prefill_chunk_tokens: NonZeroUsize::new(defaults::MAX_PREFILL_CHUNK_TOKENS)
@@ -417,6 +424,18 @@ impl MistralRsForServerBuilder {
     /// Set the default model ID to use when none is specified in requests.
     pub fn with_default_model_id(mut self, default_model_id: String) -> Self {
         self.default_model_id = Some(default_model_id);
+        self
+    }
+
+    /// Set the default idle timeout in seconds. Zero disables automatic unloading.
+    pub fn with_idle_unload_seconds_optional(mut self, seconds: Option<u64>) -> Self {
+        self.idle_unload_seconds = seconds;
+        self
+    }
+
+    /// Override the idle timeout for a configured model ID. Zero keeps the model loaded.
+    pub fn with_model_idle_unload_seconds(mut self, model_id: String, seconds: u64) -> Self {
+        self.model_idle_unload_seconds.insert(model_id, seconds);
         self
     }
 
@@ -903,6 +922,13 @@ impl MistralRsForServerBuilder {
         }
 
         let mistralrs = builder.build().await;
+        if !self.interactive_mode {
+            start_idle_unloading(
+                &mistralrs,
+                self.idle_unload_seconds,
+                [(mistralrs.get_id(), None)],
+            );
+        }
 
         Ok(mistralrs)
     }
@@ -1327,8 +1353,63 @@ impl MistralRsForServerBuilder {
             mistralrs.run_daemon_replicator_forever();
         }
 
+        if !self.interactive_mode {
+            start_idle_unloading(
+                &mistralrs,
+                self.idle_unload_seconds,
+                loaded_model_ids.into_iter().zip(
+                    self.models
+                        .iter()
+                        .map(|model| self.model_idle_unload_seconds.get(&model.model_id).copied()),
+                ),
+            );
+        }
+
         Ok(mistralrs)
     }
+}
+
+fn start_idle_unloading(
+    state: &SharedMistralRsState,
+    default_seconds: Option<u64>,
+    models: impl IntoIterator<Item = (String, Option<u64>)>,
+) {
+    let policies: Vec<_> = models
+        .into_iter()
+        .filter_map(|(model, seconds)| {
+            let seconds = seconds.or(default_seconds)?;
+            (seconds > 0).then(|| (model, Duration::from_secs(seconds)))
+        })
+        .collect();
+    if policies.is_empty() {
+        return;
+    }
+
+    let policies = Arc::new(policies);
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(IDLE_UNLOAD_CHECK_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let Some(state) = state.upgrade() else {
+                break;
+            };
+            let policies = policies.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                for (model, timeout) in policies.iter() {
+                    if let Err(error) = state.unload_model_if_idle(model, *timeout) {
+                        warn!(%model, %error, "Failed to unload idle model");
+                    }
+                }
+            })
+            .await
+            {
+                warn!(%error, "Idle model unload task failed");
+                break;
+            }
+        }
+    });
 }
 
 // TODO: replace with best device?
