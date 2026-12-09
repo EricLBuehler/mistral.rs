@@ -297,6 +297,11 @@ impl MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("mistralai/Mistral-Small-3.2-24B-Instruct-2506")],
             },
+            Self::LightOnOcr => ArchMetadata {
+                families: &["LightOnOCR 2"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("lightonai/LightOnOCR-2-1B")],
+            },
             Self::Llama4 => ArchMetadata {
                 families: &["Llama 4"],
                 modalities: &[Text, Vision],
@@ -475,6 +480,7 @@ impl MultimodalLoaderType {
             Self::Qwen2_5VL => "Qwen2_5_VLForConditionalGeneration",
             Self::Gemma3 => "Gemma3ForConditionalGeneration",
             Self::Mistral3 => "Mistral3ForConditionalGeneration",
+            Self::LightOnOcr => "LightOnOCRForConditionalGeneration",
             Self::Llama4 => "Llama4ForConditionalGeneration",
             Self::Gemma3n => "Gemma3nForConditionalGeneration",
             Self::Qwen3VL => "Qwen3VLForConditionalGeneration",

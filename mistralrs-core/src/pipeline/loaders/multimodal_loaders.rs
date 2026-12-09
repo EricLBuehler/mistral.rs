@@ -71,7 +71,9 @@ use crate::vision_models::llava15::Model as LLaVA;
 use crate::vision_models::llava_inputs_processor::{self, LLaVAProcessor};
 use crate::vision_models::llava_next::Model as LLaVANext;
 use crate::vision_models::llava_next_inputs_processor::{self, LLaVANextProcessor};
-use crate::vision_models::mistral3::{Mistral3Config, Mistral3Model, Mistral3Processor};
+use crate::vision_models::mistral3::{
+    LightOnOcrTextConfig, Mistral3Config, Mistral3Model, Mistral3Processor,
+};
 use crate::vision_models::mllama::{MLlamaConfig, MLlamaModel, MLlamaProcessor};
 use crate::vision_models::muse_glimmer::{
     Config as MuseGlimmerConfig, MuseGlimmerModel, MuseGlimmerProcessor,
@@ -446,7 +448,7 @@ multimodal_architectures! {
     Phi4MM: "phi4mm" [], ["Phi4MMForCausalLM"], Phi4MMLoader;
     Qwen2_5VL: "qwen2_5vl" [], ["Qwen2_5_VLForConditionalGeneration"], Qwen2_5VLLoader;
     Gemma3: "gemma3" [], ["Gemma3ForConditionalGeneration", "Gemma3ForCausalLM"], Gemma3Loader;
-    Mistral3: "mistral3" [], ["Mistral3ForConditionalGeneration"], Mistral3Loader;
+    Mistral3: "mistral3" [], ["Mistral3ForConditionalGeneration"], Mistral3Loader::<false>;
     Llama4: "llama4" [], ["Llama4ForConditionalGeneration"], VLlama4Loader;
     Gemma3n: "gemma3n" [], ["Gemma3nForConditionalGeneration"], Gemma3nLoader;
     Qwen3VL: "qwen3vl" [], ["Qwen3VLForConditionalGeneration"], Qwen3VLLoader;
@@ -459,6 +461,7 @@ multimodal_architectures! {
     MuseGlimmer: "muse_glimmer" ["museglimmer"], ["MuseGlimmerForConditionalGeneration"], MuseGlimmerLoader;
     DiffusionGemma: "diffusiongemma" [], ["DiffusionGemmaForBlockDiffusion"], DiffusionGemmaLoader;
     Inkling2: "inkling2" ["inkling2_loop", "inkling2loop"], ["Inkling2ForConditionalGeneration", "Inkling2LoopForConditionalGeneration"], Inkling2Loader;
+    LightOnOcr: "lightonocr" [], ["LightOnOCRForConditionalGeneration", "LightOnOcrForConditionalGeneration"], Mistral3Loader::<true>;
 }
 
 impl std::fmt::Display for MultimodalLoaderType {
@@ -4719,7 +4722,20 @@ impl DeviceMappedModelLoader for Gemma3Loader {
 /// [`MultimodalLoader`] for an Mistral 3 model.
 ///
 /// [`MultimodalLoader`]: https://docs.rs/mistralrs/latest/mistralrs/struct.MultimodalLoader.html
-pub struct Mistral3Loader;
+pub struct Mistral3Loader<const LIGHT_ON_OCR: bool = false>;
+
+impl<const LIGHT_ON_OCR: bool> Mistral3Loader<LIGHT_ON_OCR> {
+    const TEXT_PREFIX: &str = if LIGHT_ON_OCR {
+        "model.language_model"
+    } else {
+        "language_model.model"
+    };
+    const HEAD_PREFIX: &str = if LIGHT_ON_OCR {
+        "lm_head"
+    } else {
+        "language_model.lm_head"
+    };
+}
 
 pub struct Mistral3Prefixer;
 
@@ -4729,7 +4745,7 @@ impl MultimodalPromptPrefixer for Mistral3Prefixer {
     }
 }
 
-impl MultimodalModelLoader for Mistral3Loader {
+impl<const LIGHT_ON_OCR: bool> MultimodalModelLoader for Mistral3Loader<LIGHT_ON_OCR> {
     fn load(
         &self,
         config: &str,
@@ -4737,10 +4753,16 @@ impl MultimodalModelLoader for Mistral3Loader {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
-        let mut cfg: crate::vision_models::mistral3::Mistral3Config = serde_json::from_str(config)?;
+        let mut cfg: Mistral3Config = serde_json::from_str(config)?;
         cfg.propagate_quantization_config();
+        let lightonocr_text = if LIGHT_ON_OCR {
+            Some(serde_json::from_str::<LightOnOcrTextConfig>(config)?.text_config)
+        } else {
+            None
+        };
         Ok(Box::new(Mistral3Model::new(
             &cfg,
+            lightonocr_text,
             vb,
             self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
@@ -4761,7 +4783,10 @@ impl MultimodalModelLoader for Mistral3Loader {
         _preprocessor_config: PreProcessorConfig,
         _max_edge: Option<u32>,
     ) -> Arc<dyn Processor + Send + Sync> {
-        Arc::new(Mistral3Processor::new(processor_config.unwrap_or_default()))
+        Arc::new(Mistral3Processor::new(
+            processor_config.unwrap_or_default(),
+            LIGHT_ON_OCR,
+        ))
     }
     fn supports_paged_attention(&self, _config: &str) -> bool {
         true
@@ -4783,11 +4808,17 @@ impl MultimodalModelLoader for Mistral3Loader {
     }
 }
 
-impl IsqModelLoader for Mistral3Loader {
+impl<const LIGHT_ON_OCR: bool> IsqModelLoader for Mistral3Loader<LIGHT_ON_OCR> {
     fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
         Ok(vec![
-            Regex::new(r"^language_model\.model\.embed_tokens\.weight$")?,
-            Regex::new(r"^language_model\.lm_head\.(weight|bias)$")?,
+            Regex::new(&format!(
+                r"^{}\.embed_tokens\.weight$",
+                regex::escape(Self::TEXT_PREFIX)
+            ))?,
+            Regex::new(&format!(
+                r"^{}\.(weight|bias)$",
+                regex::escape(Self::HEAD_PREFIX)
+            ))?,
         ])
     }
 
@@ -4806,23 +4837,18 @@ impl IsqModelLoader for Mistral3Loader {
         ])
     }
     fn immediate_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
+        let prefix = regex::escape(Self::TEXT_PREFIX);
         Ok(vec![
             Regex::new(r"lm_head\.(weight|bias)$")?,
-            // Attention
-            Regex::new(r"language_model\.model\.layers\.(\d+)\.self_attn\.q_proj\.(weight|bias)$")?,
-            Regex::new(r"language_model\.model\.layers\.(\d+)\.self_attn\.k_proj\.(weight|bias)$")?,
-            Regex::new(r"language_model\.model\.layers\.(\d+)\.self_attn\.v_proj\.(weight|bias)$")?,
-            Regex::new(r"language_model\.model\.layers\.(\d+)\.self_attn\.o_proj\.(weight|bias)$")?,
-            // MLP
-            Regex::new(r"language_model\.model\.layers\.(\d+)\.mlp\.gate_proj\.(weight|bias)$")?,
-            Regex::new(r"language_model\.model\.layers\.(\d+)\.mlp\.up_proj\.(weight|bias)$")?,
-            Regex::new(r"language_model\.model\.layers\.(\d+)\.mlp\.down_proj\.(weight|bias)$")?,
+            Regex::new(&format!(
+                r"{prefix}\.layers\.(\d+)\.(?:self_attn\.[qkvo]_proj|mlp\.(?:gate|up|down)_proj)\.(weight|bias)$"
+            ))?,
         ])
     }
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-impl DeviceMappedModelLoader for Mistral3Loader {
+impl<const LIGHT_ON_OCR: bool> DeviceMappedModelLoader for Mistral3Loader<LIGHT_ON_OCR> {
     fn activation_model_config(&self, config: &str) -> Result<ActivationModelConfig> {
         let cfg: Mistral3Config = serde_json::from_str(config)?;
         let cfg = &cfg.text_config;
@@ -4878,7 +4904,12 @@ impl DeviceMappedModelLoader for Mistral3Loader {
             let num_height_tokens = height / vcfg.patch_size;
             let num_width_tokens = width / vcfg.patch_size;
 
-            (num_width_tokens + 1) * num_height_tokens
+            if LIGHT_ON_OCR {
+                (num_width_tokens / cfg.spatial_merge_size)
+                    * (num_height_tokens / cfg.spatial_merge_size)
+            } else {
+                (num_width_tokens + 1) * num_height_tokens
+            }
         };
 
         // This model injects the vision information directly into the input embeddings
@@ -4946,8 +4977,8 @@ impl DeviceMappedModelLoader for Mistral3Loader {
             let (embed_tokens_pack_factor, lm_head_pack_factor) =
                 super::language_model_pack_factors(
                     _quantization,
-                    "language_model.model.embed_tokens.weight",
-                    "language_model.lm_head.weight",
+                    &format!("{}.embed_tokens.weight", Self::TEXT_PREFIX),
+                    &format!("{}.weight", Self::HEAD_PREFIX),
                     cfg.tie_word_embeddings,
                     dtype,
                     weight_pack_factor,
@@ -5015,8 +5046,8 @@ impl DeviceMappedModelLoader for Mistral3Loader {
             let post_attention_layernorm = cfg.hidden_size;
 
             let size_in = cfg.hidden_size;
-            let size_q = (cfg.hidden_size / cfg.num_attention_heads) * cfg.num_attention_heads;
-            let size_kv = (cfg.hidden_size / cfg.num_attention_heads) * cfg.num_key_value_heads;
+            let size_q = cfg.head_dim() * cfg.num_attention_heads;
+            let size_kv = cfg.head_dim() * cfg.num_key_value_heads;
             let q_proj = size_in * size_q / weight_pack_factor;
             let k_proj = size_in * size_kv / weight_pack_factor;
             let v_proj = size_in * size_kv / weight_pack_factor;
@@ -5027,6 +5058,7 @@ impl DeviceMappedModelLoader for Mistral3Loader {
             let gate_proj = h_size * i_size / weight_pack_factor;
             let up_proj = h_size * i_size / weight_pack_factor;
             let down_proj = i_size * h_size / weight_pack_factor;
+            let qk_norm = if LIGHT_ON_OCR { 2 * cfg.head_dim() } else { 0 };
 
             input_layernorm
                 + post_attention_layernorm
@@ -5037,6 +5069,7 @@ impl DeviceMappedModelLoader for Mistral3Loader {
                 + gate_proj
                 + up_proj
                 + down_proj
+                + qk_norm
         };
         Ok(vec![
             per_layer_elems * dtype.size_in_bytes();

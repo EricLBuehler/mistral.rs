@@ -23,10 +23,11 @@ use crate::{
 };
 use candle_core::{DType, Device, Result, Tensor, D};
 use candle_nn::{Linear, Module};
+pub(crate) use config::LightOnOcrTextConfig;
 pub use config::Mistral3Config;
 pub use inputs_processor::Mistral3Processor;
 use mistralrs_quant::{NonZeroOp, ShardedVarBuilder};
-use models::mistral::Model as Mistral;
+use models::{mistral::Model as Mistral, qwen3};
 use vision::Mistral3VisionModel;
 
 mod config;
@@ -165,8 +166,29 @@ impl Mistral3MultiModalProjector {
     }
 }
 
+enum TextModel {
+    Mistral(Mistral),
+    Qwen3(qwen3::Model),
+}
+
+impl TextModel {
+    fn normal(&self) -> &dyn NormalModel {
+        match self {
+            Self::Mistral(model) => model,
+            Self::Qwen3(model) => model,
+        }
+    }
+
+    fn normal_mut(&mut self) -> &mut dyn NormalModel {
+        match self {
+            Self::Mistral(model) => model,
+            Self::Qwen3(model) => model,
+        }
+    }
+}
+
 pub struct Mistral3Model {
-    text_model: Mistral,
+    text_model: TextModel,
     vision_model: Mistral3VisionModel,
     mmproj: Mistral3MultiModalProjector,
     cfg: Mistral3Config,
@@ -174,32 +196,52 @@ pub struct Mistral3Model {
 }
 
 impl Mistral3Model {
-    pub fn new(
+    pub(crate) fn new(
         cfg: &Mistral3Config,
+        lightonocr_text: Option<qwen3::Config>,
         vb: ShardedVarBuilder,
         is_gptx: bool,
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
         let non_text_vb = vb.clone().without_lora_registry();
-        let vision_model = Mistral3VisionModel::new(
-            &cfg.vision_config,
-            non_text_vb.pp("vision_tower"),
-            &normal_loading_metadata,
-        )?;
+        let (vision_vb, projector_vb) = if lightonocr_text.is_some() {
+            let vb = non_text_vb.pp("model");
+            (vb.pp("vision_encoder"), vb.pp("vision_projection"))
+        } else {
+            (
+                non_text_vb.pp("vision_tower"),
+                non_text_vb.pp("multi_modal_projector"),
+            )
+        };
+        let vision_model =
+            Mistral3VisionModel::new(&cfg.vision_config, vision_vb, &normal_loading_metadata)?;
         let mmproj = Mistral3MultiModalProjector::new(
             cfg,
-            non_text_vb
-                .pp("multi_modal_projector")
-                .set_device(normal_loading_metadata.real_device.clone()),
+            projector_vb.set_device(normal_loading_metadata.real_device.clone()),
         )?;
-        let text_model = Mistral::new(
-            &cfg.text_config,
-            vb.pp("language_model"),
-            is_gptx,
-            normal_loading_metadata,
-            attention_mechanism,
-        )?;
+        let text_model = match lightonocr_text {
+            Some(mut text_cfg) => {
+                if text_cfg.quantization_config.is_none() {
+                    text_cfg.quantization_config = cfg.quantization_config.clone();
+                }
+                TextModel::Qwen3(qwen3::Model::new_inner(
+                    &text_cfg,
+                    vb.pp("model").pp("language_model"),
+                    vb.pp("lm_head"),
+                    is_gptx,
+                    normal_loading_metadata,
+                    attention_mechanism,
+                )?)
+            }
+            None => TextModel::Mistral(Mistral::new(
+                &cfg.text_config,
+                vb.pp("language_model"),
+                is_gptx,
+                normal_loading_metadata,
+                attention_mechanism,
+            )?),
+        };
 
         // For get_image_features, assuming this for best efficiency.
         assert_eq!(cfg.vision_feature_layer, -1);
@@ -236,7 +278,10 @@ impl Mistral3Model {
         packed_layout: Option<&PackedMultimodalLayout>,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        let mut input_embeds = self.text_model.get_input_embeddings(input_ids)?;
+        let mut input_embeds = match &self.text_model {
+            TextModel::Mistral(model) => model.get_input_embeddings(input_ids)?,
+            TextModel::Qwen3(model) => model.get_input_embeddings(input_ids)?,
+        };
 
         if let Some(pixel_values) = pixel_values {
             let special_image_mask = input_ids
@@ -331,19 +376,29 @@ impl Mistral3Model {
             }
         }
 
-        self.text_model.forward_embeds(input_ids, input_embeds, ctx)
+        match &self.text_model {
+            TextModel::Mistral(model) => model.forward_embeds(input_ids, input_embeds, ctx),
+            TextModel::Qwen3(model) => model.forward_embeds(input_ids, input_embeds, ctx),
+        }
     }
 }
 
 impl IsqModel for Mistral3Model {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        uvb.pp("multi_modal_projector")
-            .extend(self.mmproj.residual_tensors());
-        uvb.pp("vision_tower")
-            .extend(self.vision_model.residual_tensors());
-        uvb.pp("language_model")
-            .extend(self.text_model.residual_tensors());
+        let (vision, projector) = match &self.text_model {
+            TextModel::Mistral(model) => {
+                uvb.pp("language_model").extend(model.residual_tensors());
+                (uvb.pp("vision_tower"), uvb.pp("multi_modal_projector"))
+            }
+            TextModel::Qwen3(model) => {
+                let uvb = uvb.pp("model");
+                model.add_residual_tensors(&uvb.pp("language_model"));
+                (uvb.pp("vision_encoder"), uvb.pp("vision_projection"))
+            }
+        };
+        vision.extend(self.vision_model.residual_tensors());
+        projector.extend(self.mmproj.residual_tensors());
 
         uvb.to_safetensors()
     }
@@ -396,16 +451,16 @@ impl MultimodalModel for Mistral3Model {
         Box::new(Mistral3SpecificArgs::default())
     }
     fn cache(&self) -> &EitherCache {
-        self.text_model.cache()
+        self.text_model.normal().cache()
     }
     fn device(&self) -> &Device {
-        self.text_model.device()
+        self.text_model.normal().device()
     }
     fn max_seq_len(&self) -> usize {
-        self.text_model.max_seq_len()
+        self.text_model.normal().max_seq_len()
     }
     fn config(&self) -> &ModelConfigMetadata {
-        self.text_model.config()
+        self.text_model.normal().config()
     }
     fn encoder_cache(&self) -> Option<&Mutex<EncoderCacheManager>> {
         Some(&self.encoder_cache)
@@ -427,10 +482,10 @@ impl MultimodalModel for Mistral3Model {
 
 impl AnyMoeBaseModelMixin for Mistral3Model {
     fn get_mlps(&self) -> Vec<&dyn MlpLayer> {
-        self.text_model.get_mlps()
+        self.text_model.normal().get_mlps()
     }
     fn get_mlps_mut(&mut self) -> Vec<&mut Box<dyn MlpLayer>> {
-        self.text_model.get_mlps_mut()
+        self.text_model.normal_mut().get_mlps_mut()
     }
     fn create_anymoe_layers(
         &mut self,
@@ -441,7 +496,7 @@ impl AnyMoeBaseModelMixin for Mistral3Model {
         expert_type: AnyMoeExpertType,
         gate_vb: Option<ShardedVarBuilder>,
     ) -> Result<()> {
-        self.text_model.create_anymoe_layers(
+        self.text_model.normal_mut().create_anymoe_layers(
             additional_vbs,
             config,
             (prefix, mlp),

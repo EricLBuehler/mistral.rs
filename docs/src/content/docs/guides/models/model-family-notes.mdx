@@ -76,6 +76,16 @@ mistralrs serve -m Qwen/Qwen3.8-27B-FP8 --pa-cache-type f8e4m3
 
 An FP8 KV cache needs CUDA with compute capability 8.0 or newer, or Metal. See [FP8 KV cache](/guides/perf/paged-attention/#fp8-kv-cache).
 
+## LightOnOCR 2
+
+[LightOnOCR-2-1B](https://huggingface.co/lightonai/LightOnOCR-2-1B) extracts text and layout from document images. Serve the original Safetensors checkpoint:
+
+```bash
+mistralrs serve -m lightonai/LightOnOCR-2-1B
+```
+
+Send a user message with a single `image_url` content part to `/v1/chat/completions` to transcribe the page. Use one request per page.
+
 ## Flint
 
 [RecursiveSI/flint](https://huggingface.co/RecursiveSI/flint) is a text-only MoE model with optional reasoning, built-in tool calling, and a 262,144-token context window.

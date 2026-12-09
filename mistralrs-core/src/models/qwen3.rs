@@ -485,12 +485,12 @@ impl Model {
         input_ids: &Tensor,
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        self.forward_embeds(
-            input_ids,
-            self.embed_tokens
-                .embedding_forward(input_ids, self.dtype.into())?,
-            ctx,
-        )
+        self.forward_embeds(input_ids, self.get_input_embeddings(input_ids)?, ctx)
+    }
+
+    pub(crate) fn get_input_embeddings(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.embed_tokens
+            .embedding_forward(input_ids, self.dtype.into())
     }
 
     pub fn forward_embeds(
@@ -527,13 +527,7 @@ impl Model {
         let xs = ctx.logits(&xs)?;
         ctx.lm_head(&*self.lm_head, &xs)
     }
-}
-
-impl IsqModel for Model {
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        let uvb = UnVarBuilder::new();
-
-        let uvb_m = uvb.pp("model");
+    pub(crate) fn add_residual_tensors(&self, uvb_m: &UnVarBuilder) {
         uvb_m.pp("embed_tokens").add(&self.embed_tokens);
         uvb_m.pp("norm").add(&self.norm);
 
@@ -552,7 +546,13 @@ impl IsqModel for Model {
                 .pp("k_norm")
                 .add(&layer.self_attn.k_norm);
         }
+    }
+}
 
+impl IsqModel for Model {
+    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        let uvb = UnVarBuilder::new();
+        self.add_residual_tensors(&uvb.pp("model"));
         uvb.to_safetensors()
     }
 }

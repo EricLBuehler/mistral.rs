@@ -497,6 +497,7 @@ class MultimodalArchitecture(Enum):
     MuseGlimmer = "MuseGlimmer"
     DiffusionGemma = "DiffusionGemma"
     Inkling2 = "Inkling2"
+    LightOnOcr = "lightonocr"
 
 @dataclass
 class DiffusionArchitecture(Enum):

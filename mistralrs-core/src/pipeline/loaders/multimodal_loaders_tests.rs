@@ -425,6 +425,7 @@ fn auto_loader_reports_encoder_cache_capability() {
         ("Qwen2_5_VLForConditionalGeneration", true),
         ("Gemma3ForConditionalGeneration", false),
         ("Mistral3ForConditionalGeneration", true),
+        ("LightOnOCRForConditionalGeneration", true),
         ("Llama4ForConditionalGeneration", true),
         ("Gemma3nForConditionalGeneration", true),
         ("Qwen3VLForConditionalGeneration", true),
@@ -620,11 +621,21 @@ fn promoted_isq_cases() -> Vec<PromotedIsqCase> {
         PromotedIsqCase {
             name: "mistral3",
             architecture: "Mistral3ForConditionalGeneration",
-            loader: Box::new(Mistral3Loader),
+            loader: Box::new(Mistral3Loader::<false>),
             accepted: vec![
                 "language_model.model.embed_tokens.weight",
                 "language_model.lm_head.weight",
                 "language_model.lm_head.bias",
+            ],
+        },
+        PromotedIsqCase {
+            name: "lightonocr",
+            architecture: "LightOnOCRForConditionalGeneration",
+            loader: Box::new(Mistral3Loader::<true>),
+            accepted: vec![
+                "model.language_model.embed_tokens.weight",
+                "lm_head.weight",
+                "lm_head.bias",
             ],
         },
         PromotedIsqCase {
@@ -1087,7 +1098,7 @@ fn direct_gguf_adjacent_rope_overrides_multimodal_defaults() {
 
     for loader in [
         &Idefics3Loader as &dyn MultimodalModelLoader,
-        &Mistral3Loader as &dyn MultimodalModelLoader,
+        &Mistral3Loader::<false> as &dyn MultimodalModelLoader,
     ] {
         assert!(loader.is_gptx(""));
         assert!(!loader.is_gptx_for("{}", &metadata).unwrap());
