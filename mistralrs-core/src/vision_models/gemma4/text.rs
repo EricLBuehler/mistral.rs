@@ -2438,16 +2438,24 @@ impl TextModel {
         let total_len = causal_mask.dim(1)?;
         let past_kv_len = total_len - seq_len;
 
-        let input_ids_1d = input_ids.squeeze(0)?;
         // Both image and video tokens get bidirectional attention within their
         // respective groups.
-        let is_image = input_ids_1d.eq(image_token_id as f64)?;
+        let is_image = input_ids.eq(image_token_id as f64)?;
         let is_vision = if let Some(vid_id) = video_token_id {
-            is_image.add(&input_ids_1d.eq(vid_id as f64)?)?
+            is_image.add(&input_ids.eq(vid_id as f64)?)?
         } else {
             is_image
         };
-        let is_vision_vec: Vec<u32> = is_vision.to_dtype(candle_core::DType::U32)?.to_vec1()?;
+        let is_vision_vecs: Vec<Vec<u32>> =
+            is_vision.to_dtype(candle_core::DType::U32)?.to_vec2()?;
+        let is_vision_vec = is_vision_vecs
+            .first()
+            .expect("input_ids must have a non-empty batch");
+        if is_vision_vecs.iter().any(|row| row != is_vision_vec) {
+            candle_core::bail!(
+                "Gemma 4 batched vision inputs must have matching image-token layouts"
+            );
+        }
         let mut group_ids = vec![-1i64; seq_len];
         let mut current_group: i64 = -1;
         for i in 0..seq_len {
@@ -2903,5 +2911,45 @@ mod tests {
         assert_eq!(sliding[0][1], 0.);
         assert!(sliding[0][2].is_infinite() && sliding[0][2].is_sign_negative());
         assert_eq!(diffusion_full[0][2], 0.);
+    }
+
+    #[test]
+    fn gemma4_vision_mask_accepts_matching_batched_inputs() {
+        let causal = Tensor::from_vec(
+            vec![
+                0f32,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                0.,
+                0.,
+                f32::NEG_INFINITY,
+                0.,
+                0.,
+                0.,
+            ],
+            (3, 3),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let input_ids = Tensor::from_vec(vec![9u32, 9, 3, 9, 9, 3], (2, 3), &Device::Cpu).unwrap();
+
+        let mask = TextModel::apply_image_bidirectional_mask(&causal, &input_ids, 9, None, None)
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+
+        assert_eq!(mask[0][1], 0.);
+        assert!(mask[0][2].is_infinite() && mask[0][2].is_sign_negative());
+    }
+
+    #[test]
+    fn gemma4_vision_mask_rejects_different_batched_layouts() {
+        let causal = Tensor::zeros((3, 3), DType::F32, &Device::Cpu).unwrap();
+        let input_ids = Tensor::from_vec(vec![9u32, 9, 3, 3, 9, 9], (2, 3), &Device::Cpu).unwrap();
+
+        let error = TextModel::apply_image_bidirectional_mask(&causal, &input_ids, 9, None, None)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("matching image-token layouts"));
     }
 }
