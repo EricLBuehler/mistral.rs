@@ -199,8 +199,7 @@ pub struct MistralRsForServerBuilder {
     /// Default model ID to use when none is specified in requests
     default_model_id: Option<String>,
 
-    idle_unload_seconds: Option<u64>,
-    model_idle_unload_seconds: HashMap<String, u64>,
+    idle_unload: IdleUnloadConfig,
 
     /// Maximum running sequences at any time. If the `tgt_non_granular_index` flag is set for X-LoRA models, this will be set to 1.
     max_seqs: usize,
@@ -301,8 +300,7 @@ impl Default for MistralRsForServerBuilder {
             model_id_override: None,
             models: Vec::new(),
             default_model_id: None,
-            idle_unload_seconds: None,
-            model_idle_unload_seconds: HashMap::new(),
+            idle_unload: IdleUnloadConfig::default(),
             max_seqs: defaults::MAX_SEQS,
             max_num_batched_tokens: NonZeroUsize::new(defaults::MAX_NUM_BATCHED_TOKENS).unwrap(),
             max_prefill_chunk_tokens: NonZeroUsize::new(defaults::MAX_PREFILL_CHUNK_TOKENS)
@@ -429,13 +427,13 @@ impl MistralRsForServerBuilder {
 
     /// Set the default idle timeout in seconds. Zero disables automatic unloading.
     pub fn with_idle_unload_seconds_optional(mut self, seconds: Option<u64>) -> Self {
-        self.idle_unload_seconds = seconds;
+        self.idle_unload.default_seconds = seconds;
         self
     }
 
     /// Override the idle timeout for a configured model ID. Zero keeps the model loaded.
     pub fn with_model_idle_unload_seconds(mut self, model_id: String, seconds: u64) -> Self {
-        self.model_idle_unload_seconds.insert(model_id, seconds);
+        self.idle_unload.overrides.insert(model_id, seconds);
         self
     }
 
@@ -923,11 +921,9 @@ impl MistralRsForServerBuilder {
 
         let mistralrs = builder.build().await;
         if !self.interactive_mode {
-            start_idle_unloading(
-                &mistralrs,
-                self.idle_unload_seconds,
-                [(mistralrs.get_id(), None)],
-            );
+            let id = mistralrs.get_id();
+            let timeout = self.idle_unload.timeout(&id);
+            start_idle_unloading(&mistralrs, [(id, timeout)]);
         }
 
         Ok(mistralrs)
@@ -1354,32 +1350,41 @@ impl MistralRsForServerBuilder {
         }
 
         if !self.interactive_mode {
-            start_idle_unloading(
-                &mistralrs,
-                self.idle_unload_seconds,
-                loaded_model_ids.into_iter().zip(
-                    self.models
-                        .iter()
-                        .map(|model| self.model_idle_unload_seconds.get(&model.model_id).copied()),
-                ),
-            );
+            let timeouts = self
+                .models
+                .iter()
+                .map(|model| self.idle_unload.timeout(&model.model_id));
+            start_idle_unloading(&mistralrs, loaded_model_ids.into_iter().zip(timeouts));
         }
 
         Ok(mistralrs)
     }
 }
 
+#[derive(Default)]
+struct IdleUnloadConfig {
+    default_seconds: Option<u64>,
+    overrides: HashMap<String, u64>,
+}
+
+impl IdleUnloadConfig {
+    fn timeout(&self, model_id: &str) -> Option<Duration> {
+        self.overrides
+            .get(model_id)
+            .copied()
+            .or(self.default_seconds)
+            .filter(|&seconds| seconds > 0)
+            .map(Duration::from_secs)
+    }
+}
+
 fn start_idle_unloading(
     state: &SharedMistralRsState,
-    default_seconds: Option<u64>,
-    models: impl IntoIterator<Item = (String, Option<u64>)>,
+    models: impl IntoIterator<Item = (String, Option<Duration>)>,
 ) {
     let policies: Vec<_> = models
         .into_iter()
-        .filter_map(|(model, seconds)| {
-            let seconds = seconds.or(default_seconds)?;
-            (seconds > 0).then(|| (model, Duration::from_secs(seconds)))
-        })
+        .filter_map(|(model, timeout)| Some((model, timeout?)))
         .collect();
     if policies.is_empty() {
         return;
@@ -1591,5 +1596,40 @@ pub fn get_search_embedding_model(
         Some(search_embedding_model.unwrap_or_default())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_unload_resolves_overrides_before_disabling_zero_timeouts() {
+        let builder = MistralRsForServerBuilder::new()
+            .with_model_idle_unload_seconds("resident".into(), 0)
+            .with_model_idle_unload_seconds("quick".into(), 30);
+        assert_eq!(builder.idle_unload.timeout("other"), None);
+        assert_eq!(
+            builder.idle_unload.timeout("quick"),
+            Some(Duration::from_secs(30))
+        );
+
+        let builder = builder.with_idle_unload_seconds_optional(Some(300));
+        assert_eq!(builder.idle_unload.timeout("resident"), None);
+        assert_eq!(
+            builder.idle_unload.timeout("quick"),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            builder.idle_unload.timeout("other"),
+            Some(Duration::from_secs(300))
+        );
+
+        let builder = builder.with_idle_unload_seconds_optional(Some(0));
+        assert_eq!(builder.idle_unload.timeout("other"), None);
+        assert_eq!(
+            builder.idle_unload.timeout("quick"),
+            Some(Duration::from_secs(30))
+        );
     }
 }
