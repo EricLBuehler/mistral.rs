@@ -2438,48 +2438,50 @@ impl TextModel {
         let total_len = causal_mask.dim(1)?;
         let past_kv_len = total_len - seq_len;
 
-        let input_ids_1d = input_ids.squeeze(0)?;
         // Both image and video tokens get bidirectional attention within their
         // respective groups.
-        let is_image = input_ids_1d.eq(image_token_id as f64)?;
+        let is_image = input_ids.eq(image_token_id as f64)?;
         let is_vision = if let Some(vid_id) = video_token_id {
-            is_image.add(&input_ids_1d.eq(vid_id as f64)?)?
+            is_image.add(&input_ids.eq(vid_id as f64)?)?
         } else {
             is_image
         };
-        let is_vision_vec: Vec<u32> = is_vision.to_dtype(candle_core::DType::U32)?.to_vec1()?;
-        let mut group_ids = vec![-1i64; seq_len];
-        let mut current_group: i64 = -1;
-        for i in 0..seq_len {
-            if is_vision_vec[i] == 1 {
-                if i == 0 || is_vision_vec[i - 1] == 0 {
-                    current_group += 1;
-                }
-                group_ids[i] = current_group;
-            }
-        }
-
+        let layouts = is_vision.to_vec2::<u8>()?;
         let device = causal_mask.device();
-        let dtype = causal_mask.dtype();
-
-        let mut override_vals = vec![0f32; seq_len * total_len];
-        for qi in 0..seq_len {
-            if group_ids[qi] < 0 {
-                continue;
-            }
-            for ki in 0..seq_len {
-                let within_window = sliding_window.is_none_or(|window| qi.abs_diff(ki) < window);
-                if group_ids[ki] >= 0 && group_ids[qi] == group_ids[ki] && within_window {
-                    let col = ki + past_kv_len;
-                    override_vals[qi * total_len + col] = 1.0;
+        let zero = Tensor::zeros((seq_len, total_len), causal_mask.dtype(), device)?;
+        let mask_for = |layout: &[u8]| -> Result<Tensor> {
+            let mut overrides = vec![0u8; seq_len * total_len];
+            let mut start = 0;
+            for group in layout.chunk_by(|a, b| a == b) {
+                let end = start + group.len();
+                if group[0] != 0 {
+                    for qi in start..end {
+                        let row = qi * total_len + past_kv_len;
+                        let (left, right) = match sliding_window {
+                            Some(window) => (
+                                start.max((qi + 1).saturating_sub(window)),
+                                end.min(qi.saturating_add(window)),
+                            ),
+                            None => (start, end),
+                        };
+                        overrides[row + left..row + right].fill(1);
+                    }
                 }
+                start = end;
             }
-        }
+            Tensor::from_vec(overrides, (seq_len, total_len), device)?
+                .where_cond(&zero, causal_mask)
+        };
 
-        let override_mask = Tensor::from_vec(override_vals, (seq_len, total_len), device)?;
-        let zero = Tensor::zeros((seq_len, total_len), dtype, device)?;
-        let override_bool = override_mask.to_dtype(candle_core::DType::U8)?;
-        override_bool.where_cond(&zero, causal_mask)
+        // Keep the shared 2D mask when all requests have the same vision spans.
+        if layouts.windows(2).all(|pair| pair[0] == pair[1]) {
+            return mask_for(&layouts[0]);
+        }
+        let masks = layouts
+            .iter()
+            .map(|row| mask_for(row))
+            .collect::<Result<Vec<_>>>()?;
+        Tensor::stack(&masks, 0)?.unsqueeze(1)
     }
 
     /// Block-diffusion canvas pass over already-embedded (and self-conditioned) canvas
@@ -2903,5 +2905,81 @@ mod tests {
         assert_eq!(sliding[0][1], 0.);
         assert!(sliding[0][2].is_infinite() && sliding[0][2].is_sign_negative());
         assert_eq!(diffusion_full[0][2], 0.);
+    }
+
+    #[test]
+    fn gemma4_vision_mask_accepts_matching_batched_inputs() {
+        let causal = Tensor::from_vec(
+            vec![
+                0f32,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                0.,
+                0.,
+                f32::NEG_INFINITY,
+                0.,
+                0.,
+                0.,
+            ],
+            (3, 3),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let input_ids = Tensor::from_vec(vec![9u32, 9, 3, 9, 9, 3], (2, 3), &Device::Cpu).unwrap();
+
+        let mask = TextModel::apply_image_bidirectional_mask(&causal, &input_ids, 9, None, None)
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+
+        assert_eq!(mask[0][1], 0.);
+        assert!(mask[0][2].is_infinite() && mask[0][2].is_sign_negative());
+    }
+
+    #[test]
+    fn gemma4_vision_mask_matches_individual_requests() -> candle_core::Result<()> {
+        use crate::layers_masker::{CausalMaskConfig, CausalMasker};
+
+        let ids = Tensor::new(
+            &[[9u32, 9, 9, 3, 9], [3, 8, 8, 8, 3], [3, 3, 3, 3, 3]],
+            &Device::Cpu,
+        )?;
+        let past = [2usize; 3];
+        for window in [None, Some(2)] {
+            let causal = CausalMasker.make_causal_mask(
+                &ids,
+                &past.as_slice(),
+                DType::F32,
+                &CausalMaskConfig {
+                    sliding_window: window,
+                    force_custom: true,
+                },
+            )?;
+            let causal = causal.as_option_tensor().unwrap();
+            let apply = |input: &Tensor| {
+                TextModel::apply_image_bidirectional_mask(causal, input, 9, Some(8), window)
+            };
+            let mask = apply(&ids)?;
+            assert_eq!(mask.dims(), &[3, 1, 5, 7]);
+            for batch in 0..3 {
+                let single = apply(&ids.narrow(0, batch, 1)?)?;
+                assert_eq!(
+                    mask.get(batch)?.get(0)?.to_vec2::<f32>()?,
+                    single.to_vec2::<f32>()?
+                );
+            }
+            let images = mask.get(0)?.get(0)?.to_vec2::<f32>()?;
+            let video = mask.get(1)?.get(0)?.to_vec2::<f32>()?;
+            assert_eq!(images[0][3], 0.);
+            assert!(images[0][6].is_sign_negative());
+            assert!(video[0][3].is_sign_negative());
+            assert_eq!(video[1][4], 0.);
+            assert_eq!(images[0][4].is_sign_negative(), window.is_some());
+            assert_eq!(
+                mask.get(2)?.get(0)?.to_vec2::<f32>()?,
+                causal.to_vec2::<f32>()?
+            );
+        }
+        Ok(())
     }
 }
