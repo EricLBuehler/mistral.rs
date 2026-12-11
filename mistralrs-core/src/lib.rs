@@ -381,6 +381,20 @@ pub struct ModelLoaderConfig {
     pub encoder_cache_memory_bytes: Option<usize>,
 }
 
+impl ModelLoaderConfig {
+    fn bind_device_to_thread(&self) -> Result<(), MistralRsError> {
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(device) = &self.device {
+            device
+                .cuda_stream()
+                .context()
+                .bind_to_thread()
+                .map_err(|e| MistralRsError::Other(format!("Failed to bind CUDA context: {e}")))?;
+        }
+        Ok(())
+    }
+}
+
 /// State preserved when a model is unloaded.
 /// This contains all the information needed to reload the model on demand.
 #[derive(Clone)]
@@ -2730,6 +2744,8 @@ impl MistralRs {
             .loader_config
             .clone()
             .ok_or_else(|| MistralRsError::NoLoaderConfig(resolved_model_id.clone()))?;
+        // CUDA buffers can be freed on a worker that never ran inference.
+        loader_config.bind_device_to_thread()?;
         let default_model = if idle_timeout.is_none() {
             Some(
                 self.default_engine_id
@@ -2862,7 +2878,8 @@ impl MistralRs {
             .build()
             .map_err(|e| MistralRsError::ReloadFailed(format!("Failed to build loader: {e}")))?;
 
-        // Load the model
+        loader_config.bind_device_to_thread()?;
+
         let pipeline = loader
             .load_model_from_hf(
                 loader_config.hf_revision.clone(),
