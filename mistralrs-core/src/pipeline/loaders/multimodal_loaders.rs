@@ -4996,16 +4996,7 @@ impl<const LIGHT_ON_OCR: bool> DeviceMappedModelLoader for Mistral3Loader<LIGHT_
         let vision_elems = {
             let cfg = &cfg.vision_config;
 
-            let patch_embed = {
-                let conv_cfg = Conv2dConfig {
-                    stride: cfg.patch_size,
-                    ..Default::default()
-                };
-                cfg.num_channels * cfg.hidden_size / conv_cfg.groups
-                    * cfg.patch_size
-                    * cfg.patch_size
-                    * cfg.patch_size
-            };
+            let patch_embed = cfg.num_channels * cfg.hidden_size * cfg.patch_size.pow(2);
             let ln_pre = cfg.hidden_size;
             let vision_layer = {
                 let attn_norm = cfg.hidden_size;
@@ -5026,7 +5017,18 @@ impl<const LIGHT_ON_OCR: bool> DeviceMappedModelLoader for Mistral3Loader<LIGHT_
             patch_embed + ln_pre + vision_layer * cfg.num_hidden_layers
         };
 
-        let elems = text_elems + vision_elems;
+        let projector_elems = {
+            let vision = cfg.vision_config.hidden_size;
+            let text = cfg.text_config.hidden_size;
+            let patch_merger = vision * vision * cfg.spatial_merge_size.pow(2);
+            let bias = if cfg.multimodal_projector_bias {
+                2 * text
+            } else {
+                0
+            };
+            vision + patch_merger + vision * text + text * text + bias
+        };
+        let elems = text_elems + vision_elems + projector_elems;
 
         Ok(elems * dtype.size_in_bytes())
     }
