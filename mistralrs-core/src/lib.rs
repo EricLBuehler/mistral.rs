@@ -2791,7 +2791,24 @@ impl MistralRs {
             // Release the idle engine's weights before a request can reload them.
             engine_instance.terminate();
             engine_instance.join();
+            #[cfg(feature = "cuda")]
+            let devices = engine_instance
+                .reboot_state
+                .pipeline
+                .try_lock()
+                .map(|pipeline| pipeline.execution_devices())
+                .unwrap_or_default();
             drop(engine_instance);
+            #[cfg(feature = "cuda")]
+            for device in devices.iter().filter(|device| device.is_cuda()) {
+                // Async frees otherwise leave the idle model's memory reserved by the CUDA pool.
+                if let Err(err) = MemoryUsage
+                    .synchronize_cuda_context(device)
+                    .and_then(|_| MemoryUsage.trim_cuda_memory_pool(device, 0))
+                {
+                    warn!("Failed to release idle CUDA memory for {resolved_model_id}: {err}");
+                }
+            }
         }
         unloaded.insert(
             resolved_model_id.clone(),
