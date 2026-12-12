@@ -66,6 +66,7 @@ sidebar:
 | `MultimodalArchitecture.Qwen2_5VL` |
 | `MultimodalArchitecture.Gemma3` |
 | `MultimodalArchitecture.Mistral3` |
+| `MultimodalArchitecture.LightOnOcr` |
 | `MultimodalArchitecture.Llama4` |
 | `MultimodalArchitecture.Gemma3n` |
 | `MultimodalArchitecture.Qwen3VL` |
@@ -77,6 +78,7 @@ sidebar:
 | `MultimodalArchitecture.Gemma4` |
 | `MultimodalArchitecture.MuseGlimmer` |
 | `MultimodalArchitecture.DiffusionGemma` |
+| `MultimodalArchitecture.Inkling2` |
 
 
 ## `DiffusionArchitecture`
