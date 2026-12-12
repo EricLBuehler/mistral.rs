@@ -213,6 +213,8 @@ class InstallerTests(unittest.TestCase):
             "SHELL": "/bin/sh",
             "TERM": "dumb",
             "NO_COLOR": "1",
+            # Apple's Python writes import caches under HOME, which the dry-run tests expect to stay empty.
+            "PYTHONDONTWRITEBYTECODE": "1",
             "LC_ALL": "C",
             "INSTALL_TEST_ARCHIVE": str(self.archive),
             "INSTALL_TEST_LOG": str(self.log),
