@@ -142,6 +142,7 @@ pub enum MultimodalArchitecture {
     MuseGlimmer,
     DiffusionGemma,
     Inkling2,
+    LightOnOcr,
 }
 
 impl From<MultimodalArchitecture> for MultimodalLoaderType {
@@ -176,6 +177,7 @@ impl From<MultimodalArchitecture> for MultimodalLoaderType {
             MultimodalArchitecture::MuseGlimmer => MultimodalLoaderType::MuseGlimmer,
             MultimodalArchitecture::DiffusionGemma => MultimodalLoaderType::DiffusionGemma,
             MultimodalArchitecture::Inkling2 => MultimodalLoaderType::Inkling2,
+            MultimodalArchitecture::LightOnOcr => MultimodalLoaderType::LightOnOcr,
         }
     }
 }

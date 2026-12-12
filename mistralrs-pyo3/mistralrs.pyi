@@ -485,6 +485,7 @@ class MultimodalArchitecture(Enum):
     Qwen2_5VL = "qwen2_5vl"
     Gemma3 = "gemma3"
     Mistral3 = "mistral3"
+    LightOnOcr = "lightonocr"
     Llama4 = "llama4"
     Gemma3n = "Gemma3n"
     Qwen3VL = "Qwen3VL"

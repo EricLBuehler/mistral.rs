@@ -1,12 +1,16 @@
 use mistralrs_quant::QuantizedConfig;
 use serde::Deserialize;
 
-use crate::{layers::Activation, models::mistral};
+use crate::{
+    layers::Activation,
+    models::{mistral, qwen3},
+};
 
 use super::vision;
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct Mistral3Config {
+    #[serde(alias = "image_token_id")]
     pub image_token_index: usize,
     pub multimodal_projector_bias: bool,
     pub projector_hidden_act: Activation,
@@ -17,6 +21,11 @@ pub struct Mistral3Config {
     /// Top-level quantization config that should be applied to text_config
     #[serde(default)]
     pub quantization_config: Option<QuantizedConfig>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LightOnOcrTextConfig {
+    pub text_config: qwen3::Config,
 }
 
 impl Mistral3Config {

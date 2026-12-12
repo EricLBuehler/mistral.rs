@@ -60,6 +60,7 @@ mistralrs serve -m <model>   # OpenAI-compatible server
 | LFM3-Audio | <details><summary><code>LiquidAI/LFM3-Audio-2B</code></summary><code>mistralrs run -m LiquidAI/LFM3-Audio-2B</code></details> | `Lfm3AudioForConditionalGeneration` |
 | LFM3-Omni | <details><summary><code>LiquidAI/LFM3-Omni-2B</code></summary><code>mistralrs run -m LiquidAI/LFM3-Omni-2B</code></details> | `Lfm3OmniForConditionalGeneration` |
 | LFM3-VL | <details><summary><code>LiquidAI/LFM3-VL-2B</code></summary><code>mistralrs run -m LiquidAI/LFM3-VL-2B</code></details> | `Lfm3VlForConditionalGeneration` |
+| LightOnOCR 2 | <details><summary><code>lightonai/LightOnOCR-2-1B</code></summary><code>mistralrs run -m lightonai/LightOnOCR-2-1B</code></details> | `LightOnOCRForConditionalGeneration` |
 | Llama 3.2 Vision | <details><summary><code>meta-llama/Llama-3.2-11B-Vision-Instruct</code></summary><code>mistralrs run -m meta-llama/Llama-3.2-11B-Vision-Instruct</code></details> | `MllamaForConditionalGeneration` |
 | Llama 4 | <details><summary><code>meta-llama/Llama-4-Scout-17B-16E-Instruct</code></summary><code>mistralrs run -m meta-llama/Llama-4-Scout-17B-16E-Instruct</code></details> | `Llama4ForConditionalGeneration` |
 | LLaVA 1.5 | <details><summary><code>llava-hf/llava-1.5-7b-hf</code></summary><code>mistralrs run -m llava-hf/llava-1.5-7b-hf</code></details> | `LlavaForConditionalGeneration` |

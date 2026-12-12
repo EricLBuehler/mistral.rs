@@ -78,21 +78,15 @@ fn cat_padded_mistral3_images(tensors: &[Tensor]) -> Result<Tensor> {
     Tensor::cat(&padded, 0)
 }
 
+#[derive(Clone)]
 struct Mistral3ImageProcessor {
-    image_break_token: String,
-    image_end_token: String,
+    image_grid_tokens: Option<(String, String)>,
     image_token: String,
     patch_size: usize,
     spatial_merge_size: usize,
 }
 
-pub struct Mistral3Processor {
-    image_break_token: String,
-    image_end_token: String,
-    image_token: String,
-    patch_size: usize,
-    spatial_merge_size: usize,
-}
+pub struct Mistral3Processor(Mistral3ImageProcessor);
 
 fn mistral3_packed_layout(
     input_seqs: &[&mut Sequence],
@@ -186,26 +180,24 @@ fn mistral3_packed_layout(
 }
 
 impl Mistral3Processor {
-    pub fn new(processor_config: ProcessorConfig) -> Self {
-        Self {
-            image_break_token: processor_config.image_break_token.unwrap().clone(),
-            image_end_token: processor_config.image_end_token.unwrap().clone(),
-            image_token: processor_config.image_token.unwrap().clone(),
+    pub fn new(processor_config: ProcessorConfig, lightonocr: bool) -> Self {
+        Self(Mistral3ImageProcessor {
+            image_grid_tokens: (!lightonocr).then(|| {
+                (
+                    processor_config.image_break_token.unwrap(),
+                    processor_config.image_end_token.unwrap(),
+                )
+            }),
+            image_token: processor_config.image_token.unwrap(),
             patch_size: processor_config.patch_size.unwrap(),
             spatial_merge_size: processor_config.spatial_merge_size.unwrap(),
-        }
+        })
     }
 }
 
 impl Processor for Mistral3Processor {
     fn inputs_processor(&self) -> Arc<dyn InputsProcessor> {
-        Arc::new(Mistral3ImageProcessor {
-            image_break_token: self.image_break_token.clone(),
-            image_end_token: self.image_end_token.clone(),
-            image_token: self.image_token.clone(),
-            patch_size: self.patch_size,
-            spatial_merge_size: self.spatial_merge_size,
-        })
+        Arc::new(self.0.clone())
     }
 
     fn get_special_tokens(&self) -> &[&'static str] {
@@ -584,7 +576,7 @@ impl Mistral3ImageProcessor {
             .collect()
     }
 
-    fn image_replacement(&self, height: u32, width: u32) -> anyhow::Result<String> {
+    fn image_token_grid(&self, height: u32, width: u32) -> anyhow::Result<(usize, usize)> {
         let token_stride = self
             .patch_size
             .checked_mul(self.spatial_merge_size)
@@ -595,11 +587,20 @@ impl Mistral3ImageProcessor {
         if num_height_tokens == 0 || num_width_tokens == 0 {
             anyhow::bail!("Mistral 3 resized image is too small for its patch geometry");
         }
+        Ok((num_height_tokens, num_width_tokens))
+    }
 
+    fn image_replacement(&self, height: u32, width: u32) -> anyhow::Result<String> {
+        let (num_height_tokens, num_width_tokens) = self.image_token_grid(height, width)?;
+        let Some((image_break_token, image_end_token)) = &self.image_grid_tokens else {
+            return Ok(self
+                .image_token
+                .repeat(num_height_tokens * num_width_tokens));
+        };
         let mut replace_tokens = vec![
             [
                 vec![self.image_token.clone(); num_width_tokens],
-                vec![self.image_break_token.clone()],
+                vec![image_break_token.clone()],
             ]
             .concat();
             num_height_tokens
@@ -607,8 +608,36 @@ impl Mistral3ImageProcessor {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-        *replace_tokens.last_mut().unwrap() = self.image_end_token.clone();
+        *replace_tokens.last_mut().unwrap() = image_end_token.clone();
         Ok(replace_tokens.join(""))
+    }
+
+    fn contiguous_image_ranges(
+        &self,
+        tokens: &[u32],
+        image_token_id: u32,
+        image_sizes: &[(u32, u32)],
+    ) -> anyhow::Result<Vec<(usize, usize)>> {
+        let mut positions = tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(position, &token)| (token == image_token_id).then_some(position));
+        let mut ranges = Vec::with_capacity(image_sizes.len());
+        for &(height, width) in image_sizes {
+            let (rows, cols) = self.image_token_grid(height, width)?;
+            let count = rows * cols;
+            let start = positions
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Missing LightOnOCR image tokens"))?;
+            if count > 1 && positions.nth(count - 2) != Some(start + count - 1) {
+                anyhow::bail!("LightOnOCR image tokens must be contiguous");
+            }
+            ranges.push((start, count));
+        }
+        if positions.next().is_some() {
+            anyhow::bail!("Unexpected LightOnOCR image tokens");
+        }
+        Ok(ranges)
     }
 
     fn expand_prompt(&self, prompt: &str, image_sizes: &[(u32, u32)]) -> anyhow::Result<String> {
@@ -655,12 +684,14 @@ impl Mistral3ImageProcessor {
         let image_token_id = tokenizer
             .token_to_id(&self.image_token)
             .ok_or_else(|| anyhow::Error::msg("Mistral 3 tokenizer is missing the image token"))?;
-        let image_end_token_id = tokenizer
-            .token_to_id(&self.image_end_token)
-            .ok_or_else(|| {
+        let ranges = if let Some((_, image_end_token)) = &self.image_grid_tokens {
+            let image_end_token_id = tokenizer.token_to_id(image_end_token).ok_or_else(|| {
                 anyhow::Error::msg("Mistral 3 tokenizer is missing the image end token")
             })?;
-        let ranges = find_mistral3_image_ranges(&ids, image_token_id, image_end_token_id);
+            find_mistral3_image_ranges(&ids, image_token_id, image_end_token_id)
+        } else {
+            self.contiguous_image_ranges(&ids, image_token_id, image_sizes)?
+        };
         if ranges.len() != hashes.len() {
             anyhow::bail!(
                 "Mistral 3 has {} expanded image ranges but {} image inputs",
@@ -802,8 +833,7 @@ mod tests {
 
     fn processor() -> Mistral3ImageProcessor {
         Mistral3ImageProcessor {
-            image_break_token: "B".to_string(),
-            image_end_token: "E".to_string(),
+            image_grid_tokens: Some(("B".to_string(), "E".to_string())),
             image_token: "I".to_string(),
             patch_size: 2,
             spatial_merge_size: 1,
@@ -827,6 +857,25 @@ mod tests {
                 .unwrap(),
             "aIIE b IBIE c"
         );
+    }
+
+    #[test]
+    fn lightonocr_expands_adjacent_images_without_grid_tokens() {
+        let processor = Mistral3ImageProcessor {
+            image_grid_tokens: None,
+            ..processor()
+        };
+        let sizes = [(2, 4), (4, 2)];
+        assert_eq!(processor.expand_prompt("aIIb", &sizes).unwrap(), "aIIIIb");
+        assert_eq!(
+            processor
+                .contiguous_image_ranges(&[9, 1, 1, 1, 1, 7], 1, &sizes)
+                .unwrap(),
+            [(1, 2), (3, 2)]
+        );
+        assert!(processor
+            .contiguous_image_ranges(&[9, 1, 7, 1, 1, 1], 1, &sizes)
+            .is_err());
     }
 
     #[test]

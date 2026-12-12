@@ -44,6 +44,45 @@ fn qwen_activation_config(architecture: &str) -> serde_json::Value {
 }
 
 #[test]
+fn lightonocr_device_map_matches_checkpoint_weights() -> Result<()> {
+    // Element counts from the LightOnOCR-2-1B safetensors header, excluding the tied output head.
+    const NON_MAPPED: usize = 565_181_440;
+    const DECODER: usize = 440_466_432;
+    let config = serde_json::json!({
+        "image_token_id": 151655,
+        "multimodal_projector_bias": false,
+        "projector_hidden_act": "gelu",
+        "spatial_merge_size": 2,
+        "vision_feature_layer": -1,
+        "vision_config": {"image_size": 1540, "patch_size": 14, "head_dim": 64},
+        "text_config": {
+            "head_dim": 128,
+            "vocab_size": 151936,
+            "hidden_size": 1024,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "hidden_act": "silu",
+            "max_position_embeddings": 16384,
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": true
+        }
+    })
+    .to_string();
+    let loader = Mistral3Loader::<true>;
+    let dtype = DType::BF16;
+    let fixed = loader.non_mapped_size_in_bytes(&config, dtype, 1, None, None)?;
+    let layers = loader.layer_sizes_in_bytes(&config, dtype, 1, None)?;
+    assert_eq!(fixed, NON_MAPPED * dtype.size_in_bytes());
+    assert_eq!(
+        layers.iter().sum::<usize>(),
+        DECODER * dtype.size_in_bytes()
+    );
+    Ok(())
+}
+
+#[test]
 fn qwen4_exp_topology_uses_the_checkpoint_namespace() -> Result<()> {
     use super::super::ResourceSource;
     use mistralrs_quant::{estimate_isq_weight_bytes, ShardedSafeTensors};
@@ -425,6 +464,7 @@ fn auto_loader_reports_encoder_cache_capability() {
         ("Qwen2_5_VLForConditionalGeneration", true),
         ("Gemma3ForConditionalGeneration", false),
         ("Mistral3ForConditionalGeneration", true),
+        ("LightOnOCRForConditionalGeneration", true),
         ("Llama4ForConditionalGeneration", true),
         ("Gemma3nForConditionalGeneration", true),
         ("Qwen3VLForConditionalGeneration", true),
@@ -620,11 +660,21 @@ fn promoted_isq_cases() -> Vec<PromotedIsqCase> {
         PromotedIsqCase {
             name: "mistral3",
             architecture: "Mistral3ForConditionalGeneration",
-            loader: Box::new(Mistral3Loader),
+            loader: Box::new(Mistral3Loader::<false>),
             accepted: vec![
                 "language_model.model.embed_tokens.weight",
                 "language_model.lm_head.weight",
                 "language_model.lm_head.bias",
+            ],
+        },
+        PromotedIsqCase {
+            name: "lightonocr",
+            architecture: "LightOnOCRForConditionalGeneration",
+            loader: Box::new(Mistral3Loader::<true>),
+            accepted: vec![
+                "model.language_model.embed_tokens.weight",
+                "lm_head.weight",
+                "lm_head.bias",
             ],
         },
         PromotedIsqCase {
@@ -1087,7 +1137,7 @@ fn direct_gguf_adjacent_rope_overrides_multimodal_defaults() {
 
     for loader in [
         &Idefics3Loader as &dyn MultimodalModelLoader,
-        &Mistral3Loader as &dyn MultimodalModelLoader,
+        &Mistral3Loader::<false> as &dyn MultimodalModelLoader,
     ] {
         assert!(loader.is_gptx(""));
         assert!(!loader.is_gptx_for("{}", &metadata).unwrap());
