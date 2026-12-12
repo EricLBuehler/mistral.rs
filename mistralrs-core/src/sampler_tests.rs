@@ -1,4 +1,6 @@
-use super::{argmax_f32, partial_sort_top_k, ModelGenerationDefaults, SamplingParams};
+use super::{
+    argmax_f32, partial_sort_top_k, DrySamplingParamsInner, ModelGenerationDefaults, SamplingParams,
+};
 use std::collections::HashMap;
 
 #[test]
@@ -772,4 +774,55 @@ fn cuda_top1_row_uses_zero_logprob_and_validates_shape() {
     assert_eq!(sampled.logprob, 0.0);
     assert!(sampler.sample_cuda_top1_row(&[4.5]).is_err());
     assert!(sampler.sample_cuda_top1_row(&[f32::NAN, f32::NAN]).is_err());
+}
+
+fn dry_test_sampler() -> super::Sampler {
+    let mut sampler = super::Sampler::new(
+        Some(1.0),
+        0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        1.0,
+        0.0,
+        HashMap::new(),
+        vec![],
+    )
+    .unwrap();
+    sampler.dry_params = Some(DrySamplingParamsInner {
+        sequence_breakers: [10, 11].into_iter().collect(),
+        multiplier: 0.8,
+        base: 1.75,
+        allowed_length: 2,
+    });
+    sampler
+}
+
+#[test]
+fn dry_penalizes_continuation_of_repeated_span() {
+    let sampler = dry_test_sampler();
+    let mut logits = vec![0.0f32; 12];
+    sampler
+        .apply_dry_penalty(&mut logits, &[1, 2, 3, 7, 9, 1, 2, 3])
+        .unwrap();
+    // match "1 2 3" of length 3 -> 0.8 * 1.75^(3 - 2)
+    assert!((logits[7] + 1.4).abs() < 1e-6);
+    assert!(logits.iter().enumerate().all(|(i, l)| i == 7 || *l == 0.0));
+}
+
+#[test]
+fn dry_skips_when_last_token_is_sequence_breaker() {
+    let sampler = dry_test_sampler();
+    // "\nUser: Hi ... \nUser:" with "\n" = 10 and ":" = 11
+    for context in [
+        vec![10, 5, 11, 7, 3, 4, 10, 5, 11],
+        vec![1, 2, 3, 10, 7, 9, 1, 2, 3, 10],
+    ] {
+        let mut logits = vec![0.0f32; 12];
+        sampler.apply_dry_penalty(&mut logits, &context).unwrap();
+        assert_eq!(logits, vec![0.0f32; 12], "context {context:?}");
+    }
 }
