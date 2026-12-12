@@ -2044,6 +2044,9 @@ impl Sampler {
             }
 
             let last_token = *context.last().unwrap();
+            if params.sequence_breakers.contains(&last_token) {
+                return Ok(());
+            }
 
             // Use parallel iteration only for large contexts
             let match_indices: Vec<usize> = if context.len() > Self::DRY_PENALTY_PAR_THRESHOLD {
