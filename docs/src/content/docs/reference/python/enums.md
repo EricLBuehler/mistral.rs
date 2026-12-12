@@ -77,6 +77,7 @@ sidebar:
 | `MultimodalArchitecture.Gemma4` |
 | `MultimodalArchitecture.MuseGlimmer` |
 | `MultimodalArchitecture.DiffusionGemma` |
+| `MultimodalArchitecture.Inkling2` |
 
 
 ## `DiffusionArchitecture`
