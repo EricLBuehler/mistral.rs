@@ -132,6 +132,12 @@ curl http://localhost:1234/v1/models/unload \
 
 All three take `{"model_id": "..."}`. You don't have to reload by hand: a request sent to an unloaded model reloads it first, so that request waits for the load to finish. Request and response schemas are in the [generated HTTP API reference](/reference/http-api-generated/).
 
+### Unload idle models automatically
+
+Set `mistralrs serve --idle-unload-seconds 300 -m <model>` to release a model after five minutes of inactivity. In a TOML configuration, set `idle_unload_seconds` under `[server]` for the default and under any `[[models]]` entry to override it. A model-specific value of zero keeps that model loaded.
+
+The timer runs only while the engine has no queued or active requests, including streaming requests and agentic tool rounds. An automatically unloaded model keeps its API ID, default routing, sessions, and files. Its next request reloads the model with a fresh prefix cache and adapter registry.
+
 ## Multi-model from code (Rust)
 
 Load several models in one process with `MultiModelBuilder`, then route each request with the `_with_model` methods shown above:

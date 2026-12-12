@@ -86,6 +86,7 @@ To tune `max_num_batched_tokens`, `max_prefill_chunk_tokens`, and `max_decode_st
 | `host` | `--host` | `0.0.0.0` | Bind address. |
 | `port` | `-p`, `--port` | 1234 | TCP port. |
 | `no_ui` | `--no-ui` | false | Disable the built-in web UI (mounted at `/ui` by default). |
+| `idle_unload_seconds` | `--idle-unload-seconds` | not set | Unload a model after this many idle seconds. Use zero to disable. |
 | `mcp_port` | `--mcp-port` | not set | Also expose the loaded model as an MCP server on this port (JSON-RPC 2.0 at `POST /mcp`). See [serve over MCP](/guides/agents/expose-as-mcp/). |
 | `max_tool_rounds` | `--max-tool-rounds` | not set | Default cap on agentic tool loop rounds. Per-request values from the HTTP API override it; the safety cap is 256 when unset. |
 | `tool_dispatch_url` | `--tool-dispatch-url` | not set | URL to POST tool calls to for server-side execution. Only configurable server-side, never per-request. |
@@ -148,6 +149,7 @@ Each entry defines one loaded model.
 | `dtype` | enum | no | `auto`, `f16`, `bf16`, `f32`. |
 | `hf_overrides` | JSON object | no | Recursively merged Hugging Face config overrides. |
 | `max_model_len` | integer | no | Most tokens (prompt plus output) one request may use. Defaults to the smaller of the model's context and what the KV cache holds. |
+| `idle_unload_seconds` | integer | no | For `serve`, override the server's idle timeout for this model. Use zero to keep it loaded. |
 | `chat_template` | path | no | Chat template override for this model. |
 | `jinja_explicit` | path | no | Jinja override for this model. |
 | `matformer_config_path` | path | no | MatFormer slice config (CSV/JSON). |
