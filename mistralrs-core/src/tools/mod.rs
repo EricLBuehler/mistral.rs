@@ -593,4 +593,19 @@ mod tests {
         );
         assert_eq!(matcher.get_call(&both).unwrap().len(), 2);
     }
+
+    #[test]
+    fn json_encoded_string_arguments_are_parsed() {
+        let tools = vec![test_tool("get_weather")];
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, Some(&tools)).unwrap();
+        let bare = r#"{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}"#;
+        let qwen = r#"<tool_call>{"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}</tool_call>"#;
+        let calls = [bare, qwen].map(|text| matcher.get_call(text).unwrap());
+        assert_eq!(calls.each_ref().map(Vec::len), [1, 1]);
+        for call in calls.iter().flatten() {
+            let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+            assert_eq!(args, json!({"city": "Paris"}));
+        }
+        assert!(matcher.prefix_could_be_tool(bare).unwrap().1);
+    }
 }
