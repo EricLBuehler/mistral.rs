@@ -90,20 +90,26 @@ where
     d.deserialize_any(ArgVisitor)
 }
 
+const QUOTED_ARGS_OPEN: &str = r#""arguments":"{"#;
+const OBJECT_ARGS_OPEN: &str = r#""arguments":{"#;
+
 /// Fixup potentially broken JSON
 /// 1) allow/handle arguments as maps in quotations
 fn fix_broken_json(raw: &str) -> anyhow::Result<String> {
-    // Only apply the fix if the first pattern matches - otherwise we might corrupt valid JSON
-    // where arguments is a properly escaped string containing `}`
-    if raw.contains(r#""arguments":"{"#) {
-        // 1) Delete the opening quote that shouldn't be there
-        let tmp = raw.replacen(r#""arguments":"{"#, r#""arguments":{"#, 1);
-        // 2) Delete the closing quote that matches it
-        let fixed = tmp.replacen(r#"}"}"#, r#"}}"#, 1);
-        Ok(fixed)
-    } else {
-        Ok(raw.to_string())
+    let Some(pos) = raw.find(QUOTED_ARGS_OPEN) else {
+        return Ok(raw.to_string());
+    };
+    // A backslash next means a properly escaped JSON string, which `flexible_args` already accepts
+    if raw[pos + QUOTED_ARGS_OPEN.len()..]
+        .trim_start()
+        .starts_with('\\')
+    {
+        return Ok(raw.to_string());
     }
+    // 1) Delete the opening quote that shouldn't be there
+    let tmp = raw.replacen(QUOTED_ARGS_OPEN, OBJECT_ARGS_OPEN, 1);
+    // 2) Delete the closing quote that matches it
+    Ok(tmp.replacen(r#"}"}"#, r#"}}"#, 1))
 }
 
 impl ToolCallingMatcher {
@@ -592,5 +598,31 @@ mod tests {
             "{first}\n<tool_call>\n<function=get_time>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>"
         );
         assert_eq!(matcher.get_call(&both).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn json_encoded_string_arguments_are_parsed() {
+        let tools = vec![test_tool("get_weather")];
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, Some(&tools)).unwrap();
+        let bare = r#"{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}"#;
+        let qwen = r#"<tool_call>{"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}</tool_call>"#;
+        let calls = [bare, qwen].map(|text| matcher.get_call(text).unwrap());
+        assert_eq!(calls.each_ref().map(Vec::len), [1, 1]);
+        for call in calls.iter().flatten() {
+            let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+            assert_eq!(args, json!({"city": "Paris"}));
+        }
+        assert!(matcher.prefix_could_be_tool(bare).unwrap().1);
+    }
+
+    #[test]
+    fn unquoted_object_arguments_are_still_repaired() {
+        let tools = vec![test_tool("get_weather")];
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, Some(&tools)).unwrap();
+        let calls = matcher
+            .get_call(r#"{"name":"get_weather","arguments":"{"city":"Paris"}"}"#)
+            .unwrap();
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, json!({"city": "Paris"}));
     }
 }
