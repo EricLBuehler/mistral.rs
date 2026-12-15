@@ -741,11 +741,12 @@ fn interactive_sample_parameters(mistralrs: &Arc<MistralRs>) -> SamplingParams {
 /// Handles sampling commands (\temperature, \topk, \topp) and updates the sampling_params accordingly.
 /// Returns true if the prompt was a handled sampling command, otherwise false.
 fn handle_sampling_command(prompt: &str, sampling_params: &mut SamplingParams) -> bool {
-    let trimmed = prompt.trim();
-    if trimmed.starts_with(TEMPERATURE_CMD) {
-        let parts: Vec<&str> = trimmed.splitn(2, ' ').collect();
-        if let [_, value] = parts.as_slice() {
-            match value.trim().parse::<f64>() {
+    let mut parts = prompt.trim().splitn(2, char::is_whitespace);
+    let command = parts.next().unwrap_or_default();
+    let argument = parts.next().map(str::trim);
+    if command == TEMPERATURE_CMD {
+        if let Some(value) = argument {
+            match value.parse::<f64>() {
                 Ok(v) if (0.0..=2.0).contains(&v) => {
                     sampling_params.temperature = Some(v);
                     info!("Set temperature to {v}");
@@ -760,10 +761,9 @@ fn handle_sampling_command(prompt: &str, sampling_params: &mut SamplingParams) -
         }
         return true;
     }
-    if trimmed.starts_with(TOPK_CMD) {
-        let parts: Vec<&str> = trimmed.splitn(2, ' ').collect();
-        if let [_, value] = parts.as_slice() {
-            match value.trim().parse::<usize>() {
+    if command == TOPK_CMD {
+        if let Some(value) = argument {
+            match value.parse::<usize>() {
                 Ok(v) if v > 0 => {
                     sampling_params.top_k = Some(v);
                     info!("Set top-k to {v}");
@@ -778,10 +778,9 @@ fn handle_sampling_command(prompt: &str, sampling_params: &mut SamplingParams) -
         }
         return true;
     }
-    if trimmed.starts_with(TOPP_CMD) {
-        let parts: Vec<&str> = trimmed.splitn(2, ' ').collect();
-        if let [_, value] = parts.as_slice() {
-            match value.trim().parse::<f64>() {
+    if command == TOPP_CMD {
+        if let Some(value) = argument {
+            match value.parse::<f64>() {
                 Ok(v) if v > 0.0 && v <= 1.0 => {
                     sampling_params.top_p = Some(v);
                     info!("Set top-p to {v}");
@@ -2121,6 +2120,26 @@ async fn speech_interactive_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_commands_require_a_complete_command_name() {
+        let mut params = interactive_fallback_sample_parameters();
+        for prompt in ["/temperature-map 1", "/topk.txt 7", "/topprefix 0.2"] {
+            assert!(!handle_sampling_command(prompt, &mut params));
+        }
+        assert_eq!(params.top_k, Some(INTERACTIVE_FALLBACK_TOP_K));
+    }
+
+    #[test]
+    fn sampling_commands_accept_whitespace_separators() {
+        let mut params = interactive_fallback_sample_parameters();
+        assert!(handle_sampling_command("/topk\t7", &mut params));
+        assert_eq!(params.top_k, Some(7));
+        assert!(handle_sampling_command("/topp  0.25", &mut params));
+        assert_eq!(params.top_p, Some(0.25));
+        assert!(handle_sampling_command("/temperature", &mut params));
+        assert_eq!(params.temperature, Some(INTERACTIVE_FALLBACK_TEMPERATURE));
+    }
 
     #[test]
     fn interactive_fallback_uses_broad_sampling_defaults() {
