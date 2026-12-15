@@ -1652,6 +1652,20 @@ class SpeculativeEvidenceTests(unittest.TestCase):
 
 
 class MetricSelectorTests(unittest.TestCase):
+    def test_timestamped_samples_keep_the_value_and_series_name(self) -> None:
+        snapshot = soak.parse_prometheus(
+            'mistralrs_tokens_total{model="small model"} 2.5e2 1700000000000\n'
+            'http_requests_in_flight 3 1700000000001\n'
+            'mistralrs_latency NaN 1700000000002\n'
+            'mistralrs_active{model="large model"} 4\n'
+        )
+
+        self.assertEqual(snapshot, {
+            'mistralrs_tokens_total{model="small model"}': 250.0,
+            "http_requests_in_flight": 3.0,
+            'mistralrs_active{model="large model"}': 4.0,
+        })
+
     def test_metric_total_filters_labels_independent_of_series_order(self) -> None:
         snapshot = {
             'mistralrs_windowed_kv_slots_used{pool="live",component="dflash"}': 2.0,
