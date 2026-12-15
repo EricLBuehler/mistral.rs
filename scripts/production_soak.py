@@ -1328,10 +1328,10 @@ def parse_prometheus(text: str) -> dict[str, float]:
         value = line.strip()
         if not value or value.startswith("#"):
             continue
-        parts = value.rsplit(maxsplit=1)
-        if len(parts) != 2:
+        sample = re.fullmatch(r'([^\s{]+(?:\{.*\})?)\s+(\S+)(?:\s+[+-]?\d+)?', value)
+        if sample is None:
             continue
-        name, raw_number = parts
+        name, raw_number = sample.groups()
         try:
             number = float(raw_number)
         except ValueError:
