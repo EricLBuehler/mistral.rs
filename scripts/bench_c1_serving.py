@@ -138,6 +138,10 @@ def request(
         )
     ttft = first - start
     decode = last - first
+    if completed < 2 or decode <= 0:
+        raise RuntimeError(
+            f"Cannot measure a decode interval: {completed} tokens in {chunks} text chunks"
+        )
     return {
         "prompt_tokens": prompt_tokens,
         "output_tokens": completed,
