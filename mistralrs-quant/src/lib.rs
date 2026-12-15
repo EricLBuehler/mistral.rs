@@ -15,6 +15,7 @@ mod metal_fp8;
 pub mod metal_kernels;
 
 mod afq;
+mod amafloat;
 mod bitsandbytes;
 mod blockwise_fp8;
 mod cpu_rms_norm;
@@ -208,6 +209,7 @@ pub use afq::ops::{
     metal_arg_sort_u32_1d, metal_moe_weighted_reduce_flat,
 };
 pub use afq::{AfqBits, AfqGroupSize, AfqInner, AfqLayer};
+pub use amafloat::AmaFloatLayer;
 pub use bitsandbytes::{BnbLinear, BnbQuantParams, BnbQuantType};
 pub use blockwise_fp8::{
     blockwise_fp8_moe, fp8_blockwise_dequantize, fp8_blockwise_quantize,

@@ -28,6 +28,7 @@ pub enum IsqType {
     AFQ2,
     F8Q8,
     MXFP4,
+    AmaFloat,
 }
 
 /// Target bit width for automatic ISQ quantization.
@@ -131,6 +132,7 @@ impl std::fmt::Display for IsqType {
             Self::AFQ2 => write!(f, "afq2"),
             Self::F8Q8 => write!(f, "f8q8"),
             Self::MXFP4 => write!(f, "mxfp4"),
+            Self::AmaFloat => write!(f, "amaf"),
         }
     }
 }
@@ -225,6 +227,7 @@ impl IsqType {
                 mxfp4::MXFP4_BLOCK_SIZE * mxfp4::N_BITS / u8::BITS as usize
                     + DType::U8.size_in_bytes(),
             ),
+            Self::AmaFloat => 1,
         }
     }
 
@@ -290,8 +293,9 @@ impl IsqType {
             | IsqType::AFQ4
             | IsqType::AFQ6
             | IsqType::AFQ8
-            | IsqType::MXFP4 => {
-                // Use 1 because our HQQ quantizes on the GPU
+            | IsqType::MXFP4
+            | IsqType::AmaFloat => {
+                // Use 1 because our HQQ quantizes on the GPU (and AmaFloat parallelizes internally with rayon)
                 Some(1.try_into().unwrap())
             }
             IsqType::F8E4M3 | IsqType::F8Q8 => None,

@@ -781,6 +781,38 @@ impl QuantMethod for PerTensorFP8Linear {
                     .transpose()?;
                 crate::MXFP4Layer::quantize(&w, b, &device)
             }
+            Some(IsqType::AmaFloat) => {
+                if imatrix_weight.is_some() {
+                    candle_core::bail!("AmaFloat does not support imatrix.");
+                }
+                if !crate::AmaFloatLayer::can_quantize(&weight, &device)? {
+                    let shape = weight.dims().to_vec();
+                    crate::utils::isq::warn_skip_quantization(
+                        Some(&guard),
+                        guard.module_key(),
+                        Some("AmaFloat"),
+                        &shape,
+                        "requires a CUDA or CPU device, BF16 2D weight with K % 256 == 0, N % 4 == 0 (CUDA: K * 4 <= max shared memory)",
+                    );
+                    let w = weight.to_device(&device)?;
+                    let b = self
+                        .bias
+                        .as_ref()
+                        .map(|b| b.to_device(&device))
+                        .transpose()?;
+                    return Ok(Arc::new(UnquantLinear::new(
+                        QuantMethodConfig::Unquantized(Linear::new(w, b)),
+                    )?));
+                }
+
+                let _acquired_quantize_guard = guard.acquire(&device);
+                n_quantized.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(Arc::new(crate::AmaFloatLayer::quantize(
+                    &weight,
+                    self.bias.as_ref(),
+                    &device,
+                )?))
+            }
             None => {
                 let _acquired_quantize_guard = guard.acquire(&device);
 

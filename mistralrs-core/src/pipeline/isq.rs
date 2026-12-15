@@ -364,13 +364,19 @@ pub fn parse_isq_value(s: &str, device: Option<&Device>) -> Result<IsqType, Stri
         "afq2" => IsqType::AFQ2,
         "f8q8" => IsqType::F8Q8,
         "mxfp4" => IsqType::MXFP4,
+        "amaf" | "amafloat" => IsqType::AmaFloat,
         // "hqq3" => IsqType::HQQ3,
         // "hqq2" => IsqType::HQQ2,
         // "hqq1" => IsqType::HQQ1,
-        _ => return Err(format!("ISQ type {s} unknown, choose one of `2`, `3`, `4`, `5`, `6`, `8`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q2K`, `Q3K`, `Q4K`, `Q5K`, `Q6K`, `Q8K`, `HQQ8`, `HQQ4`, `FP8`, `AFQ8`, `AFQ6`, `AFQ4`, `AFQ3`, `AFQ2`, `F8Q8`, `MXFP4`.")),
+        _ => return Err(format!("ISQ type {s} unknown, choose one of `2`, `3`, `4`, `5`, `6`, `8`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q2K`, `Q3K`, `Q4K`, `Q5K`, `Q6K`, `Q8K`, `HQQ8`, `HQQ4`, `FP8`, `AFQ8`, `AFQ6`, `AFQ4`, `AFQ3`, `AFQ2`, `F8Q8`, `MXFP4`, `AMAF`.")),
     };
     if tp == IsqType::F8Q8 && device.is_some_and(|device| !device.is_cpu()) {
         return Err("F8Q8 is CPU-only; choose `fp8` or another accelerator ISQ type.".to_string());
+    }
+    if tp == IsqType::AmaFloat
+        && device.is_some_and(|device| !(device.is_cuda() || device.is_cpu()))
+    {
+        return Err("AmaFloat (`amaf`) supports CUDA and CPU devices only.".to_string());
     }
     #[cfg(feature = "cuda")]
     {
@@ -395,11 +401,12 @@ pub fn parse_isq_value(s: &str, device: Option<&Device>) -> Result<IsqType, Stri
                 | IsqType::AFQ6
                 | IsqType::AFQ8
                 | IsqType::F8Q8
-                | IsqType::MXFP4 // | IsqType::HQQ3
-                                 // | IsqType::HQQ2
-                                 // | IsqType::HQQ1
+                | IsqType::MXFP4
+                | IsqType::AmaFloat // | IsqType::HQQ3
+                                    // | IsqType::HQQ2
+                                    // | IsqType::HQQ1
         ) {
-            return Err("ISQ type on CUDA must be one of `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2K`, `Q3K`, `Q4K`, `Q5K`, `Q6K`, `HQQ8`, `HQQ4`, `FP8`, `AFQ8`, `AFQ6`, `AFQ4`, `AFQ3`, `AFQ2`, `F8Q8`, `MXFP4`".to_string());
+            return Err("ISQ type on CUDA must be one of `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2K`, `Q3K`, `Q4K`, `Q5K`, `Q6K`, `HQQ8`, `HQQ4`, `FP8`, `AFQ8`, `AFQ6`, `AFQ4`, `AFQ3`, `AFQ2`, `F8Q8`, `MXFP4`, `AMAF`".to_string());
         }
     }
     Ok(tp)

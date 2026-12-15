@@ -87,6 +87,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "amafloat-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cdc77e9e573733e7c0ee1f6d9e6ab5f34d09f4397d6561a62187f478769fe83"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "crc32fast",
+ "memmap2",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4224,6 +4239,7 @@ dependencies = [
 name = "mistralrs-quant"
 version = "0.10.0"
 dependencies = [
+ "amafloat-core",
  "bytemuck",
  "byteorder",
  "candle-core",

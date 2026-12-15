@@ -54,6 +54,7 @@ pub enum IsqKernelKind {
     Hqq,
     F8,
     Mxfp4,
+    AmaFloat,
     Other,
 }
 
@@ -570,6 +571,7 @@ pub fn estimate_output_bytes(shape: &[usize], source_dtype: DType, ty: IsqType) 
         IsqType::F8Q8 => elem_count(shape).div_ceil(32).saturating_mul(33),
         IsqType::F8E4M3 => elem_count(shape)
             .saturating_add(FP8_PERSISTENT_SCALE_COUNT.saturating_mul(DType::F32.size_in_bytes())),
+        IsqType::AmaFloat => source_bytes.saturating_mul(7) / 10,
         _ => source_bytes
             .checked_div(ty.pack_factor(source_dtype).max(1))
             .unwrap_or(source_bytes)
@@ -606,6 +608,7 @@ fn kernel_for(request: &IsqRequest, rank: usize) -> IsqKernelKind {
         Some(IsqType::HQQ4 | IsqType::HQQ8) => IsqKernelKind::Hqq,
         Some(IsqType::F8E4M3 | IsqType::F8Q8) => IsqKernelKind::F8,
         Some(IsqType::MXFP4) => IsqKernelKind::Mxfp4,
+        Some(IsqType::AmaFloat) => IsqKernelKind::AmaFloat,
         Some(_) => IsqKernelKind::Other,
     }
 }
