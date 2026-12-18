@@ -553,6 +553,14 @@ struct ShortConv {
     l_cache: usize,
 }
 
+struct ConvBatchContext<'a> {
+    batch_kind: RecurrentBatchKind,
+    use_existing_state: bool,
+    packed: bool,
+    /// Real query length per sequence; non-packed rows are right-padded to a shared seq_len.
+    query_lens: &'a [usize],
+}
+
 #[derive(Clone, Copy)]
 struct PackedShortConvShape {
     physical_batch: usize,
@@ -683,35 +691,53 @@ impl ShortConv {
         })
     }
 
-    fn prefill_state(&self, bx: &Tensor) -> Result<Tensor> {
-        let (batch, hidden, seq_len) = bx.dims3()?;
-        if seq_len >= self.l_cache {
-            bx.narrow(2, seq_len - self.l_cache, self.l_cache)
-        } else {
-            let pad = Tensor::zeros(
-                (batch, hidden, self.l_cache - seq_len),
-                bx.dtype(),
-                bx.device(),
-            )?;
-            Tensor::cat(&[pad, bx.clone()], 2)
+    fn prefill_state(&self, bx: &Tensor, query_lens: &[usize]) -> Result<Tensor> {
+        let (batch, hidden, _) = bx.dims3()?;
+        let mut states = Vec::with_capacity(batch);
+        for (row, &len) in query_lens.iter().enumerate() {
+            let take = len.min(self.l_cache);
+            let tail = bx.narrow(0, row, 1)?.narrow(2, len - take, take)?;
+            states.push(if take < self.l_cache {
+                let pad = Tensor::zeros((1, hidden, self.l_cache - take), bx.dtype(), bx.device())?;
+                Tensor::cat(&[&pad, &tail], 2)?
+            } else {
+                tail
+            });
         }
+        Tensor::cat(&states, 0)
     }
 
-    fn prefill_state_from_existing(&self, bx: &Tensor, conv_state: &Tensor) -> Result<Tensor> {
-        let seq_len = bx.dim(2)?;
-        if seq_len >= self.l_cache {
-            bx.narrow(2, seq_len - self.l_cache, self.l_cache)
-        } else {
-            let kept = conv_state.narrow(2, seq_len, self.l_cache - seq_len)?;
-            Tensor::cat(&[kept, bx.clone()], 2)
+    fn prefill_state_from_existing(
+        &self,
+        bx: &Tensor,
+        conv_state: &Tensor,
+        query_lens: &[usize],
+    ) -> Result<Tensor> {
+        let (batch, ..) = bx.dims3()?;
+        let mut states = Vec::with_capacity(batch);
+        for (row, &len) in query_lens.iter().enumerate() {
+            let row_bx = bx.narrow(0, row, 1)?;
+            states.push(if len >= self.l_cache {
+                row_bx.narrow(2, len - self.l_cache, self.l_cache)?
+            } else {
+                let kept = conv_state
+                    .narrow(0, row, 1)?
+                    .narrow(2, len, self.l_cache - len)?;
+                Tensor::cat(&[kept, row_bx.narrow(2, 0, len)?], 2)?
+            });
         }
+        Tensor::cat(&states, 0)
     }
 
-    fn cached_prefill_conv(&self, bx: &Tensor, conv_state: &mut Tensor) -> Result<Tensor> {
+    fn cached_prefill_conv(
+        &self,
+        bx: &Tensor,
+        conv_state: &mut Tensor,
+        query_lens: &[usize],
+    ) -> Result<Tensor> {
         let seq_len = bx.dim(2)?;
         let combined = Tensor::cat(&[conv_state.clone(), bx.clone()], 2)?;
-        let next_state = self.prefill_state_from_existing(bx, conv_state)?;
-        *conv_state = next_state;
+        *conv_state = self.prefill_state_from_existing(bx, conv_state, query_lens)?;
         Convolution
             .forward_1d(&self.conv, &combined)?
             .narrow(2, self.l_cache, seq_len)
@@ -726,7 +752,7 @@ impl ShortConv {
             new_col
         };
         let weight = self.conv.weight().squeeze(1)?.unsqueeze(0)?;
-        let mut conv_out = (conv_state.clone() * weight)?.sum(D::Minus1)?;
+        let mut conv_out = conv_state.broadcast_mul(&weight)?.sum(D::Minus1)?;
         if let Some(bias) = self.conv.bias() {
             conv_out = conv_out.broadcast_add(&bias.reshape((1, bias.dim(0)?))?)?;
         }
@@ -737,8 +763,7 @@ impl ShortConv {
         &self,
         x: &Tensor,
         conv_state: &mut Tensor,
-        batch_kind: RecurrentBatchKind,
-        use_existing_state: bool,
+        batch: &ConvBatchContext<'_>,
     ) -> Result<Tensor> {
         let (_, seq_len, hidden) = x.dims3()?;
         let projected = self.in_proj.forward(x)?.transpose(1, 2)?;
@@ -747,18 +772,19 @@ impl ShortConv {
         let x_proj = projected.narrow(1, 2 * hidden, hidden)?;
         let bx = (b_proj * x_proj)?;
 
-        let conv_out = if matches!(batch_kind, RecurrentBatchKind::Decode) && seq_len == 1 {
+        let conv_out = if matches!(batch.batch_kind, RecurrentBatchKind::Decode) && seq_len == 1 {
             self.decode_conv(&bx, conv_state)?
-        } else if use_existing_state {
-            self.cached_prefill_conv(&bx, conv_state)?
+        } else if batch.use_existing_state {
+            self.cached_prefill_conv(&bx, conv_state, batch.query_lens)?
         } else {
-            *conv_state = self.prefill_state(&bx)?;
+            *conv_state = self.prefill_state(&bx, batch.query_lens)?;
             Convolution
                 .forward_1d(&self.conv, &bx)?
                 .narrow(2, 0, seq_len)?
         };
 
-        let y = (c_proj * conv_out)?.transpose(1, 2)?.contiguous()?;
+        // At seq_len 1 the transpose keeps a degenerate stride that contiguous() misses.
+        let y = (c_proj * conv_out)?.transpose(1, 2)?.force_contiguous()?;
         self.out_proj.forward(&y)
     }
 
@@ -766,8 +792,7 @@ impl ShortConv {
         &self,
         x: &Tensor,
         conv_state: &mut Tensor,
-        query_lens: &[usize],
-        use_existing_state: bool,
+        batch: &ConvBatchContext<'_>,
     ) -> Result<Tensor> {
         let (physical_batch, physical_tokens, hidden_size) = x.dims3()?;
         let (state_batch, state_hidden_size, state_cache_len) = conv_state.dims3()?;
@@ -781,7 +806,7 @@ impl ShortConv {
                 state_cache_len,
                 expected_cache_len: self.l_cache,
             },
-            query_lens,
+            batch.query_lens,
         )?;
         if x.dtype() != conv_state.dtype() {
             candle_core::bail!(
@@ -799,14 +824,19 @@ impl ShortConv {
         for (state_index, range) in ranges.into_iter().enumerate() {
             let segment = x.narrow(1, range.start, range.len())?;
             let mut segment_state = conv_state.narrow(0, state_index, 1)?;
+            let segment_lens = [range.len()];
             outputs.push(mistralrs_quant::with_lora_execution_row_range(
                 range,
                 || {
                     self.forward(
                         &segment,
                         &mut segment_state,
-                        RecurrentBatchKind::Prefill,
-                        use_existing_state,
+                        &ConvBatchContext {
+                            batch_kind: RecurrentBatchKind::Prefill,
+                            use_existing_state: batch.use_existing_state,
+                            packed: false,
+                            query_lens: &segment_lens,
+                        },
                     )
                 },
             )?);
@@ -925,22 +955,20 @@ impl DecoderLayer {
         &self,
         x: &Tensor,
         conv_state: &mut Tensor,
-        batch_kind: RecurrentBatchKind,
-        use_existing_state: bool,
-        packed_query_lens: Option<&[usize]>,
+        batch: &ConvBatchContext<'_>,
     ) -> Result<Tensor> {
         let LayerImpl::Conv(conv) = &self.layer_impl else {
             candle_core::bail!("expected conv layer")
         };
         let residual = x;
         let normalized = self.operator_norm.forward(x)?;
-        let conv_out = if let Some(query_lens) = packed_query_lens {
-            if batch_kind != RecurrentBatchKind::Prefill {
+        let conv_out = if batch.packed {
+            if batch.batch_kind != RecurrentBatchKind::Prefill {
                 candle_core::bail!("LFM2 packed ShortConv cannot run a decode batch");
             }
-            conv.forward_packed_prefill(&normalized, conv_state, query_lens, use_existing_state)?
+            conv.forward_packed_prefill(&normalized, conv_state, batch)?
         } else {
-            conv.forward(&normalized, conv_state, batch_kind, use_existing_state)?
+            conv.forward(&normalized, conv_state, batch)?
         };
         let (x, normed) = self.ffn_norm.forward_add_rms_norm(&conv_out, residual)?;
         let residual = &x;
@@ -1176,6 +1204,19 @@ impl Model {
         } else {
             None
         };
+        // Non-packed prompt rows are right-padded to seq_len; conv tails need real lengths.
+        let padded_query_lens = if packed_query_lens.is_none() {
+            ctx.paged_input_metadata()
+                .and_then(|metadata| metadata.query_lens.clone())
+                .unwrap_or_else(|| {
+                    ctx.context_lens()
+                        .iter()
+                        .map(|&(start, len)| start + len)
+                        .collect()
+                })
+        } else {
+            Vec::new()
+        };
         if has_conv_layers && recurrent_metadata.is_none() {
             candle_core::bail!("Hybrid recurrent metadata is required for LFM2 conv layers");
         }
@@ -1269,9 +1310,12 @@ impl Model {
                     x = layer.forward_conv(
                         &x,
                         &mut conv_state,
-                        recurrent_metadata.batch_kind(),
-                        use_existing_state,
-                        packed_query_lens.as_deref(),
+                        &ConvBatchContext {
+                            batch_kind: recurrent_metadata.batch_kind(),
+                            use_existing_state,
+                            packed: packed_query_lens.is_some(),
+                            query_lens: packed_query_lens.as_deref().unwrap_or(&padded_query_lens),
+                        },
                     )?;
                     pool.scatter_conv_state_with_host_indices(
                         &indices,
@@ -1429,7 +1473,192 @@ impl AnyMoeBaseModelMixin for Model {}
 
 #[cfg(test)]
 mod tests {
-    use super::{packed_short_conv_ranges, PackedShortConvShape};
+    use super::{packed_short_conv_ranges, ConvBatchContext, PackedShortConvShape, ShortConv};
+    use candle_core::{DType, Device, Tensor};
+    use candle_nn::{Conv1d, Conv1dConfig};
+    use std::collections::HashMap;
+
+    const HIDDEN_SIZE: usize = 8;
+    const CONV_WIDTH: usize = 3;
+    const TOLERANCE: f32 = 1e-5;
+
+    fn test_conv(device: &Device) -> candle_core::Result<ShortConv> {
+        let identity = Tensor::eye(HIDDEN_SIZE, DType::F32, device)?;
+        let weights = HashMap::from([
+            (
+                "in_proj.weight".to_string(),
+                Tensor::cat(&[&identity, &identity, &identity], 0)?,
+            ),
+            ("out_proj.weight".to_string(), identity),
+        ]);
+        let vb = mistralrs_quant::ShardedSafeTensors::wrap(weights, DType::F32, device.clone());
+        Ok(ShortConv {
+            conv: Conv1d::new(
+                Tensor::ones((HIDDEN_SIZE, 1, CONV_WIDTH), DType::F32, device)?,
+                None,
+                Conv1dConfig {
+                    padding: CONV_WIDTH - 1,
+                    groups: HIDDEN_SIZE,
+                    ..Default::default()
+                },
+            ),
+            in_proj: mistralrs_quant::linear_no_bias(
+                HIDDEN_SIZE,
+                3 * HIDDEN_SIZE,
+                &None,
+                vb.pp("in_proj"),
+            )?,
+            out_proj: mistralrs_quant::linear_no_bias(
+                HIDDEN_SIZE,
+                HIDDEN_SIZE,
+                &None,
+                vb.pp("out_proj"),
+            )?,
+            l_cache: CONV_WIDTH,
+        })
+    }
+
+    fn step<'a>(
+        batch_kind: crate::pipeline::RecurrentBatchKind,
+        use_existing_state: bool,
+        query_lens: &'a [usize],
+    ) -> ConvBatchContext<'a> {
+        ConvBatchContext {
+            batch_kind,
+            use_existing_state,
+            packed: false,
+            query_lens,
+        }
+    }
+
+    fn arange_scaled(start: f32, rows: usize, device: &Device) -> candle_core::Result<Tensor> {
+        Tensor::arange(0f32, (rows * HIDDEN_SIZE) as f32, device)?
+            .reshape((rows, 1, HIDDEN_SIZE))?
+            .affine(0.01, f64::from(start))
+    }
+
+    fn assert_close(actual: &Tensor, expected: &Tensor) -> candle_core::Result<()> {
+        let error = (actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            error < TOLERANCE,
+            "maximum error {error} exceeds {TOLERANCE}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batched_decode_conv_matches_single_sequence_decode() -> candle_core::Result<()> {
+        let device = Device::Cpu;
+        let conv = test_conv(&device)?;
+        let x = Tensor::cat(
+            &[
+                arange_scaled(0.0, 1, &device)?,
+                arange_scaled(0.5, 1, &device)?,
+            ],
+            0,
+        )?;
+        let initial_state = Tensor::cat(
+            &[
+                Tensor::arange(0f32, (HIDDEN_SIZE * CONV_WIDTH) as f32, &device)?
+                    .reshape((1, HIDDEN_SIZE, CONV_WIDTH))?
+                    .affine(0.01, -0.2)?,
+                Tensor::ones((1, HIDDEN_SIZE, CONV_WIDTH), DType::F32, &device)?,
+            ],
+            0,
+        )?;
+        let mut batched_state = initial_state.clone();
+        let batched = conv.forward(
+            &x,
+            &mut batched_state,
+            &step(crate::pipeline::RecurrentBatchKind::Decode, true, &[1, 1]),
+        )?;
+        for row in 0..2 {
+            let mut row_state = initial_state.narrow(0, row, 1)?;
+            let single = conv.forward(
+                &x.narrow(0, row, 1)?,
+                &mut row_state,
+                &step(crate::pipeline::RecurrentBatchKind::Decode, true, &[1]),
+            )?;
+            assert_close(&batched.narrow(0, row, 1)?, &single)?;
+            assert_close(&batched_state.narrow(0, row, 1)?, &row_state)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn padded_prefill_conv_state_uses_real_token_tail() -> candle_core::Result<()> {
+        let device = Device::Cpu;
+        let conv = test_conv(&device)?;
+        let seq_a = arange_scaled(0.0, 2, &device)?.reshape((1, 2, HIDDEN_SIZE))?;
+        let seq_b = arange_scaled(0.4, 5, &device)?.reshape((1, 5, HIDDEN_SIZE))?;
+        let garbage = |cols: usize| Tensor::full(1e4f32, (1, cols, HIDDEN_SIZE), &device);
+        let padded = Tensor::cat(
+            &[
+                Tensor::cat(&[&seq_a, &garbage(4)?], 1)?,
+                Tensor::cat(&[&seq_b, &garbage(1)?], 1)?,
+            ],
+            0,
+        )?;
+        let mut batched_state = Tensor::zeros((2, HIDDEN_SIZE, CONV_WIDTH), DType::F32, &device)?;
+        let batched = conv.forward(
+            &padded,
+            &mut batched_state,
+            &step(crate::pipeline::RecurrentBatchKind::Prefill, false, &[2, 5]),
+        )?;
+        let mut state_a = Tensor::zeros((1, HIDDEN_SIZE, CONV_WIDTH), DType::F32, &device)?;
+        let single_a = conv.forward(
+            &seq_a,
+            &mut state_a,
+            &step(crate::pipeline::RecurrentBatchKind::Prefill, false, &[2]),
+        )?;
+        let mut state_b = Tensor::zeros((1, HIDDEN_SIZE, CONV_WIDTH), DType::F32, &device)?;
+        let single_b = conv.forward(
+            &seq_b,
+            &mut state_b,
+            &step(crate::pipeline::RecurrentBatchKind::Prefill, false, &[5]),
+        )?;
+        assert_close(&batched_state.narrow(0, 0, 1)?, &state_a)?;
+        assert_close(&batched_state.narrow(0, 1, 1)?, &state_b)?;
+        assert_close(&batched.narrow(0, 0, 1)?.narrow(1, 0, 2)?, &single_a)?;
+        assert_close(&batched.narrow(0, 1, 1)?.narrow(1, 0, 5)?, &single_b)?;
+        Ok(())
+    }
+
+    #[test]
+    fn padded_continuation_conv_state_uses_real_token_tail() -> candle_core::Result<()> {
+        let device = Device::Cpu;
+        let conv = test_conv(&device)?;
+        let seq_a = arange_scaled(0.1, 2, &device)?.reshape((1, 2, HIDDEN_SIZE))?;
+        let seq_b = arange_scaled(0.7, 4, &device)?.reshape((1, 4, HIDDEN_SIZE))?;
+        let garbage = Tensor::full(1e4f32, (1, 2, HIDDEN_SIZE), &device)?;
+        let padded = Tensor::cat(&[Tensor::cat(&[&seq_a, &garbage], 1)?, seq_b.clone()], 0)?;
+        let prior_state = Tensor::cat(
+            &[
+                Tensor::ones((1, HIDDEN_SIZE, CONV_WIDTH), DType::F32, &device)?,
+                Tensor::arange(0f32, (HIDDEN_SIZE * CONV_WIDTH) as f32, &device)?
+                    .reshape((1, HIDDEN_SIZE, CONV_WIDTH))?
+                    .affine(0.01, -0.3)?,
+            ],
+            0,
+        )?;
+        let mut batched_state = prior_state.clone();
+        let batched = conv.forward(
+            &padded,
+            &mut batched_state,
+            &step(crate::pipeline::RecurrentBatchKind::Prefill, true, &[2, 4]),
+        )?;
+        for (row, (seq, len)) in [(seq_a, 2), (seq_b, 4)].iter().enumerate() {
+            let mut row_state = prior_state.narrow(0, row, 1)?;
+            let single = conv.forward(
+                seq,
+                &mut row_state,
+                &step(crate::pipeline::RecurrentBatchKind::Prefill, true, &[*len]),
+            )?;
+            assert_close(&batched_state.narrow(0, row, 1)?, &row_state)?;
+            assert_close(&batched.narrow(0, row, 1)?.narrow(1, 0, *len)?, &single)?;
+        }
+        Ok(())
+    }
 
     fn shape() -> PackedShortConvShape {
         PackedShortConvShape {
