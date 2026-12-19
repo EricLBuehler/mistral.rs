@@ -515,32 +515,47 @@ __global__ void amafloat_gather_rows(const unsigned *__restrict__ stream,
 
 extern "C" int amafloat_prepare_hgemv(int k, int *out_grid, int *out_max_smem) {
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess)
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
     return -1;
+  }
 
   int max_smem = 0;
   int sms = 0;
   if (cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
                              dev) != cudaSuccess) {
+    (void)cudaGetLastError();
     return -1;
   }
   if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) !=
       cudaSuccess) {
+    (void)cudaGetLastError();
     return -1;
   }
   if (out_max_smem != nullptr)
     *out_max_smem = max_smem;
 
+  const void *fn = use_half_xs(k) ? (const void *)amafloat_hgemv_hx
+                                  : (const void *)amafloat_hgemv;
+  cudaFuncAttributes attr;
+  if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return -1;
+  }
+
   const size_t smem_bytes = xs_bytes(k);
-  const size_t static_smem = (1u << LB) * sizeof(unsigned short);
+  const size_t static_smem = attr.sharedSizeBytes;
   if (smem_bytes + static_smem > (size_t)max_smem) {
     return -1;
   }
-  const void *fn = use_half_xs(k) ? (const void *)amafloat_hgemv_hx
-                                  : (const void *)amafloat_hgemv;
-  if (smem_bytes > 48u * 1024u) {
+  // Only raise the kernel attribute monotonically so smaller layers cannot
+  // shrink maxDynamicSharedMemorySize below what an earlier larger layer needs,
+  // and compare against attr.maxDynamicSharedSizeBytes so exact 48 KiB
+  // dynamic + static LUT still opts in.
+  if (smem_bytes > (size_t)attr.maxDynamicSharedSizeBytes) {
     if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int)smem_bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
       return -1;
     }
   }
@@ -548,6 +563,7 @@ extern "C" int amafloat_prepare_hgemv(int k, int *out_grid, int *out_max_smem) {
   int occ = 0;
   if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fn, NT, smem_bytes) !=
       cudaSuccess) {
+    (void)cudaGetLastError();
     occ = 1;
   }
   if (occ < 1)
@@ -557,7 +573,7 @@ extern "C" int amafloat_prepare_hgemv(int k, int *out_grid, int *out_max_smem) {
   return 0;
 }
 
-extern "C" void
+extern "C" int
 launch_amafloat_hgemv(const unsigned *stream_words, const unsigned *off,
                       const unsigned char *lo, const unsigned short *lut,
                       const unsigned short *x, const unsigned short *bias,
@@ -571,9 +587,10 @@ launch_amafloat_hgemv(const unsigned *stream_words, const unsigned *off,
     amafloat_hgemv<<<grid, NT, smem_bytes, cuda_stream>>>(
         stream_words, off, lo, lut, x, bias, y, n, k, slices);
   }
+  return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" void
+extern "C" int
 launch_amafloat_dequant_bf16(const unsigned *stream_words, const unsigned *off,
                              const unsigned char *lo, const unsigned short *lut,
                              unsigned short *out, int n, int k, int slices,
@@ -585,18 +602,20 @@ launch_amafloat_dequant_bf16(const unsigned *stream_words, const unsigned *off,
     blocks = 4096;
   amafloat_dequant_bf16<<<blocks, NT, 0, cuda_stream>>>(stream_words, off, lo,
                                                         lut, out, n, k, slices);
+  return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" void
+extern "C" int
 launch_amafloat_gather_rows(const unsigned *stream_words, const unsigned *off,
                             const unsigned char *lo, const unsigned short *lut,
                             const unsigned *ids, unsigned short *out,
                             int num_ids, int n, int k, int slices, float scale,
                             bool has_scale, cudaStream_t cuda_stream) {
   if (num_ids <= 0)
-    return;
+    return 0;
   int blocks = (num_ids + WPB - 1) / WPB;
   amafloat_gather_rows<<<blocks, NT, 0, cuda_stream>>>(
       stream_words, off, lo, lut, ids, out, num_ids, n, k, slices, scale,
       has_scale);
+  return static_cast<int>(cudaGetLastError());
 }

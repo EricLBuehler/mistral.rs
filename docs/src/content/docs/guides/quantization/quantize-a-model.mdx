@@ -109,6 +109,7 @@ mistralrs run -m Qwen/Qwen3-4B --quant q8_0   # 8-bit block format
 | `mxfp4` | 4-bit microscaling. CUDA and Metal only. |
 | `hqq4`, `hqq8` | Half-quadratic quantization at 4 or 8 bits. |
 | `f8q8` | 8-bit format for CPU only. |
+| `amaf` | Lossless BF16 weight compression (~10.7 bits/weight). CUDA and CPU only. |
 
 If you pick a format your hardware can't run, loading fails with an error. Hardware details are in the [quantization types reference](/reference/quantization-types/). To give some layers a different format from the rest, use a [topology file](/guides/perf/topology/).
 

@@ -130,7 +130,7 @@ pub(crate) fn hgemv(
     let output = dev.alloc_zeros::<bf16>(n)?;
     let (out_ptr, out_guard) = slice_ptr_on_stream(&output, 0, &cuda_stream);
 
-    unsafe {
+    let rc = unsafe {
         ffi::launch_amafloat_hgemv(
             wp.stream,
             wp.slice_off,
@@ -144,7 +144,10 @@ pub(crate) fn hgemv(
             w.slices as i32,
             w.grid,
             cuda_stream.cu_stream(),
-        );
+        )
+    };
+    if rc != 0 {
+        candle_core::bail!("AmaFloat hgemv CUDA kernel launch failed with cudaError_t={rc}");
     }
 
     drop(out_guard);
@@ -164,7 +167,7 @@ pub(crate) fn dequant_bf16(dev: &CudaDevice, w: &CudaWeights) -> Result<Tensor> 
     let output = dev.alloc_zeros::<bf16>(n * k)?;
     let (out_ptr, out_guard) = slice_ptr_on_stream(&output, 0, &cuda_stream);
 
-    unsafe {
+    let rc = unsafe {
         ffi::launch_amafloat_dequant_bf16(
             wp.stream,
             wp.slice_off,
@@ -175,7 +178,10 @@ pub(crate) fn dequant_bf16(dev: &CudaDevice, w: &CudaWeights) -> Result<Tensor> 
             k as i32,
             w.slices as i32,
             cuda_stream.cu_stream(),
-        );
+        )
+    };
+    if rc != 0 {
+        candle_core::bail!("AmaFloat dequant_bf16 CUDA kernel launch failed with cudaError_t={rc}");
     }
 
     drop(out_guard);
@@ -213,7 +219,7 @@ pub(crate) fn gather_rows(
     let output = dev.alloc_zeros::<bf16>(num_ids * k)?;
     let (out_ptr, out_guard) = slice_ptr_on_stream(&output, 0, &cuda_stream);
 
-    unsafe {
+    let rc = unsafe {
         ffi::launch_amafloat_gather_rows(
             wp.stream,
             wp.slice_off,
@@ -228,7 +234,10 @@ pub(crate) fn gather_rows(
             scale.unwrap_or(1.0),
             scale.is_some(),
             cuda_stream.cu_stream(),
-        );
+        )
+    };
+    if rc != 0 {
+        candle_core::bail!("AmaFloat gather_rows CUDA kernel launch failed with cudaError_t={rc}");
     }
 
     drop(out_guard);

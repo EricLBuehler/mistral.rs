@@ -87,5 +87,5 @@ If you saved a `.cimatrix`, you can reuse it on later loads with `--imatrix traf
 ## What to know
 
 - **Which models work:** the model must have been quantized by mistral.rs at load with `--isq`, from safetensors or a GGUF file. `start` returns an error for unquantized models and for models loaded with [`--from-uqff`](/guides/quantization/uqff/).
-- **Which formats benefit:** K-quants use the importance data. Other `q*` formats and AFQ accept start and apply but requantize without it, so you gain nothing. HQQ, FP8, F8Q8, and MXFP4 can't collect at all, and `start` returns an error.
+- **Which formats benefit:** K-quants use the importance data. Other `q*` formats and AFQ accept start and apply but requantize without it, so you gain nothing. HQQ, FP8, F8Q8, MXFP4, and AmaFloat can't collect at all, and `start` returns an error.
 - **Where the new weights come from:** mistral.rs requantizes from the original weights, either the safetensors checkpoint or the GGUF file you loaded. If a layer can't be reloaded from there, it's requantized from its current quantized weights instead, which loses more precision; the log reports how many layers did this. Starting from an already quantized GGUF has the same cost, so use BF16 safetensors or a BF16 GGUF when quality matters most.

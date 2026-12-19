@@ -215,6 +215,13 @@ pub(crate) fn resolve_and_install_isq_plan(i: IsqPlanInputs<'_>) -> Result<IsqLo
     } else {
         None
     };
+    if let Some(types) = &write_types {
+        for ty in types {
+            if !ty.supports_uqff() {
+                anyhow::bail!("UQFF serialization does not support {ty}.");
+            }
+        }
+    }
     let (immediate_predicates, promoted_predicates) =
         resolve_isq_predicates(i.loader, i.config, i.organization)?;
     let has_typed_topology_override = topology_overrides
@@ -459,6 +466,36 @@ mod tests {
             assert!(!matches(predicates, native), "{native} must remain native");
         }
         Ok(())
+    }
+
+    #[test]
+    fn uqff_rejects_unsupported_output_types() {
+        for (in_situ_quant, write_uqff_types) in [
+            (None, Some(vec![IsqType::AmaFloat])),
+            (Some(IsqType::AmaFloat), Some(Vec::new())),
+        ] {
+            let result = resolve_and_install_isq_plan(IsqPlanInputs {
+                in_situ_quant,
+                has_imatrix: false,
+                has_calibration: false,
+                write_uqff_types,
+                has_write_uqff: true,
+                loading_from_uqff: false,
+                organization: IsqOrganization::Default,
+                topology_overrides: Vec::new(),
+                loader: &Loader,
+                config: "",
+                device: &Device::Cpu,
+            });
+
+            let error = result.err().expect("unsupported UQFF type must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("UQFF serialization does not support amaf"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

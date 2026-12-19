@@ -598,35 +598,14 @@ impl QuantMethod for UnquantLinear {
                 };
                 Ok(Arc::new(crate::F8Q8Linear::from_weight(&w, b)?))
             }
-            Some(IsqType::AmaFloat) => {
-                if imatrix_weight.is_some() {
-                    candle_core::bail!("AmaFloat does not support imatrix.");
-                }
-
-                if !crate::AmaFloatLayer::can_quantize(&self.w, &device)? {
-                    let shape = self.w.dims().to_vec();
-                    crate::utils::isq::warn_skip_quantization(
-                        Some(&guard),
-                        guard.module_key(),
-                        Some("AmaFloat"),
-                        &shape,
-                        "requires a CUDA or CPU device, BF16 2D weight with K % 256 == 0, N % 4 == 0 (CUDA: K * 4 <= max shared memory)",
-                    );
-                    let w = self.w.to_device(&device)?;
-                    let b = self.b.as_ref().map(|b| b.to_device(&device)).transpose()?;
-                    return Ok(Arc::new(UnquantLinear::new(
-                        QuantMethodConfig::Unquantized(Linear::new(w, b)),
-                    )?));
-                }
-
-                let _acquired_quantize_guard = guard.acquire(&device);
-                n_quantized.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(Arc::new(crate::AmaFloatLayer::quantize(
-                    &self.w,
-                    self.b.as_ref(),
-                    &device,
-                )?))
-            }
+            Some(IsqType::AmaFloat) => crate::AmaFloatLayer::apply_isq_from_dense(
+                &self.w,
+                self.b.as_ref(),
+                &device,
+                n_quantized,
+                imatrix_weight,
+                guard,
+            ),
             None => {
                 let _acquired_quantize_guard = guard.acquire(&device);
                 // Ignore imatrix altogether

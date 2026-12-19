@@ -727,3 +727,24 @@ fn test_resolve_uqff_shorthand_no_match() {
     let files = vec!["config.json".to_string()];
     assert_eq!(resolve_uqff_shorthand("8", &files), None);
 }
+
+#[test]
+fn test_amafloat_isq_parsing_and_capabilities() {
+    assert_eq!(parse_isq_value("amaf", None), Ok(IsqType::AmaFloat));
+    assert_eq!(
+        parse_isq_value("AMAF", Some(&Device::Cpu)),
+        Ok(IsqType::AmaFloat)
+    );
+    assert_eq!(
+        parse_isq_value("amafloat", Some(&Device::Cpu)),
+        Ok(IsqType::AmaFloat)
+    );
+    assert_eq!(IsqType::AmaFloat.to_string(), "amaf");
+    assert_eq!(
+        IsqType::AmaFloat.promote_for_sensitive_tensor(),
+        IsqType::AmaFloat
+    );
+    assert!(!IsqType::AmaFloat.supports_uqff());
+    assert!(!IsqType::AmaFloat.supports_imatrix());
+    assert!(!IsqType::AmaFloat.supports_stacked_gather());
+}

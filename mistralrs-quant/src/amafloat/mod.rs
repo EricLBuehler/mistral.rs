@@ -145,6 +145,39 @@ impl AmaFloatLayer {
             Storage::Cpu(cw) => cw.0.bytes(),
         }
     }
+
+    pub(crate) fn apply_isq_from_dense(
+        w: &Tensor,
+        bias: Option<&Tensor>,
+        device: &Device,
+        n_quantized: &AtomicUsize,
+        imatrix_weight: Option<Vec<f32>>,
+        guard: QuantizeOntoGuard,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        if imatrix_weight.is_some() {
+            candle_core::bail!("AmaFloat does not support imatrix.");
+        }
+        if !Self::can_quantize(w, device)? {
+            let shape = w.dims().to_vec();
+            crate::utils::isq::warn_skip_quantization(
+                Some(&guard),
+                guard.module_key(),
+                Some("AmaFloat"),
+                &shape,
+                "requires a CUDA or CPU device, BF16 2D weight with K % 256 == 0, N % 4 == 0 (CUDA: K * 2 + 512 <= max shared memory)",
+            );
+            let _acquired_quantize_guard = guard.acquire(device);
+            let w = w.to_device(device)?;
+            let b = bias.map(|b| b.to_device(device)).transpose()?;
+            return Ok(Arc::new(UnquantLinear::new(
+                QuantMethodConfig::Unquantized(Linear::new(w, b)),
+            )?));
+        }
+
+        let _acquired_quantize_guard = guard.acquire(device);
+        n_quantized.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Arc::new(Self::quantize(w, bias, device)?))
+    }
 }
 
 impl QuantMethod for AmaFloatLayer {
@@ -527,6 +560,48 @@ mod cuda_tests {
     }
 
     #[test]
+    fn amafloat_hgemv_large_k_smem_boundary_and_monotonic_optin() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+
+        let check_m1 = |layer: &AmaFloatLayer, w: &Tensor, k: usize, label: &str| -> Result<()> {
+            let x = make_bf16_weights(1, k, 54321, &device)?;
+            let ref_layer =
+                UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(w.clone(), None)))?;
+            let out = layer.forward(&x)?;
+            let exp = ref_layer.forward(&x)?;
+            let diff = (out.to_dtype(DType::F32)? - exp.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(diff <= 0.05, "{label} m=1 diff={diff}");
+            Ok(())
+        };
+
+        // Exact 48 KiB dynamic shared memory + 512 B static LUT boundary.
+        let k_boundary = 24576usize;
+        let w_boundary = make_bf16_weights(64, k_boundary, 1001, &device)?;
+        let layer_boundary = AmaFloatLayer::quantize(&w_boundary, None, &device)?;
+        check_m1(&layer_boundary, &w_boundary, k_boundary, "K=24576")?;
+
+        // Prepare larger K first, then smaller K > 24320, ensuring maxDynamicSharedMemorySize
+        // is not lowered for the larger layer.
+        let k_big = 28672usize;
+        let k_mid = 25600usize;
+        let w_big = make_bf16_weights(64, k_big, 2002, &device)?;
+        let layer_big = AmaFloatLayer::quantize(&w_big, None, &device)?;
+        let w_mid = make_bf16_weights(64, k_mid, 3003, &device)?;
+        let layer_mid = AmaFloatLayer::quantize(&w_mid, None, &device)?;
+        check_m1(&layer_big, &w_big, k_big, "K=28672 after K=25600")?;
+        check_m1(&layer_mid, &w_mid, k_mid, "K=25600")?;
+
+        // Oversized K must be rejected cleanly without leaving a sticky CUDA error.
+        let huge = Tensor::zeros((4, 262_144), DType::BF16, &Device::Cpu)?;
+        assert!(!AmaFloatLayer::can_quantize(&huge, &device)?);
+        check_m1(&layer_mid, &w_mid, k_mid, "K=25600 after oversized reject")?;
+        Ok(())
+    }
+
+    #[test]
     fn amafloat_fallback_on_incompatible_shape_or_dtype() -> Result<()> {
         let device = Device::new_cuda(0)?;
         let n_quantized = AtomicUsize::new(0);
@@ -694,6 +769,90 @@ mod cpu_tests {
                 .collect();
             assert_eq!(out_bits, exp_bits, "embedding_forward mismatch");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn amafloat_cpu_add_delta_w_and_apply_isq() -> Result<()> {
+        let device = Device::Cpu;
+        let (n, k) = (64usize, 256usize);
+        let w = make_bf16_weights(n, k, 2026, &device)?;
+        let delta = make_bf16_weights(n, k, 4096, &device)?;
+        let expected_w = (&w + &delta)?;
+        let expected_bits: Vec<u16> = expected_w
+            .flatten_all()?
+            .to_vec1::<half::bf16>()?
+            .into_iter()
+            .map(half::bf16::to_bits)
+            .collect();
+        let w_bits: Vec<u16> = w
+            .flatten_all()?
+            .to_vec1::<half::bf16>()?
+            .into_iter()
+            .map(half::bf16::to_bits)
+            .collect();
+
+        let layer = Arc::new(AmaFloatLayer::quantize(&w, None, &device)?);
+        let updated = layer.add_delta_w(&delta)?;
+        assert_eq!(updated.name(), "amafloat");
+        let updated_bits: Vec<u16> = updated
+            .dequantize_w()?
+            .flatten_all()?
+            .to_vec1::<half::bf16>()?
+            .into_iter()
+            .map(half::bf16::to_bits)
+            .collect();
+        assert_eq!(updated_bits, expected_bits);
+
+        let n_quantized = AtomicUsize::new(0);
+        let kept = layer.clone().apply_isq(
+            Some(IsqType::AmaFloat),
+            device.clone(),
+            &n_quantized,
+            None,
+            QuantizeOntoGuard::new(),
+        )?;
+        assert_eq!(kept.name(), "amafloat");
+        assert_eq!(n_quantized.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let imatrix_err = layer
+            .clone()
+            .apply_isq(
+                Some(IsqType::AmaFloat),
+                device.clone(),
+                &n_quantized,
+                Some(vec![1.0; k]),
+                QuantizeOntoGuard::new(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(imatrix_err.contains("imatrix"), "{imatrix_err}");
+
+        let unquant = layer.clone().apply_isq(
+            None,
+            device.clone(),
+            &n_quantized,
+            None,
+            QuantizeOntoGuard::new(),
+        )?;
+        assert_eq!(unquant.name(), "unquant-linear");
+        let unquant_bits: Vec<u16> = unquant
+            .dequantize_w()?
+            .flatten_all()?
+            .to_vec1::<half::bf16>()?
+            .into_iter()
+            .map(half::bf16::to_bits)
+            .collect();
+        assert_eq!(unquant_bits, w_bits);
+
+        let requant = layer.apply_isq(
+            Some(IsqType::Q8_0),
+            device,
+            &n_quantized,
+            None,
+            QuantizeOntoGuard::new(),
+        )?;
+        assert_eq!(requant.name(), "gguf");
         Ok(())
     }
 

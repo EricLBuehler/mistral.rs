@@ -17,7 +17,7 @@ extern "C" {
         slices: i32,
         grid: i32,
         cuda_stream: CUstream,
-    );
+    ) -> i32;
 
     pub(crate) fn launch_amafloat_dequant_bf16(
         stream_words: *const u32,
@@ -29,7 +29,7 @@ extern "C" {
         k: i32,
         slices: i32,
         cuda_stream: CUstream,
-    );
+    ) -> i32;
 
     pub(crate) fn launch_amafloat_gather_rows(
         stream_words: *const u32,
@@ -45,5 +45,5 @@ extern "C" {
         scale: f32,
         has_scale: bool,
         cuda_stream: CUstream,
-    );
+    ) -> i32;
 }
