@@ -14,7 +14,7 @@ mod docgen;
 mod ui;
 
 use anyhow::Result;
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
 use clap_complete::generate;
 
 use args::{resolve_model_type, resolve_quantize_model_type, CacheCommand, Cli, Command};
@@ -33,7 +33,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[tokio::main]
 async fn main() -> Result<()> {
     candle_core::utils::init_global_threadpool();
-    let cli = Cli::parse();
+    let cli = Cli::try_parse_args(std::env::args_os()).unwrap_or_else(|err| err.exit());
     init_tracing(cli.global.verbose);
 
     match cli.command {

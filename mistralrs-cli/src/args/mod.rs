@@ -15,14 +15,16 @@ pub use quantize::*;
 pub use sandbox::*;
 pub use server::*;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{
+    parser::ValueSource, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
 use clap_complete::Shell;
 use mistralrs_core::{
     ReasoningEffort, TokenSource, DEFAULT_MAX_DECODE_STEPS_BEFORE_PREFILL,
     DEFAULT_MAX_NUM_BATCHED_TOKENS, DEFAULT_MAX_PREFILL_CHUNK_TOKENS,
 };
 use serde::Deserialize;
-use std::{num::NonZeroUsize, path::PathBuf};
+use std::{ffi::OsString, num::NonZeroUsize, path::PathBuf};
 
 const DEFAULT_RUN_MAX_SEQS: usize = 1;
 
@@ -66,6 +68,35 @@ pub struct Cli {
 
     #[command(flatten)]
     pub global: GlobalOptions,
+}
+
+impl Cli {
+    pub fn try_parse_args(
+        args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+    ) -> Result<Self, clap::Error> {
+        let mut cmd = Self::command();
+        let mut matches = cmd.try_get_matches_from_mut(args)?;
+        if let Some(message) = misplaced_model_option(&matches) {
+            return Err(cmd.error(clap::error::ErrorKind::ArgumentConflict, message));
+        }
+        Self::from_arg_matches_mut(&mut matches)
+    }
+}
+
+fn misplaced_model_option(matches: &clap::ArgMatches) -> Option<String> {
+    let ("run" | "serve" | "bench" | "tune" | "download", parent) = matches.subcommand()? else {
+        return None;
+    };
+    let model = parent.subcommand_name()?;
+    // The derived structs no longer distinguish explicit flags from clap defaults.
+    let defaults = DefaultModelOptions::augment_args(clap::Command::new("model"));
+    let arg = defaults
+        .get_arguments()
+        .find(|arg| parent.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine))?;
+    let flag = arg.get_long().unwrap_or(arg.get_id().as_str());
+    Some(format!(
+        "'--{flag}' cannot precede '{model}'. Move it after the model subcommand if supported, or remove it."
+    ))
 }
 
 #[derive(Subcommand)]
@@ -1175,7 +1206,7 @@ mod tests {
     }
 
     fn resolve_default_command(command: &str, args: &[&str]) -> anyhow::Result<ModelType> {
-        let cli = Cli::try_parse_from(
+        let cli = Cli::try_parse_args(
             ["mistralrs", command]
                 .into_iter()
                 .chain(args.iter().copied()),
@@ -1195,6 +1226,16 @@ mod tests {
                 model_type,
                 default_model,
                 ..
+            }
+            | Command::Tune {
+                model_type,
+                default_model,
+                ..
+            }
+            | Command::Download {
+                model_type,
+                default_model,
+                ..
             } => (model_type, default_model),
             _ => unreachable!(),
         };
@@ -1210,6 +1251,39 @@ mod tests {
             Ok(_) => panic!("expected model resolution to fail"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn rejects_model_options_before_a_model_subcommand() {
+        for command in ["run", "serve", "bench", "tune", "download"] {
+            let result =
+                resolve_default_command(command, &["--isq", "4", "text", "-m", "org/model"]);
+            let Err(error) = result else {
+                panic!("{command} dropped --isq");
+            };
+            let message = error.to_string();
+            assert!(message.contains("'--isq' cannot precede 'text'"));
+            assert!(message.contains("after the model subcommand"));
+        }
+        let error = resolve_run_error(&["--dtype", "auto", "text", "-m", "org/model"]);
+        assert!(error.to_string().contains("--dtype"));
+    }
+
+    #[test]
+    fn keeps_command_options_before_and_model_options_after_the_subcommand() {
+        let ModelType::Auto { quantization, .. } =
+            resolve_run(&["--isq", "4", "-m", "org/model"]).unwrap()
+        else {
+            panic!("expected auto model");
+        };
+        assert_eq!(quantization.in_situ_quant.as_deref(), Some("4"));
+
+        let resolved =
+            resolve_run(&["-i", "hello", "text", "-m", "org/model", "--isq", "4"]).unwrap();
+        let ModelType::Text { quantization, .. } = resolved else {
+            panic!("expected text model");
+        };
+        assert_eq!(quantization.in_situ_quant.as_deref(), Some("4"));
     }
 
     #[test]
