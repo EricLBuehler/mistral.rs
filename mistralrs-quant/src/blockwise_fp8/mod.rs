@@ -1225,6 +1225,14 @@ impl QuantMethod for BlockwiseFP8Linear {
                     .transpose()?;
                 crate::MXFP4Layer::quantize(&w, b, &device)
             }
+            Some(IsqType::AmaFloat) => crate::AmaFloatLayer::apply_isq_from_dense(
+                &weight,
+                self.bias.as_ref(),
+                &device,
+                n_quantized,
+                imatrix_weight,
+                guard,
+            ),
             None => {
                 let _acquired_quantize_guard = guard.acquire(&device);
                 // Ignore imatrix altogether

@@ -204,6 +204,35 @@ depends on the build and GPU.
 |---|---|
 | `mxfp4` | 4 |
 
+### AmaFloat
+
+Lossless compression of BF16 weights with [AmaFloat](https://github.com/AmaLS367/AmaFloat).
+Each weight's high byte (sign and upper 7 exponent bits) is Huffman-coded and its low byte (lowest
+exponent bit and 7 mantissa bits) stays raw, so the weights
+take about two thirds of their BF16 size and decode back to the original bits exactly. Weights stay
+compressed in memory:
+
+- Single-token decode (`M == 1`) runs a GEMV that decodes the weights as it reads them.
+- Prefill and batches (`M > 1`) decode the layer to a temporary BF16 buffer and use the regular
+  matmul.
+- Embedding lookups decode only the requested rows.
+
+```bash
+mistralrs run -m Qwen/Qwen3-4B --isq amaf
+```
+
+| Type | Bits |
+|---|---|
+| `amaf` (alias `amafloat`) | ~10.7 (lossless) |
+
+Limits:
+
+- CUDA and CPU only. On CPU, load the model with `--dtype bf16`.
+- Only BF16 weights are compressed. A tensor that isn't BF16 and 2D, or whose shape doesn't meet
+  `K % 256 == 0` and `N % 4 == 0`, stays unquantized, and mistral.rs prints a warning.
+- Embeddings and the output head stay AmaFloat, because the format is lossless.
+- You can't save AmaFloat to UQFF or use it with an imatrix.
+
 ### HQQ
 
 Half-quadratic quantization.

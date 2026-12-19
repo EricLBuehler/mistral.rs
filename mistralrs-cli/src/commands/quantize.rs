@@ -260,6 +260,9 @@ pub async fn run_quantize(mut model_type: QuantizeModelType, global: GlobalOptio
         }
         let types = expand_isq_value(val)?;
         for tp in types {
+            if !tp.supports_uqff() {
+                anyhow::bail!("UQFF serialization does not support {tp}.");
+            }
             if seen_types.insert(tp) {
                 expanded_isq.push(tp);
             }

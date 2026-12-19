@@ -362,6 +362,7 @@ fn quality_tier(isq: Option<IsqType>) -> QualityTier {
             }
             IsqType::Q3K | IsqType::AFQ3 => QualityTier::Degraded,
             IsqType::Q2K | IsqType::AFQ2 => QualityTier::Degraded,
+            IsqType::AmaFloat => QualityTier::Baseline,
             _ => QualityTier::Acceptable,
         },
     }

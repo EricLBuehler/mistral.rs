@@ -112,6 +112,7 @@ utoipa = { version = "6.0.0", features = ["indexmap"] }
 walkdir = "2.5.0"
 data-url = "0.3.2"
 float8 = "0.7.0"
+amafloat-core = "0.1"
 regex = "1.12.4"
 fancy-regex = "0.14.0"
 objc2-metal = "0.3.2"

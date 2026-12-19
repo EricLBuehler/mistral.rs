@@ -598,6 +598,14 @@ impl QuantMethod for UnquantLinear {
                 };
                 Ok(Arc::new(crate::F8Q8Linear::from_weight(&w, b)?))
             }
+            Some(IsqType::AmaFloat) => crate::AmaFloatLayer::apply_isq_from_dense(
+                &self.w,
+                self.b.as_ref(),
+                &device,
+                n_quantized,
+                imatrix_weight,
+                guard,
+            ),
             None => {
                 let _acquired_quantize_guard = guard.acquire(&device);
                 // Ignore imatrix altogether
