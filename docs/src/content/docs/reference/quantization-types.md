@@ -207,7 +207,8 @@ depends on the build and GPU.
 ### AmaFloat
 
 Lossless compression of BF16 weights with [AmaFloat](https://github.com/AmaLS367/AmaFloat).
-Each weight's exponent is Huffman-coded and its sign and mantissa stay as they are, so the weights
+Each weight's high byte (sign and upper 7 exponent bits) is Huffman-coded and its low byte (lowest
+exponent bit and 7 mantissa bits) stays raw, so the weights
 take about two thirds of their BF16 size and decode back to the original bits exactly. Weights stay
 compressed in memory:
 
