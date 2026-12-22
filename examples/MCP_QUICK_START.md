@@ -171,8 +171,8 @@ ps aux | grep server-filesystem
 | **Postgres** | Database | `npm i -g @modelcontextprotocol/server-postgres` | SQL queries |
 
 > **Links to more servers:**
-> - [Brave Search](https://github.com/modelcontextprotocol/servers/tree/main/src/brave-search) - Web search capabilities
-> - [GitHub](https://github.com/modelcontextprotocol/servers/tree/main/src/github) - Repository access
+> - [Brave Search](https://github.com/modelcontextprotocol/servers-archived/tree/main/src/brave-search) - Web search capabilities
+> - [GitHub](https://github.com/github/github-mcp-server) - Repository access
 
 ### Transport Types
 | Transport | When to Use | Examples |
