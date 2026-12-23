@@ -33,7 +33,7 @@ If a model's `generation_config.json` sets `do_sample: false`, its default top-k
 
 **Top-p** (nucleus sampling) keeps the smallest set of top tokens whose probabilities add up to `p`. With `top_p: 0.9`, the model samples from the tokens that cover 90% of the probability. Lower values are stricter. `1.0` turns it off, and so does `0` or anything outside that range.
 
-**Min-p** drops tokens that are less likely than `min_p` times the top token's probability. With `min_p: 0.05`, a token survives only if it's at least 5% as likely as the best one. This adapts to the model's confidence: when one token dominates, few others survive, and when many are close, more do. `0` turns it off, and so does any value of 1 or more.
+**Min-p** drops tokens that are less likely than `min_p` times the top token's probability. With `min_p: 0.05`, a token survives only if it's at least 5% as likely as the best one. This adapts to the model's confidence: when one token dominates, few others survive, and when many are close, more do. `0` turns it off, and so does any value of 1 or more. Min-p is described in [Nguyen et al. (2024)](https://arxiv.org/abs/2407.01082). A re-analysis, [Schaeffer et al. (2025)](https://arxiv.org/abs/2506.13681), found that min-p did not outperform baseline samplers such as top-p in quality or diversity.
 
 ## Application order
 
