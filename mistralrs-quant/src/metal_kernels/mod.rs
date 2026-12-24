@@ -5581,3 +5581,31 @@ pub fn call_softcap_swiglu(
     encoder.dispatch_thread_groups(groups, group_size);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REQUIRED_FUNCTIONS: [&str; 4] = [
+        "message_gate_down_float",
+        "paged_relative_sink_tile_float",
+        "paged_relative_sink_tile_half",
+        "paged_relative_sink_tile_bfloat",
+    ];
+
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn runtime_quant_library_exports_required_functions() -> candle_core::Result<()> {
+        let device = candle_core::Device::new_metal(0)?;
+        let raw = device.as_metal_device()?.device();
+        let library =
+            mistralrs_metal_compile::compile_runtime_library(raw, &QUANT_METAL_SOURCE_SET)
+                .map_err(candle_core::Error::msg)?;
+        for name in REQUIRED_FUNCTIONS {
+            library.get_function(name, None).map_err(|e| {
+                candle_core::Error::msg(format!("Missing quant Metal function {name}: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+}

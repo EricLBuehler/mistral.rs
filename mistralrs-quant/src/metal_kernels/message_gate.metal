@@ -10,8 +10,9 @@ kernel void message_gate_down_float(
     constant float &eps [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]],
     uint3 group [[threadgroup_position_in_grid]],
-    uint tg_size [[threads_per_threadgroup]],
+    uint3 tg_size3 [[threads_per_threadgroup]],
     threadgroup float *sums [[threadgroup(0)]]) {
+  const uint tg_size = tg_size3.x;
   const ulong base = (ulong)group.y * width;
   const ulong down = (ulong)group.x * 2 * width;
 
