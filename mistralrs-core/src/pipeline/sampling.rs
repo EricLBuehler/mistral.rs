@@ -1831,6 +1831,58 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn harmony_without_reasoning_budget_does_not_stop_on_channel_markers() {
+        use crate::reasoning_parsers::budget::HARMONY_NONTERMINAL_TOKENS;
+        const MODEL_LEN: usize = 1024;
+        const RETURN: &str = "<|return|>";
+        const CALL: &str = "<|call|>";
+        let tokenizer = budget_test_tokenizer(
+            &HARMONY_NONTERMINAL_TOKENS
+                .iter()
+                .copied()
+                .chain(["assistant", "analysis", "final", "Paris", RETURN, CALL])
+                .collect::<Vec<_>>(),
+        );
+        let mut seq = terminal_test_sequence(vec![], None, false);
+        seq.enable_harmony_reasoning_budget();
+        seq.configure_reasoning_tokenizer(&tokenizer);
+        let eos = HARMONY_NONTERMINAL_TOKENS
+            .iter()
+            .copied()
+            .chain([RETURN, CALL])
+            .map(|text| tokenizer.token_to_id(text).unwrap())
+            .collect::<Vec<_>>();
+        for text in [
+            "<|channel|>",
+            "analysis",
+            "<|message|>",
+            "Paris",
+            "<|end|>",
+            "<|start|>",
+            "assistant",
+            "<|channel|>",
+            "final",
+            "<|message|>",
+            "Paris",
+        ] {
+            let token = tokenizer.token_to_id(text).unwrap();
+            assert_eq!(seq.is_done(token, Some(&eos), MODEL_LEN), None);
+            seq.observe_reasoning_token(text.as_bytes(), text.starts_with("<|"));
+        }
+        assert_eq!(seq.reasoning_tokens(), Some(1));
+        for terminal in [RETURN, CALL] {
+            assert_eq!(
+                seq.is_done(
+                    tokenizer.token_to_id(terminal).unwrap(),
+                    Some(&eos),
+                    MODEL_LEN
+                ),
+                Some(StopReason::Eos)
+            );
+        }
+    }
+
     async fn sample_test_token(
         seq: &mut Sequence,
         fallback: Arc<std::sync::Mutex<Isaac64Rng>>,
