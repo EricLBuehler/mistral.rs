@@ -205,12 +205,12 @@ struct TokenBudget {
     max_tokens: usize,
     tokenizer: Arc<Tokenizer>,
     forced_tokens: std::vec::IntoIter<u32>,
-    nonterminal_tokens: Vec<u32>,
 }
 
 pub(crate) struct ReasoningBudget {
     parser: BudgetParser,
     limit: Option<TokenBudget>,
+    nonterminal_tokens: Vec<u32>,
     reasoning_tokens: usize,
     pending_delimiter_tokens: usize,
 }
@@ -220,6 +220,7 @@ impl ReasoningBudget {
         Self {
             parser: BudgetParser::Tag(Box::new(parser)),
             limit: None,
+            nonterminal_tokens: Vec::new(),
             reasoning_tokens: 0,
             pending_delimiter_tokens: 0,
         }
@@ -229,6 +230,7 @@ impl ReasoningBudget {
         Self {
             parser: BudgetParser::Harmony(HarmonyBudgetState::new(prompt)),
             limit: None,
+            nonterminal_tokens: Vec::new(),
             reasoning_tokens: 0,
             pending_delimiter_tokens: 0,
         }
@@ -238,6 +240,7 @@ impl ReasoningBudget {
         Self {
             parser: BudgetParser::Inkling(InklingBudgetState::new(prompt)),
             limit: None,
+            nonterminal_tokens: Vec::new(),
             reasoning_tokens: 0,
             pending_delimiter_tokens: 0,
         }
@@ -254,20 +257,15 @@ impl ReasoningBudget {
                 "reasoning_max_tokens / thinking.budget_tokens cannot encode this model's end-of-thinking marker"
             );
         }
+        self.configure_special_tokens(&tokenizer);
         // Inkling skips its tool calls without a thinking message, so zero only selects effort "none".
         if max_tokens == 0 && matches!(self.parser, BudgetParser::Inkling(_)) {
             return Ok(());
         }
-        self.configure_special_tokens(&tokenizer);
-        let nonterminal_tokens = nonterminal_tokens
-            .iter()
-            .map(|text| tokenizer.token_to_id(text).expect("validated marker"))
-            .collect();
         self.limit = Some(TokenBudget {
             max_tokens,
             tokenizer,
             forced_tokens: Vec::new().into_iter(),
-            nonterminal_tokens,
         });
         Ok(())
     }
@@ -295,15 +293,25 @@ impl ReasoningBudget {
     }
 
     pub(crate) fn ignores_eos(&self, token: u32) -> bool {
-        self.limit
-            .as_ref()
-            .is_some_and(|limit| limit.nonterminal_tokens.contains(&token))
+        self.nonterminal_tokens.contains(&token)
     }
 
     pub(crate) fn configure_special_tokens(&mut self, tokenizer: &tokenizers::Tokenizer) {
         if let BudgetParser::Tag(parser) = &mut self.parser {
             parser.configure_special_tokens(tokenizer);
         }
+        self.nonterminal_tokens = self
+            .parser
+            .nonterminal_tokens()
+            .iter()
+            .filter_map(|text| {
+                tokenizer.token_to_id(text).filter(|&id| {
+                    tokenizer
+                        .encode(*text, false)
+                        .is_ok_and(|encoded| encoded.get_ids() == [id])
+                })
+            })
+            .collect();
     }
 
     #[cfg(feature = "cuda")]
@@ -658,6 +666,10 @@ mod tests {
 
         let mut uncapped = ReasoningBudget::new_inkling("");
         uncapped.set_limit(0, tokenizer.clone()).unwrap();
+        for &id in &ids {
+            assert!(uncapped.ignores_eos(id));
+        }
+        assert!(!uncapped.ignores_eos(tokenizer.token_to_id(EOS).unwrap()));
         observe(&mut uncapped, INKLING_MESSAGE_START);
         observe(&mut uncapped, INKLING_THINKING_START);
         assert_eq!(uncapped.next_token().unwrap(), None);
