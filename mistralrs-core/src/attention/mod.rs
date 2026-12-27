@@ -52,6 +52,46 @@ impl AttentionMask {
 mod backends;
 mod layer;
 
+#[cfg(feature = "metal")]
+const CANDLE_VECTOR_SDPA_THREADS: usize = 1024;
+#[cfg(feature = "metal")]
+const CANDLE_VECTOR_SDPA_TWO_PASS_CONTEXT: usize = 1024;
+#[cfg(feature = "metal")]
+const CANDLE_VECTOR_SDPA_HAS_MASK: usize = 20;
+
+/// Candle launches single-pass vector SDPA without checking the pipeline limit, which 512-wide heads can exceed.
+#[cfg(feature = "metal")]
+fn candle_vector_sdpa_fits(q: &Tensor, head_dim: usize, context: usize) -> Result<bool> {
+    use candle_metal_kernels::{
+        metal::{ConstantValues, Value},
+        source::Source,
+    };
+
+    let Device::Metal(device) = q.device() else {
+        return Ok(true);
+    };
+    if head_dim != 512 || q.dim(2)? != 1 || context >= CANDLE_VECTOR_SDPA_TWO_PASS_CONTEXT {
+        return Ok(true);
+    }
+    let name = match q.dtype() {
+        DType::BF16 => "sdpa_vector_bfloat16_t_512",
+        DType::F16 => "sdpa_vector_float16_t_512",
+        DType::F32 => "sdpa_vector_float_512",
+        _ => return Ok(true),
+    };
+    let constants = ConstantValues::new(vec![(CANDLE_VECTOR_SDPA_HAS_MASK, Value::Bool(false))]);
+    let pipeline = device
+        .kernels()
+        .load_pipeline_with_constants(device.device(), Source::Sdpa, name, Some(constants))
+        .map_err(candle_core::Error::wrap)?;
+    Ok(pipeline.max_total_threads_per_threadgroup() >= CANDLE_VECTOR_SDPA_THREADS)
+}
+
+#[cfg(not(feature = "metal"))]
+fn candle_vector_sdpa_fits(_q: &Tensor, _head_dim: usize, _context: usize) -> Result<bool> {
+    Ok(true)
+}
+
 #[allow(unused)]
 pub(crate) use backends::cpu::fast_exp;
 #[cfg(feature = "cuda")]
@@ -563,6 +603,7 @@ impl Sdpa {
             && can_use_mask
             && metal_supports_mask
             && !(head_dim == 512 && seq_len > 8)
+            && candle_vector_sdpa_fits(q, head_dim, k.dim(2)?)?
         {
             let mask = match mask {
                 Some(mask) => Some(offset_free(mask)?.broadcast_as(tgt_mask_shape)?),

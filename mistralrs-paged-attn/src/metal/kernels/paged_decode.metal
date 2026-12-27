@@ -196,7 +196,8 @@ template <typename T, int HEAD_DIM, int GQA>
 // Adapted from Candle's MLX-derived sdpa_vector; licensed under Apache-2.0.
 // Copyright (c) 2023 Apple Inc. https://github.com/ml-explore/mlx
 template <typename T, int HEAD_DIM>
-[[kernel]] void
+[[kernel, max_total_threads_per_threadgroup(PD_SHORT_SIMDS *
+                                            PD_SIMD_WIDTH)]] void
 paged_decode_short(device T *out [[buffer(0)]], const device T *q [[buffer(4)]],
                    const device T *k_cache [[buffer(5)]],
                    const device T *v_cache [[buffer(6)]],

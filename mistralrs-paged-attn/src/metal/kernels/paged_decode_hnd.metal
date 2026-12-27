@@ -259,8 +259,11 @@ instantiate_paged_decode_heads(bfloat16_t) instantiate_paged_decode_heads(half)
 
     // Adapted from Candle's MLX-derived sdpa_vector; licensed under Apache-2.0.
     // Copyright (c) 2023 Apple Inc. https://github.com/ml-explore/mlx
+    // Without the attribute, wide heads can use enough registers to lower the pipeline limit below this launch size.
     template <typename T, int HEAD_DIM>
-    [[kernel]] void paged_decode_hnd_short(
+    [[kernel, max_total_threads_per_threadgroup(PD_SHORT_SIMDS *
+                                                PD_SIMD_WIDTH)]] void
+    paged_decode_hnd_short(
         device T *out [[buffer(0)]], const device T *q [[buffer(4)]],
         const device T *k_cache [[buffer(5)]],
         const device T *v_cache [[buffer(6)]],
@@ -495,7 +498,8 @@ template <typename T, int HEAD_DIM>
 }
 
 template <typename T, int D>
-[[kernel]] void
+[[kernel, max_total_threads_per_threadgroup(PD_SHORT_SIMDS *
+                                            PD_SIMD_WIDTH)]] void
 paged_decode_hnd_split_reduce(device T *out [[buffer(0)]],
                               const device float *sums [[buffer(1)]],
                               const device float *maxs [[buffer(2)]],
