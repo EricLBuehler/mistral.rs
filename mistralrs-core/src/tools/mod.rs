@@ -306,7 +306,11 @@ impl ToolCallingMatcher {
         if self.preferred_tool_call_format == Some(ToolCallFormat::Flint) {
             parsers::flint::coerce_arguments(self.tools.as_deref().map(Vec::as_slice), &mut calls)?;
         } else if let Some(tools) = self.tools.as_deref() {
-            coerce_arguments_by_schema(tools, &mut calls)?;
+            if is_minicpm5 {
+                parsers::minicpm5_values::coerce_arguments(tools, &mut calls)?;
+            } else {
+                coerce_arguments_by_schema(tools, &mut calls)?;
+            }
         }
 
         // Filter out hallucinated tool names.

@@ -95,7 +95,7 @@ The checkpoint sets its own sampling defaults: temperature 1.0, top-p 0.95, and 
 
 ## MiniCPM5
 
-`openbmb/MiniCPM5-1B` uses the Llama architecture and loads from safetensors or GGUF. mistral.rs detects its tool-call format from the chat template in the checkpoint. Constrained decoding covers tool and argument names but not argument values, even with `strict: true`, so validate values in your own code.
+`openbmb/MiniCPM5-1B` uses the Llama architecture and loads from safetensors or GGUF. mistral.rs detects its tool-call format from the chat template in the checkpoint. Constrained decoding covers tool and argument names but not argument values, even with `strict: true`, and a value that does not match its declared type arrives as the model wrote it, so validate values in your own code.
 
 ## MoE models and MoQE
 

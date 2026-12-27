@@ -2,6 +2,7 @@
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
 use serde_json::{json, Map, Value};
 
+use super::minicpm5_values::decode_entities;
 use crate::Tool;
 
 const FUNCTION_START: &str = "<function";
@@ -24,17 +25,17 @@ fn split_name(text: &str) -> Option<(&str, &str)> {
     (!name.is_empty() && !name.contains(['"', '<'])).then_some((name, rest))
 }
 
-fn split_value(text: &str) -> Option<(&str, &str)> {
+fn split_value(text: &str) -> Option<(String, &str)> {
     if let Some(cdata) = text.strip_prefix(CDATA_OPEN) {
         let (value, rest) = cdata.split_once(CDATA_CLOSE)?;
-        return Some((value, rest.strip_prefix(PARAM_CLOSE)?));
+        return Some((value.to_string(), rest.strip_prefix(PARAM_CLOSE)?));
     }
     let (value, rest) = text.split_once(PARAM_CLOSE)?;
     // Raw code may hold `<`, but one of our own tags means that a closing tag is missing
     let has_call_tag = [PARAM_OPEN, FUNCTION_OPEN, FUNCTION_CLOSE]
         .iter()
         .any(|tag| value.contains(tag));
-    (!has_call_tag).then_some((value, rest))
+    (!has_call_tag).then(|| (decode_entities(value), rest))
 }
 
 fn split_call(text: &str) -> Option<(Value, &str)> {

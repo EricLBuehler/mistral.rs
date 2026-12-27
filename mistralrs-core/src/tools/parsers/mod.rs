@@ -14,6 +14,7 @@ pub(crate) mod inkling;
 mod liquid;
 mod llama;
 pub(super) mod minicpm5;
+pub(super) mod minicpm5_values;
 mod mistral_nemo;
 mod qwen;
 
