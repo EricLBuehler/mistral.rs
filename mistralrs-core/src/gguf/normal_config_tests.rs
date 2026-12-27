@@ -1,5 +1,6 @@
 use super::*;
 use crate::models;
+use crate::pipeline::flatten_rope_parameters;
 use serde::de::DeserializeOwned;
 use std::collections::HashSet;
 use strum::IntoEnumIterator;
@@ -1261,4 +1262,95 @@ fn external_config_architecture_errors_are_actionable() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("text_config"));
+}
+
+// No model defaults to these, so a dropped value shows up.
+const THETA: f64 = 123456.0;
+const PARTIAL_FACTOR: f64 = 0.375;
+
+fn nested_rope_config(mut config: JsonValue) -> String {
+    let fields = config.as_object_mut().unwrap();
+    let mut rope = match fields.remove("rope_scaling") {
+        Some(JsonValue::Object(scaling)) => scaling,
+        _ => serde_json::Map::from_iter([("rope_type".to_string(), json!("default"))]),
+    };
+    for key in ["rope_theta", "partial_rotary_factor"] {
+        if let Some(value) = fields.remove(key) {
+            rope.insert(key.to_string(), value);
+        }
+    }
+    // Transformers 5 writes only the newer name.
+    if let Some(rope_type) = rope.remove("type") {
+        rope.insert("rope_type".to_string(), rope_type);
+    }
+    fields.insert("rope_parameters".to_string(), JsonValue::Object(rope));
+    config.to_string()
+}
+
+// Drops `rope_parameters` so only the flattened fields count, and HunYuan's unordered map of unknown keys.
+fn config_repr(loader: &NormalLoaderType, config: &JsonValue) -> String {
+    let mut config = config.clone();
+    config.as_object_mut().unwrap().remove("rope_parameters");
+    let config = loader.loader().get_config_repr(&config.to_string());
+    let config = config.unwrap_or_else(|error| panic!("{loader}: {error}"));
+    let repr = format!("{config:?}");
+    repr.split(", _extra: ").next().unwrap().to_string()
+}
+
+fn assert_rope_layouts_agree(loader: &NormalLoaderType, flat: JsonValue) {
+    let expected = config_repr(loader, &flat);
+    assert!(expected.contains("rope_theta: 123456.0"), "{loader}");
+    let flattened = flatten_rope_parameters(&nested_rope_config(flat)).unwrap();
+    assert_eq!(flatten_rope_parameters(&flattened).unwrap(), flattened);
+    let flattened = serde_json::from_str(&flattened).unwrap();
+    assert_eq!(config_repr(loader, &flattened), expected);
+}
+
+fn old_rope_config(loader: &NormalLoaderType) -> Option<JsonValue> {
+    let (_, metadata, tensors) = default_fixture(loader);
+    let mut config = synthesize_normal_config_value(loader, &metadata, &tensors).unwrap();
+    config.get("rope_theta")?;
+    config["rope_theta"] = json!(THETA);
+    if config.get("partial_rotary_factor").is_some() {
+        config["partial_rotary_factor"] = json!(PARTIAL_FACTOR);
+    }
+    Some(config)
+}
+
+#[test]
+fn text_models_read_both_layouts_alike() {
+    let mut flat = 0;
+    for loader in NormalLoaderType::iter() {
+        if let Some(config) = old_rope_config(&loader) {
+            assert_rope_layouts_agree(&loader, config);
+            flat += 1;
+        }
+    }
+    assert!(flat > 20, "{flat}");
+}
+
+#[test]
+fn scaled_text_models_read_both_layouts_alike() {
+    let llama3 = json!({
+        "rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+        "original_max_position_embeddings": 32
+    });
+    let yarn = json!({
+        "type": "yarn", "rope_type": "yarn", "factor": 2.0, "beta_fast": 32.0, "beta_slow": 1.0,
+        "mscale": 0.7, "mscale_all_dim": 0.7, "original_max_position_embeddings": 32
+    });
+    let longrope = json!({"type": "longrope", "short_factor": [1.0], "long_factor": [2.0]});
+    for (loader, scaling) in [
+        (NormalLoaderType::Llama, &llama3),
+        (NormalLoaderType::SmolLm3, &llama3),
+        (NormalLoaderType::DeepSeekV2, &yarn),
+        (NormalLoaderType::DeepSeekV3, &yarn),
+        (NormalLoaderType::GptOss, &yarn),
+        (NormalLoaderType::Phi3, &longrope),
+    ] {
+        let mut config = old_rope_config(&loader).unwrap();
+        config["rope_scaling"] = scaling.clone();
+        assert!(config_repr(&loader, &config).contains("rope_scaling: Some("));
+        assert_rope_layouts_agree(&loader, config);
+    }
 }

@@ -17,13 +17,19 @@ pub struct RopeScalingConfig {
     pub mscale: Option<f64>,
     #[serde(default)]
     pub mscale_all_dim: Option<f64>,
-    #[serde(rename = "type", alias = "rope_type")]
-    pub rope_type: String,
+    #[serde(default)]
+    pub rope_type: Option<String>,
+    #[serde(default, rename = "type")]
+    pub legacy_rope_type: Option<String>,
 }
 
 impl RopeScalingConfig {
     pub fn effective_theta(&self, base_theta: f64, head_dim: usize) -> Result<f64> {
-        match self.rope_type.as_str() {
+        let rope_type = self.rope_type.as_ref().or(self.legacy_rope_type.as_ref());
+        let Some(rope_type) = rope_type else {
+            candle_core::bail!("HunYuan RoPE scaling has no type")
+        };
+        match rope_type.as_str() {
             "default" => Ok(base_theta),
             "dynamic" => {
                 let Some(alpha) = self.alpha.filter(|alpha| alpha.is_finite() && *alpha > 0.0)
@@ -71,7 +77,8 @@ mod tests {
             factor,
             mscale: None,
             mscale_all_dim: None,
-            rope_type: rope_type.to_string(),
+            rope_type: Some(rope_type.to_string()),
+            legacy_rope_type: None,
         }
     }
 
@@ -100,5 +107,19 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("without a positive alpha"));
+    }
+
+    #[test]
+    fn type_may_use_either_name_or_both() {
+        for config in [
+            r#"{"type": "dynamic", "alpha": 1.0}"#,
+            r#"{"rope_type": "dynamic", "alpha": 1.0}"#,
+            r#"{"type": "dynamic", "rope_type": "dynamic", "alpha": 1.0}"#,
+        ] {
+            let scaling: RopeScalingConfig = serde_json::from_str(config).unwrap();
+            assert_eq!(scaling.effective_theta(500.0, 64).unwrap(), 500.0);
+        }
+        let untyped: RopeScalingConfig = serde_json::from_str(r#"{"alpha": 1.0}"#).unwrap();
+        assert!(untyped.effective_theta(500.0, 64).is_err());
     }
 }

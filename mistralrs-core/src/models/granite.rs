@@ -51,7 +51,9 @@ serde_default_fn!(String, default_position_embedding_type, "rope".to_string());
 #[serde(rename_all = "lowercase")]
 pub enum GraniteLayerType {
     #[default]
+    #[serde(alias = "full_attention")]
     Attention,
+    #[serde(alias = "linear_attention")]
     Mamba,
 }
 
@@ -2636,6 +2638,22 @@ mod tests {
                 device,
             )?,
         })
+    }
+
+    #[test]
+    fn layer_types_accept_transformers_5_names() {
+        let layers: Vec<GraniteLayerType> =
+            serde_json::from_str(r#"["linear_attention", "full_attention", "mamba", "attention"]"#)
+                .unwrap();
+        assert!(matches!(
+            layers[..],
+            [
+                GraniteLayerType::Mamba,
+                GraniteLayerType::Attention,
+                GraniteLayerType::Mamba,
+                GraniteLayerType::Attention
+            ]
+        ));
     }
 
     #[test]
