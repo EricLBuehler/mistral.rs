@@ -416,8 +416,6 @@ pub(crate) fn afq_mm_op(
                 Some(rhs_indices) => rhs_indices.clone(),
                 None => make_dummy_indices(w)?,
             };
-            assert_eq!(lhs_indices.layout().start_offset(), 0);
-            assert_eq!(rhs_indices.layout().start_offset(), 0);
             if lhs_indices.dtype() != DType::U32 || rhs_indices.dtype() != DType::U32 {
                 candle_core::bail!("lhs and rhs indices must be u32.")
             }
@@ -439,6 +437,8 @@ pub(crate) fn afq_mm_op(
             let Storage::Metal(ri_s) = &*ri_s else {
                 candle_core::bail!("expected metal")
             };
+
+            let id_offset = |ids: &Tensor| ids.layout().start_offset() * DType::U32.size_in_bytes();
 
             let mut out_shape = lhs_indices.dims().to_vec();
             out_shape.push(x.dim(D::Minus2)?);
@@ -468,7 +468,10 @@ pub(crate) fn afq_mm_op(
                 biases.stride(),
                 &output,
                 &out_shape,
-                Some((li_s.buffer(), ri_s.buffer())),
+                Some((
+                    (li_s.buffer(), id_offset(&lhs_indices)),
+                    (ri_s.buffer(), id_offset(&rhs_indices)),
+                )),
                 Some(lhs_indices.dims()),
                 Some((lhs_indices.stride(), rhs_indices.stride())),
                 transpose,
