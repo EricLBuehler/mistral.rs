@@ -274,7 +274,7 @@ impl MoeMlp {
         // Compute mask for sparsity
         let selected_experts = scores.argmax_keepdim(D::Minus1)?;
         let mask_logits_threshold = scores.gather(&selected_experts, D::Minus1)?;
-        let factor = scores.abs()?.broadcast_minimum(&mask_logits_threshold)?;
+        let factor = scores.abs()?.broadcast_maximum(&mask_logits_threshold)?;
         let mask_logits_threshold = mask_logits_threshold
             .broadcast_sub(scores)?
             .broadcast_div(&factor)?
@@ -299,7 +299,7 @@ impl MoeMlp {
         // Compute mask for sparsity
         let selected_experts_top2 = masked_scores.argmax_keepdim(D::Minus1)?;
         let mask_logits_threshold = masked_scores.gather(&selected_experts_top2, D::Minus1)?;
-        let factor = scores.abs()?.broadcast_minimum(&mask_logits_threshold)?;
+        let factor = scores.abs()?.broadcast_maximum(&mask_logits_threshold)?;
         let mask_logits_threshold = mask_logits_threshold
             .broadcast_sub(scores)?
             .broadcast_div(&factor)?
