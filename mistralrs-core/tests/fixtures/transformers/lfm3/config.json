@@ -1,0 +1,40 @@
+{
+  "architectures": [
+    "Lfm3ForCausalLM"
+  ],
+  "model_type": "lfm3",
+  "hidden_size": 24,
+  "intermediate_size": 40,
+  "num_hidden_layers": 3,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "vocab_size": 32,
+  "max_position_embeddings": 128,
+  "tie_word_embeddings": true,
+  "pad_token_id": 0,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "norm_eps": 1e-05,
+  "layer_types": [
+    "conv",
+    "full_attention",
+    "sliding_attention"
+  ],
+  "head_dim": 8,
+  "sliding_window": 8,
+  "rope_parameters": {
+    "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 500.0,
+      "partial_rotary_factor": 0.5
+    },
+    "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 100.0
+    }
+  },
+  "conv_bias": false,
+  "conv_L_cache": 4,
+  "use_sandwich_norm": true,
+  "use_attention_gate": true
+}

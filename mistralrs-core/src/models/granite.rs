@@ -1042,8 +1042,10 @@ impl MambaLayer {
         // Apply convolution: sum(conv_state * weight)
         // weight: (conv_dim, 1, kernel_size) -> squeeze to (conv_dim, kernel_size)
         let weight = self.conv1d_weight.squeeze(1)?;
-        let mut hidden_states_b_c =
-            (cache.conv_state.clone() * weight.unsqueeze(0)?)?.sum(candle_core::D::Minus1)?;
+        let mut hidden_states_b_c = cache
+            .conv_state
+            .broadcast_mul(&weight.unsqueeze(0)?)?
+            .sum(candle_core::D::Minus1)?;
 
         if let Some(ref bias) = self.conv1d_bias {
             hidden_states_b_c = hidden_states_b_c.broadcast_add(bias)?;
@@ -1209,7 +1211,9 @@ impl MambaLayer {
         let mut conv_outputs = Vec::with_capacity(seq_len);
         for i in 0..seq_len {
             let window = padded_t.narrow(2, i, self.conv_kernel_size)?;
-            let out = (window * weight.unsqueeze(0)?)?.sum(candle_core::D::Minus1)?;
+            let out = window
+                .broadcast_mul(&weight.unsqueeze(0)?)?
+                .sum(candle_core::D::Minus1)?;
             conv_outputs.push(out);
         }
         let mut hidden_states_b_c = Tensor::stack(&conv_outputs, 1)?; // (batch, seq_len, conv_dim)
@@ -1373,7 +1377,9 @@ impl MambaLayer {
                 ssm_state = ssm_state.broadcast_mul(&da)?.broadcast_add(&dbx)?;
 
                 // Output: y = state @ C^T
-                let y_t = ssm_state.matmul(&c_t.unsqueeze(3)?)?.squeeze(3)?;
+                let y_t = ssm_state
+                    .matmul(&c_t.unsqueeze(3)?.contiguous()?)?
+                    .squeeze(3)?;
 
                 // D skip connection
                 let d_expanded = d_coeff.unsqueeze(0)?.unsqueeze(2)?.expand((
