@@ -258,7 +258,7 @@ impl RotaryEmbedding {
     fn new(config: &RotaryConfig<'_>, layer_type: LayerType, device: &Device) -> Result<Self> {
         let cfg = config.model;
         let params = cfg.rope(layer_type);
-        if params.rope_type != "default" && !params.rope_type.is_empty() {
+        if !matches!(params.rope_type.as_str(), "" | "default" | "proportional") {
             candle_core::bail!("LFM3 RoPE type `{}` is not supported", params.rope_type);
         }
         let head_dim = cfg.head_dim();
