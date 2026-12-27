@@ -289,7 +289,7 @@ fn cache_pipeline_key(name: String, scales: bool, hnd: bool) -> PipelineKey {
     PipelineKey {
         name,
         constants: Some(ConstantValues::new(vec![
-            (10, Value::Bool(scales)),
+            (30, Value::Bool(scales)),
             (CACHE_LAYOUT_CONSTANT, Value::Bool(hnd)),
         ])),
     }
