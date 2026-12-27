@@ -179,7 +179,6 @@ fn allowed_types(schema: &Value, root: &Value, refs: &mut HashMap<String, Types>
         .reduce(|left, right| &left & &right)
 }
 
-/// Rewrites a Python literal, such as `['a', True]`, as JSON.
 fn python_literal(raw: &str) -> Option<Value> {
     let mut json = String::new();
     let mut open = Vec::new();

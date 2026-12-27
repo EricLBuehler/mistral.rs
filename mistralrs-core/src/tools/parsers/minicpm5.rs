@@ -60,7 +60,7 @@ fn ends_in_partial_opener(text: &str) -> bool {
         .is_some_and(|start| FUNCTION_OPEN.starts_with(&text[start..]))
 }
 
-/// Returns the calls as JSON plus the text around them; one malformed call rejects the whole message.
+/// Returns `(calls_json, surrounding_text)`; one malformed call rejects the whole message.
 pub(in crate::tools) fn extract(message: &str) -> Option<(String, String)> {
     let mut rest = message;
     let mut calls = Vec::new();
