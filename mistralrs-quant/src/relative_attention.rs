@@ -1348,23 +1348,37 @@ mod tests {
         #[test]
         fn uncovered_shapes_are_declined() -> Result<()> {
             let device = Device::new_metal(0)?;
-            let plan = PagedPrefillPlan::new(&[], 1, &device)?;
-            let query = Tensor::zeros((1, 4, 256), DType::F16, &device)?;
-            let cache = Tensor::zeros((1, 4, 32, 256), DType::F16, &device)?;
-            let attention = PagedPrefillAttention {
-                query: &query,
-                key_cache: &cache,
-                value_cache: &cache,
-                layout: PagedKvLayout::Hnd,
-                block_tables: &Tensor::zeros((1, 1), DType::U32, &device)?,
-                plan: &plan,
-                rel: None,
-                sinks: None,
-                scale: 1.0,
-                window: None,
+            let sequence = PagedPrefillSequence {
+                first_token: 0,
+                queries: 1,
+                context: 0,
+                table_row: 0,
+            };
+            let plan = PagedPrefillPlan::new(&[sequence], 1, &device)?;
+            let supported = |heads, head_dim, cache_dtype, layout| -> Result<bool> {
+                let cache = Tensor::zeros((1, 4, 32, head_dim), cache_dtype, &device)?;
+                let attention = PagedPrefillAttention {
+                    query: &Tensor::zeros((1, heads, head_dim), DType::F16, &device)?,
+                    key_cache: &cache,
+                    value_cache: &cache,
+                    layout,
+                    block_tables: &Tensor::zeros((1, 1), DType::U32, &device)?,
+                    plan: &plan,
+                    rel: None,
+                    sinks: None,
+                    scale: 1.0,
+                    window: None,
+                };
+                Ok(attention.supported())
             };
             assert!(PagedPrefillPlan::available(&device));
-            assert!(!attention.supported());
+            assert!(supported(4, 128, DType::F16, PagedKvLayout::Hnd)?);
+            assert!(!supported(4, 256, DType::F16, PagedKvLayout::Hnd)?);
+            assert!(!supported(6, 128, DType::F16, PagedKvLayout::Hnd)?);
+            // the plan was built for one query head per kv head
+            assert!(!supported(8, 128, DType::F16, PagedKvLayout::Hnd)?);
+            assert!(!supported(4, 128, DType::BF16, PagedKvLayout::Hnd)?);
+            assert!(!supported(4, 128, DType::F16, PagedKvLayout::Standard)?);
             Ok(())
         }
     }

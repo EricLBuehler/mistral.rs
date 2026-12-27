@@ -10,6 +10,7 @@ use std::{collections::HashMap, ffi::c_void};
 pub mod utils;
 use utils::{EncoderProvider, RawBytesEncoder};
 
+const FP8_SCALES_CONSTANT: usize = 30;
 const CACHE_LAYOUT_CONSTANT: usize = 50;
 const PAGED_ATTENTION_THREADS: usize = 256;
 const PAGED_ATTENTION_SIMD_LANES: usize = 32;
@@ -48,6 +49,14 @@ pub enum MetalKernelError {
     DTypeMismatch { expected: Vec<DType>, got: DType },
     #[error("Failed to compile Metal shader: {0}")]
     CompilationError(String),
+    #[error(
+        "{kernel} needs {required} threads per threadgroup, but this device allows {available}"
+    )]
+    ThreadgroupTooLarge {
+        kernel: String,
+        required: usize,
+        available: usize,
+    },
 }
 
 impl<T> From<std::sync::PoisonError<T>> for MetalKernelError {
@@ -283,13 +292,33 @@ impl PipelineKey {
     ) -> Result<ComputePipeline, MetalKernelError> {
         kernels.load_pipeline_with_constants(device, self.name, self.constants)
     }
+
+    /// Launches above the pipeline limit give wrong output without an error unless Metal validation is on.
+    fn load_for_threads(
+        self,
+        kernels: &Kernels,
+        device: &Device,
+        required: usize,
+    ) -> Result<ComputePipeline, MetalKernelError> {
+        let kernel = self.name.clone();
+        let pipeline = self.load(kernels, device)?;
+        let available = pipeline.max_total_threads_per_threadgroup();
+        if available < required {
+            return Err(MetalKernelError::ThreadgroupTooLarge {
+                kernel,
+                required,
+                available,
+            });
+        }
+        Ok(pipeline)
+    }
 }
 
 fn cache_pipeline_key(name: String, scales: bool, hnd: bool) -> PipelineKey {
     PipelineKey {
         name,
         constants: Some(ConstantValues::new(vec![
-            (10, Value::Bool(scales)),
+            (FP8_SCALES_CONSTANT, Value::Bool(scales)),
             (CACHE_LAYOUT_CONSTANT, Value::Bool(hnd)),
         ])),
     }
@@ -373,7 +402,7 @@ impl AttentionPipelineKey {
             constants: Some(ConstantValues::new(vec![
                 (10, Value::Bool(self.partitioned)),
                 (20, Value::Bool(self.alibi)),
-                (30, Value::Bool(self.scales)),
+                (FP8_SCALES_CONSTANT, Value::Bool(self.scales)),
                 (40, Value::Bool(self.sinks)),
                 (CACHE_LAYOUT_CONSTANT, Value::Bool(self.hnd)),
             ])),
@@ -1301,7 +1330,7 @@ pub fn call_paged_decode_gqa(
     let pipeline = args
         .variant
         .pipeline_key(args.ty, args.head_size as usize, gqa as usize, args.hnd)
-        .load(kernels, device)?;
+        .load_for_threads(kernels, device, threads)?;
 
     let (exp_sums, max_logits, tmp_out) = match &args.partials {
         Some(p) => (p.exp_sums, p.max_logits, p.tmp_out),
@@ -1365,7 +1394,7 @@ pub fn call_paged_decode_gqa(
     if let Some(partials) = &args.partials {
         if matches!(args.variant, PagedDecodeVariant::Split) {
             let pipeline = split_reduce_pipeline_key(args.ty, args.head_size as usize)
-                .load(kernels, device)?;
+                .load_for_threads(kernels, device, PAGED_DECODE_SHORT_THREADS)?;
             let encoder = ep.encoder();
             let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
             encoder.set_compute_pipeline_state(&pipeline);

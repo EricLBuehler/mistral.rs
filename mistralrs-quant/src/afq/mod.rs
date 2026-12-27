@@ -844,6 +844,8 @@ mod tests {
     const GATHER_TOKENS: usize = 3;
     const GATHER_TOPK: usize = 2;
     const GATHER_IDS: [u32; GATHER_TOKENS * GATHER_TOPK] = [3, 1, 0, 2, 2, 3];
+    // Even a single id column of this many repeats is past the shared-route kernel's 64-route limit.
+    const GATHER_LARGE_REPEATS: usize = 22;
 
     fn stacked_gather_layer(bits: AfqBits) -> Result<AfqLayer> {
         let values = (0..GATHER_EXPERTS * GATHER_OUT * GATHER_IN)
@@ -959,6 +961,68 @@ mod tests {
         let device = Device::new_metal(0)?;
         check_stacked_gather(&device, DType::F16, 0.25)?;
         check_stacked_gather(&device, DType::BF16, 0.5)
+    }
+
+    fn check_stacked_gather_id_views(device: &Device, dtype: DType, tol: f32) -> Result<()> {
+        for bits in [AfqBits::Four, AfqBits::Eight] {
+            let cpu = stacked_gather_layer(bits)?;
+            let layer = AfqLayer::from_parts(
+                cpu.w_q.to_device(device)?,
+                cpu.scales.to_dtype(dtype)?.to_device(device)?,
+                cpu.biases.to_dtype(dtype)?.to_device(device)?,
+                None,
+                bits,
+                AfqGroupSize::Med,
+            );
+            let shared = gather_input(GATHER_TOKENS)?;
+            let reference = reference_gather(&layer, &shared, false)?;
+            for repeats in [1, GATHER_LARGE_REPEATS] {
+                let tokens = GATHER_TOKENS * repeats;
+                let ids =
+                    Tensor::from_vec(GATHER_IDS.repeat(repeats), (tokens, GATHER_TOPK), device)?;
+                let x = shared
+                    .repeat((repeats, 1))?
+                    .reshape((tokens, 1, GATHER_IN))?
+                    .to_dtype(dtype)?
+                    .to_device(device)?;
+                let expected = reference.repeat((repeats, 1, 1))?;
+                for (start, len) in [
+                    (0, 1),
+                    (1, 1),
+                    (tokens - 1, 1),
+                    (0, tokens),
+                    (1, tokens - 1),
+                ] {
+                    let got = layer
+                        .gather_forward(&x.narrow(0, start, len)?, &ids.narrow(0, start, len)?)?;
+                    assert_close(&got, &expected.narrow(0, start, len)?, tol)?;
+                }
+                for route in 0..GATHER_TOPK {
+                    let got = layer.gather_forward(&x, &ids.narrow(1, route, 1)?)?;
+                    assert_close(&got, &expected.narrow(1, route, 1)?, tol)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stacked_gather_accepts_id_views_cpu() -> Result<()> {
+        check_stacked_gather_id_views(&Device::Cpu, DType::F32, 1e-3)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn stacked_gather_accepts_id_views_cuda() -> Result<()> {
+        check_stacked_gather_id_views(&Device::new_cuda(0)?, DType::F16, 0.25)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn stacked_gather_accepts_id_views_metal() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        check_stacked_gather_id_views(&device, DType::F32, 1e-3)?;
+        check_stacked_gather_id_views(&device, DType::F16, 0.25)
     }
 
     // One token keeps the per-route kernel, so this compares the shared-route kernel against it.

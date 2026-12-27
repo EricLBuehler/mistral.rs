@@ -1909,6 +1909,18 @@ mod decode {
     }
 
     #[test]
+    fn sdpa_decode_global_unmasked_matches_cpu_for_every_dtype() -> Result<()> {
+        for (dtype, tolerance) in [
+            (DType::BF16, BF16_ABS_TOL),
+            (DType::F16, F16_ABS_TOL),
+            (DType::F32, F16_ABS_TOL),
+        ] {
+            assert_decode_noop_mask_matches_cpu(dtype, tolerance, GEMMA_GLOBAL_DECODE_SHAPE)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sdpa_decode_batch_head_masks_match_cpu() -> Result<()> {
         use crate::{
             attention::{AttentionMask, Sdpa, SdpaParams},
