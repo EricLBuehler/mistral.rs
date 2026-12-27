@@ -11,7 +11,7 @@ To find a file's row, match the architecture column against the file's `general.
 
 | Model family | GGUF architecture |
 | --- | --- |
-| Llama, Mistral, Mixtral | `llama` |
+| Llama, MiniCPM5, Mistral, Mixtral | `llama` |
 | Mistral 3 text weights | `mistral3` |
 | Gemma | `gemma` |
 | Gemma 2 | `gemma2` |
