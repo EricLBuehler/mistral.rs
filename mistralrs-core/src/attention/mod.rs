@@ -2,7 +2,7 @@
 
 use crate::{attention::backends::cpu, pipeline::text_models_inputs_processor::FlashParams};
 
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor, D};
 
 /// Attention mask passed to [`Sdpa::run_attention`].
 ///
@@ -375,6 +375,17 @@ impl Sdpa {
         let do_causal = flash_params.is_some_and(|p| p.causal);
 
         if let AttentionMask::Custom(mask_tensor) = mask {
+            // Masks cover every past token, but a full sliding window has dropped the oldest keys.
+            let (mask_len, key_len) = (mask_tensor.dim(D::Minus1)?, k.dim(2)?);
+            let trimmed = (mask_len > key_len)
+                .then(|| {
+                    mask_tensor
+                        .narrow(D::Minus1, mask_len - key_len, key_len)?
+                        .contiguous()
+                })
+                .transpose()?;
+            let mask_tensor = trimmed.as_ref().unwrap_or(mask_tensor);
+
             if q.device().is_cpu() {
                 let q = q.transpose(1, 2)?;
                 let k = k.transpose(1, 2)?;
