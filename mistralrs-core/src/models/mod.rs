@@ -24,5 +24,7 @@ pub(crate) mod qwen2;
 pub(crate) mod qwen3;
 pub(crate) mod qwen3_moe;
 pub(crate) mod qwen3_next;
+#[cfg(test)]
+mod reference_tests;
 pub(crate) mod smollm3;
 pub(crate) mod starcoder2;
