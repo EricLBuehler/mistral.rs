@@ -726,7 +726,7 @@ impl ShortConv {
             new_col
         };
         let weight = self.conv.weight().squeeze(1)?.unsqueeze(0)?;
-        let mut conv_out = (conv_state.clone() * weight)?.sum(D::Minus1)?;
+        let mut conv_out = conv_state.broadcast_mul(&weight)?.sum(D::Minus1)?;
         if let Some(bias) = self.conv.bias() {
             conv_out = conv_out.broadcast_add(&bias.reshape((1, bias.dim(0)?))?)?;
         }
@@ -740,7 +740,7 @@ impl ShortConv {
         batch_kind: RecurrentBatchKind,
         use_existing_state: bool,
     ) -> Result<Tensor> {
-        let (_, seq_len, hidden) = x.dims3()?;
+        let (batch, seq_len, hidden) = x.dims3()?;
         let projected = self.in_proj.forward(x)?.transpose(1, 2)?;
         let b_proj = projected.narrow(1, 0, hidden)?;
         let c_proj = projected.narrow(1, hidden, hidden)?;
@@ -758,7 +758,10 @@ impl ShortConv {
                 .narrow(2, 0, seq_len)?
         };
 
-        let y = (c_proj * conv_out)?.transpose(1, 2)?.contiguous()?;
+        // Not contiguous(), which keeps strides that Candle's CPU matmul misreads for one-token batches.
+        let y = (c_proj * conv_out)?
+            .transpose(1, 2)?
+            .reshape((batch, seq_len, hidden))?;
         self.out_proj.forward(&y)
     }
 
@@ -1265,7 +1268,8 @@ impl Model {
                     let mut conv_state = pool.gather_conv_state(&indices)?;
                     let use_existing_state = recurrent_metadata.batch_kind()
                         == RecurrentBatchKind::Decode
-                        || !ctx.is_first_prompt_chunk();
+                        || !ctx.is_first_prompt_chunk()
+                        || ctx.seqlen_offsets().iter().any(|offset| *offset > 0);
                     x = layer.forward_conv(
                         &x,
                         &mut conv_state,
