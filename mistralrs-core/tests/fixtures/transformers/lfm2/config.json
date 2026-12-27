@@ -1,0 +1,28 @@
+{
+  "architectures": [
+    "Lfm2ForCausalLM"
+  ],
+  "model_type": "lfm2",
+  "hidden_size": 24,
+  "intermediate_size": 40,
+  "num_hidden_layers": 2,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "vocab_size": 32,
+  "max_position_embeddings": 128,
+  "tie_word_embeddings": true,
+  "norm_eps": 1e-05,
+  "layer_types": [
+    "conv",
+    "full_attention"
+  ],
+  "rope_parameters": {
+    "rope_type": "default",
+    "rope_theta": 500.0
+  },
+  "conv_bias": false,
+  "conv_L_cache": 3,
+  "block_multiple_of": 8,
+  "block_ffn_dim_multiplier": 1.0,
+  "block_auto_adjust_ff_dim": true
+}

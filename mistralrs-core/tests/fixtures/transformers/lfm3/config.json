@@ -21,11 +21,12 @@
     "sliding_attention"
   ],
   "head_dim": 8,
-  "sliding_window": 64,
+  "sliding_window": 8,
   "rope_parameters": {
     "full_attention": {
-      "rope_type": "default",
-      "rope_theta": 500.0
+      "rope_type": "proportional",
+      "rope_theta": 500.0,
+      "partial_rotary_factor": 0.5
     },
     "sliding_attention": {
       "rope_type": "default",

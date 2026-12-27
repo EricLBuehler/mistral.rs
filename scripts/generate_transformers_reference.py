@@ -57,7 +57,7 @@ DEEPSEEK = MOE | {
     "q_lora_rank": 12,
     "qk_rope_head_dim": 4,
     "qk_nope_head_dim": 4,
-    "v_head_dim": 8,
+    "v_head_dim": 6,
 }
 GATED_DELTA_NET = {
     "layer_types": ["linear_attention", "full_attention"],
@@ -69,6 +69,28 @@ GATED_DELTA_NET = {
     "linear_num_value_heads": 4,
     # No seed is stable enough with 1e-6.
     "rms_norm_eps": 1e-3,
+}
+MAMBA = {
+    "layer_types": ["mamba", "attention"],
+    "shared_intermediate_size": 40,
+    "position_embedding_type": "rope",
+    "mamba_n_heads": 4,
+    "mamba_d_head": 12,
+    "mamba_d_state": 8,
+    "mamba_d_conv": 4,
+    "mamba_expand": 2,
+    "mamba_n_groups": 1,
+    "mamba_conv_bias": True,
+    "mamba_proj_bias": False,
+    "mamba_chunk_size": 16,
+}
+LFM2 = {
+    "norm_eps": 1e-5,
+    "layer_types": ["conv", "full_attention"],
+    "rope_parameters": {"rope_type": "default", "rope_theta": 500.0},
+    "conv_bias": False,
+    "conv_L_cache": 3,
+    "tie_word_embeddings": True,
 }
 QWEN = {
     "head_dim": 8,
@@ -102,6 +124,9 @@ CONFIGS = {
         },
     ),
     "mistral": model_config("MistralForCausalLM", "mistral", {"sliding_window": None}),
+    "mistral_sliding": model_config(
+        "MistralForCausalLM", "mistral", {"sliding_window": 8}
+    ),
     "gemma": model_config(
         "GemmaForCausalLM",
         "gemma",
@@ -121,7 +146,7 @@ CONFIGS = {
             "head_dim": 8,
             "attention_bias": False,
             "tie_word_embeddings": True,
-            "sliding_window": 64,
+            "sliding_window": 8,
             "layer_types": ["sliding_attention", "full_attention"],
             "attn_logit_softcapping": 50.0,
             "final_logit_softcapping": 30.0,
@@ -132,6 +157,18 @@ CONFIGS = {
         "MixtralForCausalLM",
         "mixtral",
         {"num_experts_per_tok": 2, "num_local_experts": 4, "sliding_window": None},
+    ),
+    "phi2": model_config(
+        "PhiForCausalLM",
+        "phi",
+        {
+            "hidden_act": "gelu_new",
+            "hidden_size": 32,
+            "layer_norm_eps": 1e-5,
+            "partial_rotary_factor": 0.5,
+            "qk_layernorm": False,
+        },
+        without=("rms_norm_eps",),
     ),
     "phi3": model_config(
         "Phi3ForCausalLM",
@@ -151,6 +188,20 @@ CONFIGS = {
                 "short_factor": [1.0, 1.1, 1.2],
                 "long_factor": [1.5, 2.0, 3.0],
             },
+        },
+    ),
+    "phi3_5_moe": model_config(
+        "PhiMoEForCausalLM",
+        "phimoe",
+        {
+            "sliding_window": None,
+            "original_max_position_embeddings": 128,
+            "lm_head_bias": True,
+            "attention_bias": True,
+            "num_local_experts": 4,
+            "num_experts_per_tok": 2,
+            "router_jitter_noise": 0.0,
+            "input_jitter_noise": 0.0,
         },
     ),
     "qwen2": model_config(
@@ -283,6 +334,50 @@ CONFIGS = {
         },
         without=("rope_theta",),
     ),
+    "granite_hybrid": model_config(
+        "GraniteMoeHybridForCausalLM",
+        "granitemoehybrid",
+        MAMBA,
+        {
+            "num_local_experts": 0,
+            "num_experts_per_tok": 0,
+            "attention_multiplier": 0.4,
+            "embedding_multiplier": 3.0,
+            "residual_multiplier": 0.7,
+            "logits_scaling": 0.5,
+        },
+    ),
+    "granite_hybrid_moe": model_config(
+        "GraniteMoeHybridForCausalLM",
+        "granitemoehybrid",
+        MAMBA,
+        {"num_local_experts": 4, "num_experts_per_tok": 2},
+    ),
+    "lfm2": model_config(
+        "Lfm2ForCausalLM",
+        "lfm2",
+        LFM2,
+        {
+            "block_multiple_of": 8,
+            "block_ffn_dim_multiplier": 1.0,
+            "block_auto_adjust_ff_dim": True,
+        },
+        without=("rms_norm_eps", "hidden_act", "rope_theta"),
+    ),
+    "lfm2_moe": model_config(
+        "Lfm2MoeForCausalLM",
+        "lfm2_moe",
+        LFM2,
+        MOE,
+        {
+            "num_dense_layers": 1,
+            "num_experts": 4,
+            "use_expert_bias": True,
+            "norm_topk_prob": True,
+            "routed_scaling_factor": 1.0,
+        },
+        without=("rms_norm_eps", "hidden_act", "rope_theta"),
+    ),
     "lfm3": model_config(
         "Lfm3ForCausalLM",
         "lfm3",
@@ -292,9 +387,13 @@ CONFIGS = {
             "num_hidden_layers": 3,
             "layer_types": ["conv", "full_attention", "sliding_attention"],
             "head_dim": 8,
-            "sliding_window": 64,
+            "sliding_window": 8,
             "rope_parameters": {
-                "full_attention": {"rope_type": "default", "rope_theta": 500.0},
+                "full_attention": {
+                    "rope_type": "proportional",
+                    "rope_theta": 500.0,
+                    "partial_rotary_factor": 0.5,
+                },
                 "sliding_attention": {"rope_type": "default", "rope_theta": 100.0},
             },
             "conv_bias": False,

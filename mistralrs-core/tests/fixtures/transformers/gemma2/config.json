@@ -17,7 +17,7 @@
   "hidden_activation": "gelu_pytorch_tanh",
   "head_dim": 8,
   "attention_bias": false,
-  "sliding_window": 64,
+  "sliding_window": 8,
   "layer_types": [
     "sliding_attention",
     "full_attention"

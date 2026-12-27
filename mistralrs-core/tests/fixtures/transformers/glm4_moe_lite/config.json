@@ -27,7 +27,7 @@
   "q_lora_rank": 12,
   "qk_rope_head_dim": 4,
   "qk_nope_head_dim": 4,
-  "v_head_dim": 8,
+  "v_head_dim": 6,
   "n_group": 1,
   "mlp_layer_types": [
     "dense",
