@@ -15,7 +15,8 @@ use crate::{
     matformer::{MatformerConfig, MatformerSliceConfig},
     paged_attention::ModelConfigLike,
     pipeline::{
-        isq::sanitize_quantized_weight_source_config, HfConfigOverrides, IsqModelLoader, ModelPaths,
+        flatten_rope_parameters, isq::sanitize_quantized_weight_source_config, HfConfigOverrides,
+        IsqModelLoader, ModelPaths,
     },
     utils::varbuilder_utils::{from_mmaped_safetensors, DeviceForLoadTensor},
     DeviceMapSetting, IsqOrganization, PagedAttentionConfig, Topology, TryIntoDType,
@@ -41,7 +42,10 @@ pub(crate) fn layered_model_config(layers: ModelConfigLayers<'_>) -> Result<Stri
         config
     };
     let config = match layers.overrides {
-        Some(overrides) => overrides.apply(&config)?,
+        // Applied again because an overridden old-style field must beat the flattened one.
+        Some(overrides) => {
+            overrides.apply(&flatten_rope_parameters(&overrides.apply(&config)?)?)?
+        }
         None => config,
     };
     if layers.mtp {
@@ -346,4 +350,54 @@ pub(crate) fn open_mapped_weights(
         Some(reader) => vb.with_uqff_reader(reader),
         None => vb,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{AdapterPaths, LocalModelPaths};
+    use serde_json::{json, Value};
+    use std::path::PathBuf;
+
+    #[test]
+    fn rope_parameters_are_flattened_and_user_overrides_win() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"rope_parameters": {"rope_theta": 500.0, "rope_type": "default"}}"#,
+        )?;
+        let paths = LocalModelPaths::<PathBuf> {
+            tokenizer_filename: PathBuf::new(),
+            config_filename: config_path,
+            template_filename: None,
+            filenames: Vec::new(),
+            adapter_paths: AdapterPaths::None,
+            gen_conf: None,
+            preprocessor_config: None,
+            video_preprocessor_config: None,
+            processor_config: None,
+            chat_template_json_filename: None,
+        };
+        for (overrides, theta) in [
+            (None, 500.0),
+            (Some(json!({"rope_theta": 700.0})), 700.0),
+            (
+                Some(json!({"rope_parameters": {"rope_theta": 900.0}})),
+                900.0,
+            ),
+        ] {
+            let overrides = overrides.map(HfConfigOverrides::new).transpose()?;
+            let config = layered_model_config(ModelConfigLayers {
+                paths: &paths,
+                prepared: None,
+                from_uqff: false,
+                overrides: overrides.as_ref(),
+                mtp: false,
+            })?;
+            let config: Value = serde_json::from_str(&config)?;
+            assert_eq!(config["rope_theta"], theta);
+        }
+        Ok(())
+    }
 }

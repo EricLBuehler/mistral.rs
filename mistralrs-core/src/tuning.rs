@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::device_map::{DeviceLayerMapMetadata, DeviceMapMetadata};
 use crate::model_loader::{get_auto_device_map_params, get_model_dtype};
+use crate::pipeline::flatten_rope_parameters;
 use crate::pipeline::hf::build_api_with_cache;
 use crate::pipeline::{
     AutoDeviceMapParams, AutoDeviceMapQuantization, AutoEmbeddingLoader, AutoMultimodalLoader,
@@ -239,7 +240,7 @@ fn load_config_artifacts(
         let sentence_transformers = Path::new(model_id)
             .join("config_sentence_transformers.json")
             .exists();
-        return Ok((config, sentence_transformers));
+        return Ok((flatten_rope_parameters(&config)?, sentence_transformers));
     }
 
     let cache = resolve_hf_cache(hf_cache_path);
@@ -260,7 +261,7 @@ fn load_config_artifacts(
     let sentence_transformers =
         api_get_file(&api, model_id, "config_sentence_transformers.json").is_ok();
 
-    Ok((config, sentence_transformers))
+    Ok((flatten_rope_parameters(&config)?, sentence_transformers))
 }
 
 fn api_get_file(api: &HubRepo, model_id: &str, file: &str) -> Result<PathBuf> {

@@ -125,7 +125,7 @@ pub(crate) fn load_model_config(
 }
 
 // transformers v5 writes rope_theta and the rope_scaling fields only inside rope_parameters
-fn flatten_rope_parameters(config: &str) -> Result<String> {
+pub(crate) fn flatten_rope_parameters(config: &str) -> Result<String> {
     let mut value: serde_json::Value = serde_json::from_str(config)?;
     let mut changed = flatten_rope_parameters_into(&mut value);
     if let Some(text_config) = value.get_mut("text_config") {
@@ -142,43 +142,49 @@ fn flatten_rope_parameters_into(config: &mut serde_json::Value) -> bool {
     let Some(object) = config.as_object_mut() else {
         return false;
     };
-    // Per-layer-type rope_parameters (Gemma 3, Gemma 4) have no single theta to lift
-    let Some(rope) = object
+    let Some(mut rope) = object
         .get("rope_parameters")
         .and_then(serde_json::Value::as_object)
-        .filter(|rope| rope.contains_key("rope_theta"))
         .cloned()
     else {
         return false;
     };
-    let mut changed = false;
+    // Gemma 3 style configs keep one set of parameters per layer type
+    if let Some(full) = rope
+        .get("full_attention")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+    {
+        if let Some(theta) = rope
+            .get("sliding_attention")
+            .and_then(|sliding| sliding.get("rope_theta"))
+        {
+            object.insert("rope_local_base_freq".to_string(), theta.clone());
+        }
+        rope = full;
+    }
+    // Same precedence as transformers: these win over the top level, while a top-level rope_scaling stays
     for key in ["rope_theta", "partial_rotary_factor"] {
-        if let (Some(value), false) = (rope.get(key), object.contains_key(key)) {
-            object.insert(key.to_string(), value.clone());
-            changed = true;
+        if let Some(value) = rope.remove(key).filter(|value| !value.is_null()) {
+            object.insert(key.to_string(), value);
         }
     }
-    let scaled = rope
-        .get("rope_type")
-        .or_else(|| rope.get("type"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|rope_type| rope_type != "default");
+    let rope_type = rope.get("rope_type").or_else(|| rope.get("type")).cloned();
+    let scaled = rope_type.as_ref().is_some_and(|kind| kind != "default")
+        || rope.contains_key("mrope_section");
     if scaled
         && object
             .get("rope_scaling")
             .is_none_or(serde_json::Value::is_null)
     {
-        let scaling = rope
-            .into_iter()
-            .filter(|(key, _)| key != "rope_theta" && key != "partial_rotary_factor")
-            .collect();
-        object.insert(
-            "rope_scaling".to_string(),
-            serde_json::Value::Object(scaling),
-        );
-        changed = true;
+        // Model configs differ in which of the two names they read
+        if let Some(rope_type) = rope_type {
+            rope.insert("rope_type".to_string(), rope_type.clone());
+            rope.insert("type".to_string(), rope_type);
+        }
+        object.insert("rope_scaling".to_string(), serde_json::Value::Object(rope));
     }
-    changed
+    true
 }
 
 fn inject_auxiliary_model_configs(config: &str, config_path: &std::path::Path) -> Result<String> {
@@ -1609,19 +1615,61 @@ mod auto_device_map_quantization_tests {
     }
 
     #[test]
-    fn flat_and_per_layer_type_rope_configs_are_left_alone() -> Result<()> {
-        let flat = r#"{"model_type":"llama","rope_theta":10000.0,"rope_parameters":{"rope_theta":500000.0}}"#;
+    fn flat_rope_configs_are_left_alone() -> Result<()> {
+        let flat = r#"{ "model_type": "llama", "rope_theta": 1e4, "rope_scaling": null }"#;
         assert_eq!(flatten_rope_parameters(flat)?, flat);
-        let per_layer_type = r#"{"model_type":"gemma3_text","rope_parameters":{"full_attention":{"rope_theta":1000000.0},"sliding_attention":{"rope_theta":10000.0}}}"#;
-        assert_eq!(flatten_rope_parameters(per_layer_type)?, per_layer_type);
-        let nested: serde_json::Value = serde_json::from_str(&flatten_rope_parameters(
-            r#"{"text_config":{"rope_parameters":{"rope_type":"yarn","rope_theta":5.0,"factor":4.0}}}"#,
-        )?)?;
-        assert_eq!(nested["text_config"]["rope_theta"], 5.0);
-        assert_eq!(
-            nested["text_config"]["rope_scaling"],
-            serde_json::json!({"rope_type": "yarn", "factor": 4.0})
-        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_rope_layouts_resolve_like_transformers() -> Result<()> {
+        let mixed = r#"{"text_config": {
+            "rope_theta": 7.0, "rope_scaling": {"rope_type": "linear", "factor": 2.0},
+            "rope_parameters": {"rope_type": "linear", "rope_theta": 9.0, "factor": 4.0}
+        }}"#;
+        let config: serde_json::Value = serde_json::from_str(&flatten_rope_parameters(mixed)?)?;
+        assert_eq!(config["text_config"]["rope_theta"], 9.0);
+        assert_eq!(config["text_config"]["rope_scaling"]["factor"], 2.0);
+        Ok(())
+    }
+
+    #[test]
+    fn rope_scaling_type_is_available_under_both_names() -> Result<()> {
+        for key in ["type", "rope_type"] {
+            let config = serde_json::json!({"rope_parameters": {key: "yarn", "rope_theta": 5.0}});
+            let config: serde_json::Value =
+                serde_json::from_str(&flatten_rope_parameters(&config.to_string())?)?;
+            assert_eq!(
+                config["rope_scaling"],
+                serde_json::json!({"rope_type": "yarn", "type": "yarn"})
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn per_layer_type_and_mrope_parameters_reach_model_configs() -> Result<()> {
+        let gemma = r#"{"text_config": {
+            "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2, "sliding_window": 32,
+            "rope_parameters": {
+                "full_attention": {"rope_type": "linear", "rope_theta": 500.0, "factor": 8.0},
+                "sliding_attention": {"rope_type": "default", "rope_theta": 700.0}
+            }
+        }}"#;
+        let config: serde_json::Value = serde_json::from_str(&flatten_rope_parameters(gemma)?)?;
+        let gemma: crate::vision_models::gemma3::config::Gemma3TextConfig =
+            serde_json::from_value(config["text_config"].clone())?;
+        assert_eq!(gemma.rope_theta, 500.0);
+        assert_eq!(gemma.rope_local_base_freq, 700.0);
+        assert!(gemma.rope_scaling.is_some());
+
+        let qwen = r#"{"text_config": {"rope_parameters": {
+            "rope_type": "default", "rope_theta": 500.0, "mrope_section": [2, 3, 3]
+        }}}"#;
+        let config: serde_json::Value = serde_json::from_str(&flatten_rope_parameters(qwen)?)?;
+        let mrope: crate::vision_models::qwen3_vl::config::MRopeScaling =
+            serde_json::from_value(config["text_config"]["rope_scaling"].clone())?;
+        assert_eq!(mrope.mrope_section, [2, 3, 3]);
         Ok(())
     }
 
