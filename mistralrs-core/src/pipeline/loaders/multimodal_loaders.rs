@@ -3156,8 +3156,8 @@ impl DeviceMappedModelLoader for Idefics3Loader {
             let post_attention_layernorm = cfg.hidden_size;
 
             let size_in = cfg.hidden_size;
-            let size_q = (cfg.hidden_size / cfg.num_attention_heads) * cfg.num_attention_heads;
-            let size_kv = (cfg.hidden_size / cfg.num_attention_heads) * cfg.num_key_value_heads;
+            let size_q = cfg.head_dim() * cfg.num_attention_heads;
+            let size_kv = cfg.head_dim() * cfg.num_key_value_heads;
             let q_proj = size_in * size_q / weight_pack_factor;
             let k_proj = size_in * size_kv / weight_pack_factor;
             let v_proj = size_in * size_kv / weight_pack_factor;
@@ -3200,8 +3200,8 @@ impl DeviceMappedModelLoader for Idefics3Loader {
             num_kv_heads: cfg.num_key_value_heads,
             num_attn_heads: cfg.num_attention_heads,
             sliding_window: None,
-            k_head_dim: cfg.hidden_size / cfg.num_attention_heads,
-            v_head_dim: cfg.hidden_size / cfg.num_attention_heads,
+            k_head_dim: cfg.head_dim(),
+            v_head_dim: cfg.head_dim(),
             kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
         };
 

@@ -716,6 +716,7 @@ mod tests {
             vocab_size: 8,
             num_hidden_layers: 1,
             num_attention_heads: 1,
+            head_dim: None,
             num_key_value_heads: 1,
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
