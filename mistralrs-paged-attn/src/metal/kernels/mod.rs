@@ -10,6 +10,7 @@ use std::{collections::HashMap, ffi::c_void};
 pub mod utils;
 use utils::{EncoderProvider, RawBytesEncoder};
 
+const FP8_SCALES_CONSTANT: usize = 30;
 const CACHE_LAYOUT_CONSTANT: usize = 50;
 const PAGED_ATTENTION_THREADS: usize = 256;
 const PAGED_ATTENTION_SIMD_LANES: usize = 32;
@@ -317,7 +318,7 @@ fn cache_pipeline_key(name: String, scales: bool, hnd: bool) -> PipelineKey {
     PipelineKey {
         name,
         constants: Some(ConstantValues::new(vec![
-            (30, Value::Bool(scales)),
+            (FP8_SCALES_CONSTANT, Value::Bool(scales)),
             (CACHE_LAYOUT_CONSTANT, Value::Bool(hnd)),
         ])),
     }
@@ -401,7 +402,7 @@ impl AttentionPipelineKey {
             constants: Some(ConstantValues::new(vec![
                 (10, Value::Bool(self.partitioned)),
                 (20, Value::Bool(self.alibi)),
-                (30, Value::Bool(self.scales)),
+                (FP8_SCALES_CONSTANT, Value::Bool(self.scales)),
                 (40, Value::Bool(self.sinks)),
                 (CACHE_LAYOUT_CONSTANT, Value::Bool(self.hnd)),
             ])),

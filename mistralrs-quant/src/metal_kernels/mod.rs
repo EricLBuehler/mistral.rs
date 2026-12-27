@@ -1297,7 +1297,7 @@ fn afq_qmm_dispatch(
     })
 }
 
-/// A buffer and the byte offset to bind it at.
+/// The offset is in bytes.
 pub type BufferWithOffset<'a> = (&'a Buffer, usize);
 
 #[allow(clippy::too_many_arguments)]

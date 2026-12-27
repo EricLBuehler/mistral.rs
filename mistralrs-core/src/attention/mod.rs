@@ -4,6 +4,15 @@ use crate::{attention::backends::cpu, pipeline::text_models_inputs_processor::Fl
 
 use candle_core::{DType, Device, Result, Tensor};
 
+#[cfg(feature = "metal")]
+const CANDLE_VECTOR_SDPA_WIDE_HEAD_DIM: usize = 512;
+#[cfg(feature = "metal")]
+const CANDLE_VECTOR_SDPA_THREADS: usize = 1024;
+#[cfg(feature = "metal")]
+const CANDLE_VECTOR_SDPA_TWO_PASS_CONTEXT: usize = 1024;
+#[cfg(feature = "metal")]
+const CANDLE_VECTOR_SDPA_HAS_MASK: usize = 20;
+
 /// Attention mask passed to [`Sdpa::run_attention`].
 ///
 /// Encodes both the mask data and the *intent*, whether the attention layer
@@ -52,13 +61,6 @@ impl AttentionMask {
 mod backends;
 mod layer;
 
-#[cfg(feature = "metal")]
-const CANDLE_VECTOR_SDPA_THREADS: usize = 1024;
-#[cfg(feature = "metal")]
-const CANDLE_VECTOR_SDPA_TWO_PASS_CONTEXT: usize = 1024;
-#[cfg(feature = "metal")]
-const CANDLE_VECTOR_SDPA_HAS_MASK: usize = 20;
-
 /// Candle launches single-pass vector SDPA without checking the pipeline limit, which 512-wide heads can exceed.
 #[cfg(feature = "metal")]
 fn candle_vector_sdpa_fits(q: &Tensor, head_dim: usize, context: usize) -> Result<bool> {
@@ -70,7 +72,10 @@ fn candle_vector_sdpa_fits(q: &Tensor, head_dim: usize, context: usize) -> Resul
     let Device::Metal(device) = q.device() else {
         return Ok(true);
     };
-    if head_dim != 512 || q.dim(2)? != 1 || context >= CANDLE_VECTOR_SDPA_TWO_PASS_CONTEXT {
+    if head_dim != CANDLE_VECTOR_SDPA_WIDE_HEAD_DIM
+        || q.dim(2)? != 1
+        || context >= CANDLE_VECTOR_SDPA_TWO_PASS_CONTEXT
+    {
         return Ok(true);
     }
     let name = match q.dtype() {
