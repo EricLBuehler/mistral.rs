@@ -511,8 +511,13 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     KvCache::Normal { k, v } => {
                         (k.all_data.clone().unwrap(), v.all_data.clone().unwrap())
                     }
-                    KvCache::Rotating { k, v } => {
-                        (k.all_data.clone().unwrap(), v.all_data.clone().unwrap())
+                    KvCache::Rotating { .. } => {
+                        // Each row's window sits at its own write_pos, so batch the windows, not the buffers.
+                        let (batch_k, batch_v) =
+                            batch_rotating_windows(seqs, layer, modify_draft_cache)?;
+                        new_k_cache.push(Some(batch_k));
+                        new_v_cache.push(Some(batch_v));
+                        continue;
                     }
                     KvCache::Shared { .. } => {
                         new_k_cache.push(None);
@@ -542,10 +547,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     KvCache::Normal { k, v } => {
                         (k.all_data.clone().unwrap(), v.all_data.clone().unwrap())
                     }
-                    KvCache::Rotating { k, v } => {
-                        (k.all_data.clone().unwrap(), v.all_data.clone().unwrap())
-                    }
-                    KvCache::Shared { .. } => continue,
+                    KvCache::Rotating { .. } | KvCache::Shared { .. } => continue,
                 };
                 let offset = i * first_k.dims()[0];
                 batch_k.slice_set(&src_k, 0, offset).unwrap();
@@ -595,33 +597,14 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                         },
                     });
                 }
-                KvCache::Rotating { k: old_k, .. } => {
-                    let template_cache_dim = old_k.dim;
-                    let template_cache_csl = old_k.current_seq_len;
-                    let template_cache_msl = old_k.max_seq_len;
-                    let template_cache_capsl = old_k.capacity_seq_len;
-                    let template_cache_wpos = old_k.write_pos;
-
-                    caches.push(KvCache::Rotating {
-                        k: RotatingCache {
-                            all_data: k_cache.map(|x| x.contiguous().unwrap()),
-                            dim: template_cache_dim,
-                            current_seq_len: template_cache_csl,
-                            max_seq_len: template_cache_msl,
-                            capacity_seq_len: template_cache_capsl,
-                            write_pos: template_cache_wpos,
-                            last_append_result: None,
-                        },
-                        v: RotatingCache {
-                            all_data: v_cache.map(|x| x.contiguous().unwrap()),
-                            dim: template_cache_dim,
-                            current_seq_len: template_cache_csl,
-                            max_seq_len: template_cache_msl,
-                            capacity_seq_len: template_cache_capsl,
-                            write_pos: template_cache_wpos,
-                            last_append_result: None,
-                        },
-                    });
+                KvCache::Rotating { k: old_k, v: old_v } => {
+                    let mut k = old_k.clone();
+                    let mut v = old_v.clone();
+                    if let (Some(batch_k), Some(batch_v)) = (k_cache, v_cache) {
+                        k.replace_retained_data(batch_k.contiguous()?, old_k.current_seq_len);
+                        v.replace_retained_data(batch_v.contiguous()?, old_v.current_seq_len);
+                    }
+                    caches.push(KvCache::Rotating { k, v });
                 }
                 KvCache::Shared { owner } => {
                     caches.push(KvCache::Shared { owner: *owner });
@@ -994,6 +977,37 @@ impl Cache {
             mask.map_or_else(|| attention_mask.clone(), AttentionMask::Custom),
         ))
     }
+}
+
+fn batch_rotating_windows(
+    seqs: &mut [&mut Sequence],
+    layer: usize,
+    modify_draft_cache: bool,
+) -> Result<(Tensor, Tensor)> {
+    let mut k_windows = Vec::with_capacity(seqs.len());
+    let mut v_windows = Vec::with_capacity(seqs.len());
+    for seq in seqs.iter_mut() {
+        let seq_id = *seq.id();
+        let src_cache = if modify_draft_cache {
+            seq.normal_draft_cache()
+        } else {
+            seq.normal_cache()
+        };
+        let window = match src_cache.get(layer) {
+            Some(Some(cache)) => (cache.k()?, cache.v()?),
+            _ => (None, None),
+        };
+        let (Some(k), Some(v)) = window else {
+            candle_core::bail!("sequence {seq_id} has no sliding KV window for layer {layer}");
+        };
+        k_windows.push(k);
+        v_windows.push(v);
+    }
+    if let ([k], [v]) = (k_windows.as_slice(), v_windows.as_slice()) {
+        // A lone window is a view of the sequence's buffer, which a prefix-cache entry can share.
+        return Ok((k.force_contiguous()?, v.force_contiguous()?));
+    }
+    Ok((Tensor::cat(&k_windows, 0)?, Tensor::cat(&v_windows, 0)?))
 }
 
 pub struct FullCacheManager;
@@ -1670,6 +1684,251 @@ mod mask_intent_tests {
                 std::mem::discriminant(&mask)
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod normal_cache_manager_tests {
+    use super::*;
+    use crate::{
+        device_map::DeviceMapper,
+        pipeline::{GeneralMetadata, Modalities},
+        sampler::Sampler,
+        sequence::{SeqStepType, SequenceGroup, SequenceInit, SequenceRecognizer},
+        ModelKind,
+    };
+    use candle_core::{DType, Device};
+    use std::collections::HashMap;
+    use tokenizers::Tokenizer;
+    use tokio::sync::{mpsc::channel, Mutex as TokioMutex};
+
+    const WINDOW: usize = 4;
+
+    struct TestPipeline {
+        cache: EitherCache,
+        metadata: Arc<GeneralMetadata>,
+    }
+
+    impl CacheManagerMixin for TestPipeline {
+        fn clone_in_cache(&self, seqs: &mut [&mut Sequence]) -> Result<()> {
+            NormalCacheManager.clone_in_cache(self, seqs, false)
+        }
+        fn clone_out_cache(&self, seqs: &mut [&mut Sequence]) {
+            NormalCacheManager.clone_out_cache(self, seqs, false)
+        }
+        fn set_none_cache(
+            &self,
+            seqs: &mut [&mut Sequence],
+            _reset_non_granular: bool,
+            modify_draft_cache: bool,
+            load_preallocated_cache: bool,
+        ) -> Result<()> {
+            NormalCacheManager.set_none_cache(
+                self,
+                seqs,
+                modify_draft_cache,
+                load_preallocated_cache,
+            )
+        }
+        fn cache(&self) -> &EitherCache {
+            &self.cache
+        }
+    }
+
+    impl MetadataMixin for TestPipeline {
+        fn device(&self) -> Device {
+            Device::Cpu
+        }
+        fn tokenizer(&self) -> Option<Arc<Tokenizer>> {
+            None
+        }
+        fn name(&self) -> String {
+            "test".to_string()
+        }
+        fn reset_non_granular_state(&self) {}
+        fn get_metadata(&self) -> Arc<GeneralMetadata> {
+            self.metadata.clone()
+        }
+        fn device_mapper(&self) -> Option<&dyn DeviceMapper> {
+            None
+        }
+    }
+
+    fn test_pipeline(cache_type: NormalCacheType) -> TestPipeline {
+        TestPipeline {
+            cache: EitherCache::Normal(NormalCache::from_types(vec![cache_type])),
+            metadata: Arc::new(GeneralMetadata {
+                max_model_len: 64,
+                llg_factory: None,
+                no_kv_cache: false,
+                no_prefix_cache: true,
+                num_hidden_layers: 1,
+                eos_tok: vec![],
+                kind: ModelKind::Normal,
+                is_xlora: false,
+                activation_dtype: DType::F32,
+                sliding_window: Some(WINDOW),
+                cache_config: None,
+                cache_engine: None,
+                memory_plan: None,
+                #[cfg(feature = "cuda")]
+                runtime_memory_reservation: None,
+                model_metadata: None,
+                modalities: Modalities {
+                    input: vec![],
+                    output: vec![],
+                },
+                loaded_for_uqff_write: false,
+            }),
+        }
+    }
+
+    fn sequence_with_cache(id: usize, cache: KvCache) -> Sequence {
+        let (tx, _rx) = channel(1);
+        let sampler = Sampler::new(
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            32,
+            1.0,
+            0.0,
+            HashMap::new(),
+            vec![],
+        )
+        .unwrap();
+        let mut seq = Sequence::new_waiting(SequenceInit {
+            tokens: vec![1; cache.current_seq_len() + 1],
+            prompt: "prompt".to_string(),
+            id,
+            timestamp: 0,
+            layers: 1,
+            responder: tx,
+            sampler,
+            stop_tokens: vec![],
+            stop_strings: vec![],
+            max_len: None,
+            return_logprobs: false,
+            is_xlora: false,
+            group: Arc::new(TokioMutex::new(SequenceGroup::new(1, false, true, None))),
+            response_index: 0,
+            creation_time: 0,
+            recognizer: SequenceRecognizer::None,
+            suffix: None,
+            prefix: None,
+            input_images: None,
+            input_audios: None,
+            input_videos: None,
+            tool_call_state: None,
+            image_gen_response_format: None,
+            sequence_stepping_type: SeqStepType::PromptAndDecode,
+            diffusion_params: None,
+            image_gen_save_file: None,
+            seq_preallocated_cache: None,
+            return_raw_logits: false,
+            ignore_eos: false,
+            eos_tokens: vec![],
+            sampling_seed: None,
+        });
+        *seq.normal_cache() = vec![Some(cache)];
+        seq
+    }
+
+    fn values(start: u16, end: u16) -> Result<Tensor> {
+        Tensor::arange(f32::from(start), f32::from(end), &Device::Cpu)?.reshape((
+            1,
+            1,
+            usize::from(end - start),
+            1,
+        ))
+    }
+
+    fn read(t: &Tensor) -> Result<Vec<f32>> {
+        t.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
+    }
+
+    fn append(cache: &mut KvCache, start: u16, end: u16) -> Result<()> {
+        let x = values(start, end)?;
+        cache.append(&x, &x)?;
+        Ok(())
+    }
+
+    // Same length, but the long prefill and the decoded-past-the-window cache lay out their buffers differently.
+    fn sliding_caches(decode_after_long_prefill: bool) -> Result<(KvCache, KvCache)> {
+        let mut long_prefill = KvCache::new_rotating(2, WINDOW, WINDOW);
+        append(&mut long_prefill, 0, 7)?;
+        if decode_after_long_prefill {
+            append(&mut long_prefill, 7, 8)?;
+        }
+        let mut grown = KvCache::new_rotating(2, WINDOW, WINDOW);
+        append(&mut grown, 100, 103)?;
+        let grown_end = 100 + u16::try_from(long_prefill.current_seq_len()).unwrap();
+        for token in 103..grown_end {
+            append(&mut grown, token, token + 1)?;
+        }
+        Ok((long_prefill, grown))
+    }
+
+    #[test]
+    fn rebatching_sliding_caches_keeps_each_window() -> Result<()> {
+        for decode_after_long_prefill in [true, false] {
+            for long_first in [true, false] {
+                let (long_prefill, grown) = sliding_caches(decode_after_long_prefill)?;
+                let len = u16::try_from(long_prefill.current_seq_len()).unwrap();
+                let window = u16::try_from(WINDOW).unwrap();
+                let long_window = ((len - window)..len).map(f32::from).collect::<Vec<_>>();
+                let grown_window = ((100 + len - window)..(100 + len))
+                    .map(f32::from)
+                    .collect::<Vec<_>>();
+                let mut long_seq = sequence_with_cache(0, long_prefill);
+                let mut grown_seq = sequence_with_cache(1, grown);
+                let (mut seqs, expected) = if long_first {
+                    (
+                        vec![&mut long_seq, &mut grown_seq],
+                        [long_window, grown_window],
+                    )
+                } else {
+                    (
+                        vec![&mut grown_seq, &mut long_seq],
+                        [grown_window, long_window],
+                    )
+                };
+
+                let pipeline = test_pipeline(NormalCacheType::SlidingWindow { window: WINDOW });
+                NormalCacheManager.clone_in_cache(&pipeline, &mut seqs, false)?;
+                let mut batch = pipeline.cache().normal();
+                let rows = batch.0[0].k()?.unwrap().chunk(2, 0)?;
+                assert_eq!(read(&rows[0])?, expected[0]);
+                assert_eq!(read(&rows[1])?, expected[1]);
+
+                let next = Tensor::cat(&[values(50, 51)?, values(60, 61)?], 0)?;
+                let (k, _) = batch.0[0].append(&next, &next)?;
+                let rows = k.chunk(2, 0)?;
+                assert_eq!(read(&rows[0])?[..WINDOW - 1], expected[0][1..]);
+                assert_eq!(read(&rows[1])?[..WINDOW - 1], expected[1][1..]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rebatching_one_sliding_cache_copies_its_window() -> Result<()> {
+        // A prefix-cache hit shares the entry's buffer with the sequence, so the batch must not write into it.
+        let mut entry = KvCache::new_rotating(2, WINDOW, WINDOW);
+        append(&mut entry, 0, 6)?;
+        let before = read(&entry.k()?.unwrap())?;
+        let mut seq = sequence_with_cache(0, entry.clone());
+
+        let pipeline = test_pipeline(NormalCacheType::SlidingWindow { window: WINDOW });
+        NormalCacheManager.clone_in_cache(&pipeline, &mut [&mut seq], false)?;
+        let mut batch = pipeline.cache().normal();
+        let window = u16::try_from(WINDOW).unwrap();
+        append(&mut batch.0[0], 50, 50 + window)?;
+        assert_eq!(read(&entry.k()?.unwrap())?, before);
         Ok(())
     }
 }
