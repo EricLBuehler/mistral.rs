@@ -68,6 +68,8 @@ pub(crate) mod agentic_loop;
 mod cuda_decode;
 #[cfg(feature = "cuda")]
 mod cuda_memory;
+#[cfg(test)]
+mod default_step_tests;
 #[cfg(any(feature = "cuda", feature = "metal", test))]
 mod memory;
 #[cfg(test)]
@@ -1200,6 +1202,8 @@ impl Engine {
                 } else {
                     CacheInstruction::Nothing
                 };
+                // A failed step resets the model cache, so the ids are only set again on success.
+                last_completion_ids.clear();
                 let post_op = if !self.no_kv_cache {
                     CacheInstruction::Out
                 } else {
@@ -1250,6 +1254,8 @@ impl Engine {
         }
 
         if !scheduled.prompt.is_empty() {
+            // The prompt step replaces the model cache, and a failed step resets it.
+            last_completion_ids.clear();
             for seq in scheduled.prompt.iter_mut() {
                 seq.start_prompt_timing();
             }
@@ -1332,7 +1338,6 @@ impl Engine {
                 }
                 seq.finish_prompt_timing(prompt_exec_time);
             }
-            *last_completion_ids = vec![];
         }
 
         if self.is_debug {
