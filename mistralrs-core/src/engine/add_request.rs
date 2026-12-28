@@ -206,31 +206,20 @@ impl Engine {
                 Ok((ids.clone(), vec![]))
             }
             Some(StopTokens::Seqs(seqs)) => {
-                let mut stop_toks = Vec::new();
-                let mut stop_strings: Vec<String> = Vec::new();
-                for stop_txt in seqs {
-                    let Some(tokenizer) = &tokenizer else {
-                        return Err(RequestRejection::Validation(
-                            "Completion requests require the pipeline to have a tokenizer".into(),
-                        ));
-                    };
-                    let toks = tokenizer
-                        .encode_fast(stop_txt.to_string(), true)
-                        .map_err(RequestRejection::Internal)?
-                        .get_ids()
-                        .to_vec();
-                    let single_unambiguous = toks.len() == 1
-                        && !tok_env.as_ref().is_some_and(|tok_env| {
-                            let tok_trie = tok_env.tok_trie();
-                            tok_trie.has_extensions(tok_trie.token(toks[0]))
-                        });
-                    if single_unambiguous {
-                        stop_toks.push(toks[0]);
-                    } else {
-                        stop_strings.push(stop_txt.clone());
-                    }
+                if seqs.is_empty() {
+                    return Ok((vec![], vec![]));
                 }
-                Ok((stop_toks, stop_strings))
+                let Some(tokenizer) = tokenizer else {
+                    return Err(RequestRejection::Validation(
+                        "Completion requests require the pipeline to have a tokenizer".into(),
+                    ));
+                };
+                crate::sequence::split_stop_strings(
+                    seqs,
+                    &tokenizer,
+                    tok_env.as_ref().map(|env| env.tok_trie()),
+                )
+                .map_err(RequestRejection::Internal)
             }
         }
     }

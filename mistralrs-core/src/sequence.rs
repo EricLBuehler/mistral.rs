@@ -107,6 +107,29 @@ impl StopReason {
     }
 }
 
+pub(crate) fn split_stop_strings(
+    seqs: &[String],
+    tokenizer: &tokenizers::Tokenizer,
+    trie: Option<&toktrie::TokTrie>,
+) -> tokenizers::Result<(Vec<u32>, Vec<String>)> {
+    let mut ids = Vec::new();
+    let mut strings = Vec::new();
+    for stop in seqs {
+        // Ordinary text can occur inside or across tokens. Special tokens may be hidden by decoding.
+        let encoded = tokenizer.encode_fast(stop.as_str(), true)?;
+        match encoded.get_ids() {
+            [id] if trie.is_none_or(|trie| {
+                trie.get_special_token(stop) == Some(*id) && !trie.has_extensions(trie.token(*id))
+            }) =>
+            {
+                ids.push(*id)
+            }
+            _ => strings.push(stop.clone()),
+        }
+    }
+    Ok((ids, strings))
+}
+
 fn find_earliest_stop_string(bytes: &[u8], stop_strings: &[String]) -> Option<(usize, usize)> {
     stop_strings
         .iter()
