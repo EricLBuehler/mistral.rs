@@ -11,7 +11,7 @@ use crate::{
     PromptTokensDetails, Usage, VideoInput,
 };
 use crate::{
-    pipeline::{DiffusionGenerationParams, KvCache},
+    pipeline::{DiffusionGenerationParams, KvCache, NormalCache},
     response::CompletionChoice,
     tools::ToolCallState,
     CompletionChunkChoice, CompletionChunkResponse, CompletionResponse, ImageChoice,
@@ -1440,6 +1440,14 @@ impl Sequence {
         self.prefill.num_computed_tokens = 0;
         self.bump_block_hash_revision();
 
+        if let Err(err) = self.resize_preallocated_cache() {
+            let seq_id = *self.id();
+            tracing::warn!(
+                "Failed to resize the preallocated KV cache for sequence {seq_id}: {err}"
+            );
+            self.caches.seq_preallocated_cache = None;
+        }
+
         if let Some(metadata) = paged_attn_metadata {
             self.prefill.prefix_cache_len = 0;
             // Free and then reallocate with the new token count
@@ -1453,6 +1461,27 @@ impl Sequence {
                 );
             }
         }
+    }
+
+    /// Prompts are batched by their expanded length, so the preallocation must be sized from it too.
+    fn resize_preallocated_cache(&mut self) -> candle_core::Result<()> {
+        let len = NormalCache::preallocated_len(self.tokens.len());
+        let Some(layers) = self.caches.seq_preallocated_cache.as_mut() else {
+            return Ok(());
+        };
+        let resized = |t: &Tensor| {
+            let (b, h, _, d) = t.dims4()?;
+            Tensor::zeros((b, h, len, d), t.dtype(), t.device())
+        };
+        for (k, v) in layers.iter_mut().flatten() {
+            if k.dims4()?.2 == len {
+                continue;
+            }
+            let shared = k.dims() == v.dims();
+            *k = resized(k)?;
+            *v = if shared { k.clone() } else { resized(v)? };
+        }
+        Ok(())
     }
 
     pub fn completion_bytes(&self) -> &[u8] {

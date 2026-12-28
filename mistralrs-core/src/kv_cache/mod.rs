@@ -425,6 +425,11 @@ impl NormalCache {
     /// The number of tokens to grow the cache by
     pub const CACHE_GROW_SIZE: usize = 512;
 
+    /// Rounded up to `CACHE_GROW_SIZE`.
+    pub const fn preallocated_len(n_tokens: usize) -> usize {
+        n_tokens.div_ceil(Self::CACHE_GROW_SIZE) * Self::CACHE_GROW_SIZE
+    }
+
     pub fn new(len: usize, max_seq_len: usize) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self(vec![
             KvCache::new_normal(

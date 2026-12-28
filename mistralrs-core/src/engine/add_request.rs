@@ -262,9 +262,7 @@ impl Engine {
             .model_metadata
             .as_ref()
             .expect("If a model has a NormalCache it must have a model metadata");
-        let n_tokens = prompt_len;
-        let required_blocks = n_tokens.div_ceil(NormalCache::CACHE_GROW_SIZE);
-        let max_seq_len = required_blocks * NormalCache::CACHE_GROW_SIZE;
+        let max_seq_len = NormalCache::preallocated_len(prompt_len);
         let mut dtype = metadata.activation_dtype;
         // matches the f16 conversion KvCache::append applies on CPU
         if device.is_cpu() && dtype == candle_core::DType::F32 && crate::kv_cache::cpu_kv_f16() {
