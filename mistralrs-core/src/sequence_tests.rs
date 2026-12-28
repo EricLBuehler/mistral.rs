@@ -417,6 +417,42 @@ fn reasoning_usage_distinguishes_untracked_formats_from_zero_tokens() {
 }
 
 #[test]
+fn single_token_stop_string_matches_across_tokenizations() {
+    use tokenizers::{
+        decoders::byte_level::ByteLevel, models::wordlevel::WordLevel, AddedToken, Tokenizer,
+    };
+
+    let mut tokenizer = Tokenizer::new(WordLevel::default());
+    tokenizer.with_decoder(Some(ByteLevel::default()));
+    tokenizer.add_tokens(&["END", "xEND", "E", "ND", "x"].map(|s| AddedToken::from(s, false)));
+    tokenizer.add_special_tokens(&[AddedToken::from("<|end|>", true)]);
+    let factory = crate::pipeline::llg::build_llg_factory(tokenizer.clone()).unwrap();
+    let trie = factory.tok_env().tok_trie();
+    let stops = ["END".to_string(), "<|end|>".to_string()];
+    let token_id = |text: &str| tokenizer.token_to_id(text).unwrap();
+    let (ids, strings) = split_stop_strings(&stops, &tokenizer, Some(trie)).unwrap();
+    assert!(ids.contains(&token_id("<|end|>")));
+
+    for pieces in [&["xEND"][..], &["x", "E", "ND"], &["x", "END"]] {
+        let mut seq = make_test_sequence();
+        seq.stop_tokens.clone_from(&ids);
+        seq.stop_strings.clone_from(&strings);
+        let mut streamed = String::new();
+        let mut reason = None;
+        for &piece in pieces {
+            assert!(reason.is_none());
+            let id = token_id(piece);
+            let done = seq.is_done(id, None, 1024);
+            reason = seq.add_token(test_logprobs(id), trie.decode_ext(&[id], false), done);
+            streamed.push_str(&seq.get_delta().unwrap().unwrap_or_default());
+        }
+        assert_eq!(streamed, "x", "pieces {pieces:?}");
+        assert_eq!(seq.completion_bytes(), b"x");
+        assert!(matches!(reason, Some(StopReason::StopString { .. })));
+    }
+}
+
+#[test]
 fn cross_token_stop_string_is_never_streamed() {
     let mut seq = make_test_sequence();
     seq.stop_strings.push("STOP_BOUNDARY".to_string());
