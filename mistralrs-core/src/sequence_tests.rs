@@ -3,6 +3,7 @@ use crate::tools::{
     state::required_tool_call_deadline_tokens, ToolCallFormat, ToolCallState, ToolChoice,
 };
 use crate::{Function, Tool, ToolType};
+use candle_core::{DType, Device};
 use rand::RngCore;
 use std::collections::HashMap;
 use tokio::sync::mpsc::channel;
@@ -1408,4 +1409,47 @@ fn non_chunk_media_accessors_preserve_full_media() {
     assert_eq!(seq.take_audios().unwrap().len(), 1);
     assert_eq!(seq.video_hashes().unwrap().len(), 1);
     assert_eq!(seq.take_videos().unwrap().len(), 1);
+}
+
+fn cache_tensor(len: usize, head_dim: usize, dtype: DType) -> Tensor {
+    Tensor::zeros((1, 2, len, head_dim), dtype, &Device::Cpu).unwrap()
+}
+
+fn sequence_with_preallocated_cache(prompt_len: usize, preallocated_len: usize) -> Sequence {
+    let mut seq = make_test_sequence();
+    seq.tokens = vec![1; prompt_len];
+    let shared = cache_tensor(preallocated_len, 4, DType::F16);
+    let k = cache_tensor(preallocated_len, 4, DType::F32);
+    let v = cache_tensor(preallocated_len, 8, DType::F32);
+    seq.caches.seq_preallocated_cache =
+        Some(vec![Some((shared.clone(), shared)), None, Some((k, v))]);
+    seq
+}
+
+#[test]
+fn media_expansion_resizes_the_preallocated_cache() {
+    // Both prompts expand to 804 tokens, so the scheduler batches them.
+    let mut seqs = [
+        sequence_with_preallocated_cache(609, 1024),
+        sequence_with_preallocated_cache(414, 512),
+    ];
+    for seq in &mut seqs {
+        seq.set_toks_and_reallocate(vec![1; 804], None);
+        let layers = seq.preallocated_cache().unwrap();
+        let (k, v) = layers[0].as_ref().unwrap();
+        assert_eq!(k.dims(), [1, 2, 1024, 4]);
+        assert_eq!(v.dims(), [1, 2, 1024, 4]);
+        assert_eq!((k.dtype(), v.dtype()), (DType::F16, DType::F16));
+        assert!(layers[1].is_none());
+        let (k, v) = layers[2].as_ref().unwrap();
+        assert_eq!(k.dims(), [1, 2, 1024, 4]);
+        assert_eq!(v.dims(), [1, 2, 1024, 8]);
+    }
+
+    // The prompt step concatenates the preallocated caches of the batch.
+    let keys: Vec<Tensor> = seqs
+        .iter()
+        .map(|seq| seq.preallocated_cache().unwrap()[0].clone().unwrap().0)
+        .collect();
+    assert_eq!(Tensor::cat(&keys, 0).unwrap().dims(), [2, 2, 1024, 4]);
 }
