@@ -565,6 +565,9 @@ pub(crate) struct SpeculativeProbs {
     pub reporting: Vec<f32>,
 }
 
+/// Sizes of the sorted chunks tried before sorting everything, when looking for the top-p nucleus.
+const NUCLEUS_CHUNKS: [usize; 2] = [64, 1024];
+
 /// Comparator for descending order by probability (second element of tuple).
 #[inline]
 fn cmp_desc_by_prob(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
@@ -610,6 +613,59 @@ fn partial_sort_top_k(probs: &mut [f32], k: usize, zero_rest: bool) -> Vec<(u32,
     idx_probs.sort_unstable_by(cmp_desc_by_prob);
 
     idx_probs
+}
+
+/// Pairs up `probs` with the most likely tokens whose mass reaches `top_p` of the total first, in
+/// descending order, and returns how many they are. A narrow nucleus never sorts the whole vocabulary.
+fn nucleus(probs: &[f32], top_p: f32) -> (Vec<(u32, f32)>, usize) {
+    let cutoff = f64::from(top_p) * probs.iter().map(|&p| f64::from(p)).sum::<f64>();
+    let mut idx_probs: Vec<(u32, f32)> = (0..).zip(probs.iter().copied()).collect();
+    let mut sorted = 0;
+    let mut cumsum = 0.0f64;
+    // a nucleus past the last chunk is wide enough that sorting all the rest is cheaper
+    for chunk in NUCLEUS_CHUNKS.into_iter().chain([usize::MAX]) {
+        let rest = &mut idx_probs[sorted..];
+        let len = chunk.min(rest.len());
+        if len == 0 {
+            break;
+        }
+        if len < rest.len() {
+            rest.select_nth_unstable_by(len - 1, cmp_desc_by_prob);
+        }
+        rest[..len].sort_unstable_by(cmp_desc_by_prob);
+        for (kept, &(_, prob)) in (sorted..).zip(&rest[..len]) {
+            if cumsum >= cutoff {
+                return (idx_probs, kept);
+            }
+            cumsum += f64::from(prob);
+        }
+        sorted += len;
+    }
+    let kept = idx_probs.len();
+    (idx_probs, kept)
+}
+
+/// Zeroes the tokens outside the top-p nucleus and those below `min_p` times the top probability.
+fn filter_top_p_min_p(probs: &mut [f32], top_p: f32, min_p: f32) {
+    let use_min_p = min_p > 0.0 && min_p < 1.0;
+    let max_p = if top_p > 0.0 && top_p < 1.0 {
+        // a NaN makes the cutoff NaN, which keeps everything so that sampling rejects it
+        let (idx_probs, kept) = nucleus(probs, top_p);
+        for &(index, _) in &idx_probs[kept..] {
+            probs[index as usize] = 0.0;
+        }
+        idx_probs.first().map_or(0.0, |&(_, prob)| prob)
+    } else {
+        probs.iter().copied().fold(0.0, f32::max)
+    };
+    if use_min_p {
+        let threshold = max_p * min_p;
+        for prob in probs.iter_mut() {
+            if threshold >= *prob {
+                *prob = 0.0;
+            }
+        }
+    }
 }
 
 /// Find the index of the maximum element in a slice. O(n) scan.
@@ -1744,11 +1800,11 @@ impl Sampler {
     }
 
     fn filter_top_kp_min_p(&self, probs: &mut [f32]) {
-        let k = if self.top_k > 0 {
-            self.top_k as usize
-        } else {
-            probs.len()
-        };
+        if self.top_k <= 0 {
+            filter_top_p_min_p(probs, self.top_p as f32, self.min_p as f32);
+            return;
+        }
+        let k = self.top_k as usize;
 
         let idx_probs = partial_sort_top_k(probs, k, true);
 
@@ -1913,12 +1969,11 @@ impl Sampler {
             return self.sample_multinomial(reporting_probs, reporting_probs, return_logprobs, rng);
         }
         let mut sampling_probs = reporting_probs.to_vec();
-        // Determine how many elements we need for partial sort
-        let k = if top_k > 0 {
-            top_k as usize
-        } else {
-            sampling_probs.len()
-        };
+        if top_k <= 0 {
+            filter_top_p_min_p(&mut sampling_probs, top_p, min_p);
+            return self.sample_multinomial(&sampling_probs, reporting_probs, return_logprobs, rng);
+        }
+        let k = top_k as usize;
 
         // Get sorted top-k indices with partial sort, zeroing out rest
         let idx_probs = partial_sort_top_k(&mut sampling_probs, k, true);
