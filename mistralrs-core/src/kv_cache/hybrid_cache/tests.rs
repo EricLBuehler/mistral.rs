@@ -1499,6 +1499,16 @@ fn failed_growth_does_not_partially_replace_recurrent_storage() -> Result<()> {
 
 #[test]
 fn state_conformance_recurrent_fork_survives_source_reuse() -> Result<()> {
+    check_recurrent_fork(&Device::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_state_conformance_recurrent_fork_survives_source_reuse() -> Result<()> {
+    check_recurrent_fork(&Device::new_metal(0)?)
+}
+
+fn check_recurrent_fork(device: &Device) -> Result<()> {
     const SOURCE: usize = 10;
     const FORK: usize = 20;
     const NEXT: usize = 30;
@@ -1507,9 +1517,9 @@ fn state_conformance_recurrent_fork_survives_source_reuse() -> Result<()> {
         HybridLayerType::Attention,
         HybridLayerType::Recurrent,
     ];
+    let devices = vec![device.clone(); layers.len()];
     for cfg in [config(layers.clone()), gdn_config(layers)] {
-        let mut cache =
-            HybridCache::new(cfg, DType::F32, &[Device::Cpu, Device::Cpu, Device::Cpu])?;
+        let mut cache = HybridCache::new(cfg, DType::F32, &devices)?;
         let source = cache.allocate_seq(SOURCE)?;
         let fork = cache.allocate_seq(FORK)?;
         let mut initial = cache.snapshot_recurrent_state(SOURCE, source)?;

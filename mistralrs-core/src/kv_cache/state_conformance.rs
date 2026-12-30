@@ -14,8 +14,8 @@ fn caches() -> [KvCache; 2] {
     ]
 }
 
-fn append(cache: &mut KvCache, tokens: &[f32]) -> Result<()> {
-    let keys = Tensor::from_slice(tokens, (1, 1, tokens.len(), 1), &Device::Cpu)?;
+fn append(device: &Device, cache: &mut KvCache, tokens: &[f32]) -> Result<()> {
+    let keys = Tensor::from_slice(tokens, (1, 1, tokens.len(), 1), device)?;
     cache.append(&keys, &keys.neg()?)?;
     Ok(())
 }
@@ -45,18 +45,28 @@ fn check(cache: &KvCache, history: &[f32]) -> Result<()> {
 
 #[test]
 fn chunking_and_reset_preserve_only_live_tokens() -> Result<()> {
+    check_chunking(&Device::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_chunking_and_reset_preserve_only_live_tokens() -> Result<()> {
+    check_chunking(&Device::new_metal(0)?)
+}
+
+fn check_chunking(device: &Device) -> Result<()> {
     for mut cache in caches() {
         for width in 1..=PREFIX.len() {
             let mut seen = 0;
             for chunk in PREFIX.chunks(width) {
-                append(&mut cache, chunk)?;
+                append(device, &mut cache, chunk)?;
                 seen += chunk.len();
                 check(&cache, &PREFIX[..seen])?;
             }
             cache.reset();
             assert_eq!(cache.current_seq_len(), 0);
             assert!(cache.k()?.is_none() && cache.v()?.is_none());
-            append(&mut cache, NEXT)?;
+            append(device, &mut cache, NEXT)?;
             check(&cache, NEXT)?;
             cache.reset();
         }
@@ -66,13 +76,23 @@ fn chunking_and_reset_preserve_only_live_tokens() -> Result<()> {
 
 #[test]
 fn speculative_rollback_keeps_accepted_tokens_across_window_boundaries() -> Result<()> {
+    check_rollback(&Device::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_speculative_rollback_keeps_accepted_tokens_across_window_boundaries() -> Result<()> {
+    check_rollback(&Device::new_metal(0)?)
+}
+
+fn check_rollback(device: &Device) -> Result<()> {
     for prefix_len in [WINDOW - 1, WINDOW, PREFIX.len()] {
         let prefix = &PREFIX[..prefix_len];
         for accepted in 0..=DRAFT.len() {
             for mut cache in caches() {
-                append(&mut cache, prefix)?;
+                append(device, &mut cache, prefix)?;
                 let snapshot = cache.snapshot()?;
-                append(&mut cache, DRAFT)?;
+                append(device, &mut cache, DRAFT)?;
                 let post = cache.clone();
                 cache.restore_after_speculative_append(
                     &snapshot,
@@ -83,7 +103,7 @@ fn speculative_rollback_keeps_accepted_tokens_across_window_boundaries() -> Resu
                 )?;
                 let mut history = [prefix, &DRAFT[..accepted]].concat();
                 check(&cache, &history)?;
-                append(&mut cache, NEXT)?;
+                append(device, &mut cache, NEXT)?;
                 history.extend_from_slice(NEXT);
                 check(&cache, &history)?;
             }
