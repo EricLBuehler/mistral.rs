@@ -541,7 +541,8 @@ impl ProcessTransport {
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
 
         if let Some(dir) = work_dir {
             cmd.current_dir(dir);
