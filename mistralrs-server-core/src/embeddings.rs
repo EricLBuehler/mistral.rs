@@ -25,6 +25,10 @@ use crate::{
     util::validate_model_name,
 };
 
+#[path = "embedding_dimensions.rs"]
+mod embedding_dimensions;
+use embedding_dimensions::{resize_embedding, valid_dimensions};
+
 /// Represents different types of embeddings responses.
 pub enum EmbeddingResponder {
     Json(EmbeddingResponse),
@@ -77,15 +81,6 @@ pub async fn embeddings(
         return validation_error(e);
     }
 
-    if let Some(dimensions) = oairequest.dimensions {
-        return validation_error(AnyhowError::new(ApiError::new(
-            ApiErrorKind::InvalidRequest,
-            format!("Custom embedding dimensions ({dimensions}) are not supported."),
-            Some("invalid_dimensions"),
-            Some("dimensions"),
-        )));
-    }
-
     let inputs = match normalize_inputs(oairequest.input) {
         Ok(inputs) => inputs,
         Err(e) => return validation_error(e),
@@ -100,12 +95,32 @@ pub async fn embeddings(
         )));
     }
 
-    let model_override = if oairequest.model == "default" {
+    let mut model_override = if oairequest.model == "default" {
         None
     } else {
         Some(oairequest.model.clone())
     };
 
+    let dimensions = if let Some(requested) = oairequest.dimensions {
+        let (id, maximum) = match state.matryoshka_dimensions(model_override.as_deref()) {
+            Ok(value) => value,
+            Err(error) => return validation_error(error),
+        };
+        let Some(maximum) = maximum.filter(|&max| valid_dimensions(requested, max)) else {
+            return validation_error(AnyhowError::new(ApiError::new(
+                ApiErrorKind::InvalidRequest,
+                format!(
+                    "Custom embedding dimensions ({requested}) are not supported by this model."
+                ),
+                Some("invalid_dimensions"),
+                Some("dimensions"),
+            )));
+        };
+        model_override = Some(id);
+        Some((requested, maximum))
+    } else {
+        None
+    };
     let encoding = oairequest.encoding_format.unwrap_or_default();
     let return_base64 = matches!(encoding, EmbeddingEncodingFormat::Base64);
 
@@ -137,6 +152,10 @@ pub async fn embeddings(
                         prompt_tokens,
                         total_tokens: item_total_tokens,
                     }) => {
+                        let embedding = match resize_embedding(embedding, dimensions) {
+                            Ok(vector) => vector,
+                            Err(message) => return internal_error(anyhow!(message)),
+                        };
                         let embedding = if return_base64 {
                             EmbeddingVector::Base64(encode_embedding_base64(&embedding))
                         } else {
@@ -180,6 +199,10 @@ pub async fn embeddings(
                         prompt_tokens,
                         total_tokens: item_total_tokens,
                     }) => {
+                        let embedding = match resize_embedding(embedding, dimensions) {
+                            Ok(vector) => vector,
+                            Err(message) => return internal_error(anyhow!(message)),
+                        };
                         let embedding = if return_base64 {
                             EmbeddingVector::Base64(encode_embedding_base64(&embedding))
                         } else {
