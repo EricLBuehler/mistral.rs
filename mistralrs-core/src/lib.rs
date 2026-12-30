@@ -407,6 +407,7 @@ struct EngineInstance {
     adapter_runtime: Option<Arc<DynamicLoraRuntime>>,
     config: MistralRsConfig,
     category: ModelCategory,
+    matryoshka_dimensions: Option<usize>,
     logger: Arc<IntervalLogger>,
     /// Shared with the engine so the SDK/HTTP layer can read/write sessions out of band.
     session_store: Arc<std::sync::Mutex<engine::agentic_session::AgenticSessionStore>>,
@@ -1209,6 +1210,16 @@ impl MistralRs {
 
         let pipeline_guard = pipeline.try_lock().unwrap();
         let category = pipeline_guard.category();
+        let matryoshka_dimensions = if matches!(&category, ModelCategory::Embedding) {
+            match pipeline_guard.name().as_str() {
+                "Qwen/Qwen3-Embedding-0.6B" => Some(1024),
+                "Qwen/Qwen3-Embedding-4B" => Some(2560),
+                "Qwen/Qwen3-Embedding-8B" => Some(4096),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let metadata = pipeline_guard.get_metadata();
         let kind = metadata.kind.clone();
         let device = pipeline_guard.device();
@@ -1373,6 +1384,7 @@ impl MistralRs {
             adapter_runtime,
             config: mistralrs_config,
             category,
+            matryoshka_dimensions,
             logger,
             session_store,
             file_store,
@@ -2247,6 +2259,22 @@ impl MistralRs {
         } else {
             Err(MistralRsError::EnginePoisoned)
         }
+    }
+
+    /// Resolve a loaded embedding model and report its supported Matryoshka vector width.
+    pub fn matryoshka_dimensions(
+        &self,
+        model_id: Option<&str>,
+    ) -> Result<(String, Option<usize>), MistralRsError> {
+        let id = self.resolve_alias_or_default(model_id)?;
+        let engines = self
+            .engines
+            .read()
+            .map_err(|_| MistralRsError::EnginePoisoned)?;
+        let engine = engines
+            .get(&id)
+            .ok_or_else(|| MistralRsError::ModelNotFound(id.clone()))?;
+        Ok((id, engine.matryoshka_dimensions))
     }
 
     /// Most tokens (prompt plus output) one request may use, if applicable.

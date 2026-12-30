@@ -56,7 +56,7 @@ The client requires an `api_key`, but the server ignores it, so any non-empty st
 | Speech and recognition | `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/translations` | [Speech models](/guides/models/use-speech-models/) |
 | Typed decisions | `/v1/systemone` | [Decision requests](/reference/decisions/) |
 
-Each endpoint needs a model of the matching kind loaded, such as an embedding model for `/v1/embeddings`. If you're pointing an existing OpenAI client at mistral.rs, check [OpenAI compatibility](/reference/openai-compatibility/) for fields that behave differently. For example, embeddings reject `dimensions` instead of truncating.
+Each endpoint needs a model of the matching kind loaded, such as an embedding model for `/v1/embeddings`. If you're pointing an existing OpenAI client at mistral.rs, check [OpenAI compatibility](/reference/openai-compatibility/) for fields that behave differently. For example, embeddings only support `dimensions` for supported Matryoshka models.
 
 A running server shows an interactive API explorer (Swagger UI) at `http://localhost:1234/docs`. The [generated HTTP reference](/reference/http-api-generated/) lists every route, including model management, legacy Completions, files, LoRA adapters, and Skills. [HTTP semantics](/reference/http-api/) covers routing, streaming, and history.
 

@@ -36,6 +36,8 @@ curl http://localhost:1234/v1/embeddings \
 
 Read the vector from `data[0].embedding`.
 
+For official Qwen3 Embedding models, add `"dimensions": 1024` to the HTTP request for a truncated and L2-normalized prefix. Qwen3-Embedding-8B has 4096 full dimensions. Omit the field to keep the entire vector.
+
 </TabItem>
 <TabItem label="Python">
 

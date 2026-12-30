@@ -150,7 +150,7 @@ Send `background: true`, then poll `GET /v1/responses/{id}` or cancel with `POST
 
 ## Embeddings
 
-`input` accepts a string or list of strings. `encoding_format` is `float` (default) or `base64`. `dimensions` is rejected; `user` is ignored. The `truncate_sequence` extension truncates oversized inputs instead of rejecting them.
+`input` accepts a string or list of strings. `encoding_format` is `float` (default) or `base64`. `dimensions` is supported for official Qwen3 Embedding models (32 to full width); other models reject it; `user` is ignored. The `truncate_sequence` extension truncates oversized inputs instead of rejecting them.
 
 ## Image Generation
 

@@ -574,10 +574,10 @@ impl Drop for Engine {
 fn effective_prefix_cache_capacity(
     requested: usize,
     paged: bool,
-    hybrid: bool,
+    hybrid: impl FnOnce() -> bool,
     planned: Option<usize>,
 ) -> usize {
-    if paged && hybrid {
+    if paged && hybrid() {
         planned.map_or(requested, |capacity| requested.min(capacity))
     } else {
         requested
@@ -611,7 +611,7 @@ impl Engine {
             effective_prefix_cache_capacity(
                 prefix_cache_n,
                 !no_kv_cache && metadata.cache_config.is_some(),
-                pipeline.cache().is_hybrid(),
+                || pipeline.cache().is_hybrid(),
                 metadata
                     .memory_plan
                     .map(|plan| plan.recurrent_prefix_capacity),
