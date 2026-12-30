@@ -1523,6 +1523,26 @@ mod tests {
     }
 
     #[test]
+    fn batch_invariance_across_prefill_and_decode() -> Result<()> {
+        const PROMPT_LEN: usize = 4;
+        crate::models::batch_invariance::check(
+            tiny_model,
+            [&TOKENS, &[7, 3, 0, 2, 4, 1, 5], &[1, 4, 2, 6, 3, 0, 7]],
+            PROMPT_LEN,
+            LOGIT_TOLERANCE,
+        )
+    }
+
+    #[test]
+    fn batch_invariance_under_right_padding() -> Result<()> {
+        let rows = [&TOKENS[..1], &TOKENS[2..], &TOKENS[..]];
+        for pad in [0, 7] {
+            crate::models::batch_invariance::check_padded(tiny_model, &rows, pad, LOGIT_TOLERANCE)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cached_and_chunked_logits_match_full_prefill_across_sliding_window() -> Result<()> {
         let expected = forward_tokens(&tiny_model()?, &TOKENS, 0)?;
         for chunks in [vec![1; TOKENS.len()], vec![2, 3, 2]] {
