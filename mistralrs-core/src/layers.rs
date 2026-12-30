@@ -4412,3 +4412,6 @@ mod metal_qk_norm_rope_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod operator_conformance;
