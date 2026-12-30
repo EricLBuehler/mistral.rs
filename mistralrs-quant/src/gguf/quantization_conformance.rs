@@ -6,7 +6,7 @@ const BLOCKS: usize = 4;
 const TOLERANCE: f32 = 1e-3;
 const PREFIX: &str = "projection";
 
-fn check(dtype: GgmlDType, ty: IsqType) -> Result<()> {
+fn check(device: &Device, dtype: GgmlDType, ty: IsqType) -> Result<()> {
     let width = BLOCKS * dtype.block_size();
     let values = (0..ROWS * width)
         .map(|i| (i as f32).sin())
@@ -39,9 +39,11 @@ fn check(dtype: GgmlDType, ty: IsqType) -> Result<()> {
         (half(0), expected.narrow(0, ROWS / 2, ROWS / 2)?),
         (half(1), expected.narrow(1, width / 2, width / 2)?),
     ] {
-        let restored = reader.load_linear(PREFIX, &Device::Cpu, shard)?.unwrap();
+        let restored = reader.load_linear(PREFIX, device, shard)?.unwrap();
         let identity = Tensor::eye(slice.dim(1)?, DType::F32, &Device::Cpu)?;
-        let actual = restored.forward_raw(&identity)?;
+        let output = restored.forward_raw(&identity.to_device(device)?)?;
+        assert!(output.device().same_device(device));
+        let actual = output.to_device(&Device::Cpu)?;
         let reference = slice.t()?;
         assert_eq!(actual.dims(), reference.dims());
         for (index, error) in (&actual - &reference)?
@@ -56,7 +58,7 @@ fn check(dtype: GgmlDType, ty: IsqType) -> Result<()> {
                 "{dtype:?}, shard {shard:?}, element {index}, error {error}"
             );
         }
-        if slice.dims() == weights.dims() {
+        if device.is_cpu() && slice.dims() == weights.dims() {
             assert_eq!(
                 actual.to_vec2::<f32>()?,
                 layer.forward_raw(&identity)?.to_vec2::<f32>()?
@@ -68,6 +70,16 @@ fn check(dtype: GgmlDType, ty: IsqType) -> Result<()> {
 
 #[test]
 fn uqff_roundtrip_and_shards_match_dequantized_columns() -> Result<()> {
+    check_formats(&Device::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_uqff_roundtrip_and_shards_match_dequantized_columns() -> Result<()> {
+    check_formats(&Device::new_metal(0)?)
+}
+
+fn check_formats(device: &Device) -> Result<()> {
     for (dtype, ty) in [
         (GgmlDType::Q4_0, IsqType::Q4_0),
         (GgmlDType::Q5_1, IsqType::Q5_1),
@@ -75,7 +87,7 @@ fn uqff_roundtrip_and_shards_match_dequantized_columns() -> Result<()> {
         (GgmlDType::Q4K, IsqType::Q4K),
         (GgmlDType::Q6K, IsqType::Q6K),
     ] {
-        check(dtype, ty)?;
+        check(device, dtype, ty)?;
     }
     Ok(())
 }
