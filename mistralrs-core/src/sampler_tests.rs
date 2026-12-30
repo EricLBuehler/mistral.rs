@@ -1,4 +1,6 @@
-use super::{argmax_f32, partial_sort_top_k, ModelGenerationDefaults, SamplingParams};
+use super::{
+    argmax_f32, cmp_desc_by_prob, partial_sort_top_k, ModelGenerationDefaults, SamplingParams,
+};
 use std::collections::HashMap;
 
 #[test]
@@ -59,6 +61,27 @@ fn top_k_ties_prefer_lower_token_ids_at_the_boundary() {
 
     assert_eq!(selected, vec![(1, 0.5), (2, 0.5)]);
     assert_eq!(probs, vec![0.0, 0.5, 0.5, 0.0, 0.0]);
+}
+
+#[test]
+fn top_k_matches_a_full_sort() {
+    // repeated values and enough elements to compact the candidates many times
+    let original: Vec<f32> = (0..5000u32)
+        .map(|i| (i.wrapping_mul(2654435761) % 97) as f32)
+        .collect();
+    let mut sorted: Vec<(u32, f32)> = (0..).zip(original.iter().copied()).collect();
+    sorted.sort_unstable_by(cmp_desc_by_prob);
+
+    for k in [1, 2, 20, 1000, 4999, 5000, 6000] {
+        let mut probs = original.clone();
+        let top = partial_sort_top_k(&mut probs, k, true);
+        assert_eq!(top, sorted[..k.min(sorted.len())]);
+        let mut expected = vec![0.0; original.len()];
+        for &(index, prob) in &top {
+            expected[index as usize] = prob;
+        }
+        assert_eq!(probs, expected);
+    }
 }
 
 #[test]
