@@ -14,6 +14,9 @@ mod hybrid_cache;
 mod rotating_cache;
 mod single_cache;
 
+#[cfg(test)]
+mod state_conformance;
+
 pub use full_cache::{EitherCache, LayerCaches};
 #[cfg(feature = "cuda")]
 pub(crate) use hybrid_cache::RecurrentCheckpointStateSnapshot;
