@@ -1290,3 +1290,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod quantization_conformance;
