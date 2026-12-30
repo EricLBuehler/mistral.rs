@@ -5,7 +5,7 @@ use candle_core::{Device, Result, Tensor};
 
 fn run(model: &dyn NormalModel, rows: &[&[u32]], prompt_len: usize) -> Result<Tensor> {
     let batch = rows.len();
-    let input = Tensor::new(rows.to_vec(), &Device::Cpu)?;
+    let input = Tensor::new(rows.to_vec(), model.device())?;
     let steps = rows[0].len() - prompt_len;
     let flash = FlashParams::empty(true);
     let mut logits = Vec::new();
@@ -19,7 +19,7 @@ fn run(model: &dyn NormalModel, rows: &[&[u32]], prompt_len: usize) -> Result<Te
         logits.push(model.forward(&tokens, &mut ctx)?);
         offset += len;
     }
-    Tensor::cat(&logits, 1)
+    Tensor::cat(&logits, 1)?.to_device(&Device::Cpu)
 }
 
 pub(super) fn check<M: NormalModel>(
