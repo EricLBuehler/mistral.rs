@@ -574,42 +574,53 @@ fn cmp_desc_by_prob(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
 }
 
 /// Returns the top-k (index, probability) pairs from `probs`, sorted in descending order.
-/// Uses partial sort (O(n) + O(k log k)) instead of full sort (O(n log n)).
-///
-/// If `k >= probs.len()`, returns all elements sorted.
-/// Also zeros out elements in `probs` beyond top-k if `zero_rest` is true.
-fn partial_sort_top_k(probs: &mut [f32], k: usize, zero_rest: bool) -> Vec<(u32, f32)> {
-    let n = probs.len();
-    if n == 0 || k == 0 {
+fn top_k_of(probs: &[f32], k: usize) -> Vec<(u32, f32)> {
+    let k = k.min(probs.len());
+    if k == 0 {
         return Vec::new();
     }
 
-    // Build (index, probability) pairs
-    let mut idx_probs: Vec<(u32, f32)> = (0..n as u32).map(|i| (i, probs[i as usize])).collect();
-
-    let k = k.min(n);
-
-    if k < n {
-        // Partial sort: partition so top k elements are in first k positions
-        // select_nth_unstable_by places the k-1th largest at position k-1,
-        // with all larger elements before it (unsorted) and smaller after
-        idx_probs.select_nth_unstable_by(k - 1, cmp_desc_by_prob);
-
-        if zero_rest {
-            // Zero out elements beyond top-k
-            for (idx, _) in idx_probs[k..].iter() {
-                probs[*idx as usize] = 0.0;
+    // holds at most 2k candidates, so a small k never pairs up the whole vocabulary
+    let capacity = k.saturating_mul(2).min(probs.len());
+    let mut top = Vec::with_capacity(capacity);
+    let mut floor = None;
+    for (index, &prob) in probs.iter().enumerate() {
+        // a later token loses ties, so it has to beat the floor
+        if floor.is_some_and(|floor| prob <= floor) {
+            continue;
+        }
+        if top.len() == capacity {
+            top.select_nth_unstable_by(k - 1, cmp_desc_by_prob);
+            top.truncate(k);
+            floor = Some(top[k - 1].1);
+            if floor.is_some_and(|floor| prob <= floor) {
+                continue;
             }
         }
+        top.push((index as u32, prob));
+    }
+    if k < top.len() {
+        top.select_nth_unstable_by(k - 1, cmp_desc_by_prob);
+        top.truncate(k);
+    }
+    top.sort_unstable_by(cmp_desc_by_prob);
+    top
+}
 
-        // Truncate to top k
-        idx_probs.truncate(k);
+/// `top_k_of` that also zeroes the other elements of `probs` if `zero_rest` is true.
+fn partial_sort_top_k(probs: &mut [f32], k: usize, zero_rest: bool) -> Vec<(u32, f32)> {
+    let top = top_k_of(probs, k);
+    // NaNs stay so that sampling still rejects them
+    if zero_rest && !top.is_empty() && top.len() < probs.len() {
+        for prob in probs.iter_mut().filter(|prob| !prob.is_nan()) {
+            *prob = 0.0;
+        }
+        for &(index, prob) in &top {
+            probs[index as usize] = prob;
+        }
     }
 
-    // Sort just the top k elements (descending by probability)
-    idx_probs.sort_unstable_by(cmp_desc_by_prob);
-
-    idx_probs
+    top
 }
 
 /// Find the index of the maximum element in a slice. O(n) scan.
@@ -1136,9 +1147,7 @@ impl Sampler {
             return Ok(Vec::new());
         }
 
-        // Use partial sort helper (doesn't modify probs since we pass a copy)
-        let mut probs_copy = probs.to_vec();
-        let top_k = partial_sort_top_k(&mut probs_copy, k, false);
+        let top_k = top_k_of(probs, k);
 
         // Build the result vector with natural log of probabilities and optional decoding
         let mut result = Vec::with_capacity(k);
