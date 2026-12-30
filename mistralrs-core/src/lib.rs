@@ -3116,3 +3116,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod external_conformance;
