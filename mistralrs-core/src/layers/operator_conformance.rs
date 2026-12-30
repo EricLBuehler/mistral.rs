@@ -12,11 +12,11 @@ const TOLERANCE: f32 = 3e-6;
 const GATE_CAP: f32 = 2.;
 const UP_CAP: f32 = 3.;
 
-fn inputs() -> Result<Tensor> {
+fn inputs(device: &Device) -> Result<Tensor> {
     let data = (0..2 * LENGTH * WIDTH)
         .map(|i| (i as f32).sin())
         .collect::<Vec<_>>();
-    Tensor::from_vec(data, (2, LENGTH, WIDTH), &Device::Cpu)
+    Tensor::from_vec(data, (2, LENGTH, WIDTH), device)
 }
 
 fn close(a: &Tensor, b: &Tensor, case: &str) -> Result<()> {
@@ -35,7 +35,17 @@ fn close(a: &Tensor, b: &Tensor, case: &str) -> Result<()> {
 
 #[test]
 fn rms_norm_preserves_direction_and_combines_residuals() -> Result<()> {
-    let x = inputs()?.transpose(0, 1)?;
+    check_rms_norm(&Device::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_rms_norm_preserves_direction_and_combines_residuals() -> Result<()> {
+    check_rms_norm(&Device::new_metal(0)?)
+}
+
+fn check_rms_norm(device: &Device) -> Result<()> {
+    let x = inputs(device)?.transpose(0, 1)?;
     let norm = RmsNorm::from_w(Tensor::ones(WIDTH, DType::F32, x.device())?, EPS)?;
     let y = norm.forward(&x)?;
     let rms = (x.sqr()?.mean_keepdim(D::Minus1)? + EPS)?.sqrt()?;
@@ -53,7 +63,17 @@ fn rms_norm_preserves_direction_and_combines_residuals() -> Result<()> {
 
 #[test]
 fn rotary_preserves_norms_and_relative_positions() -> Result<()> {
-    let q = inputs()?.unsqueeze(0)?;
+    check_rotary(&Device::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_rotary_preserves_norms_and_relative_positions() -> Result<()> {
+    check_rotary(&Device::new_metal(0)?)
+}
+
+fn check_rotary(device: &Device) -> Result<()> {
+    let q = inputs(device)?.unsqueeze(0)?;
     let k = q.cos()?;
     for neox in [false, true] {
         let rope =
@@ -78,7 +98,17 @@ fn rotary_preserves_norms_and_relative_positions() -> Result<()> {
 
 #[test]
 fn softcap_swiglu_agrees_across_layouts_and_is_odd_in_up() -> Result<()> {
-    let gate = inputs()?;
+    check_swiglu(&Device::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_softcap_swiglu_agrees_across_layouts_and_is_odd_in_up() -> Result<()> {
+    check_swiglu(&Device::new_metal(0)?)
+}
+
+fn check_swiglu(device: &Device) -> Result<()> {
+    let gate = inputs(device)?;
     let up = gate.cos()?;
     let split = |u: &Tensor| {
         softcap_swiglu(
