@@ -1,11 +1,13 @@
 use super::{backends::naive_sdpa, AttentionMask, FlashParams, Sdpa, SdpaParams};
-use candle_core::{Device, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor};
 
 const HEAD_DIM: usize = 64;
 const KV_HEADS: usize = 2;
 const GROUPS: usize = 2;
 const LENGTH: usize = 9;
-const TOLERANCE: f32 = 3e-4;
+const F32_TOLERANCE: f32 = 3e-4;
+#[cfg(feature = "metal")]
+const F16_TOLERANCE: f32 = 1e-3;
 
 fn inputs(heads: usize, factor: usize) -> Result<Tensor> {
     let values = (0..heads * LENGTH * HEAD_DIM)
@@ -46,10 +48,13 @@ fn visible_prefixes(q: &Tensor, k: &Tensor, v: &Tensor, window: Option<usize>) -
     Tensor::cat(&rows, 2)
 }
 
-fn check(device: &Device) -> Result<()> {
+fn check(device: &Device, dtype: DType, tolerance: f32) -> Result<()> {
     let q = inputs(KV_HEADS * GROUPS, 1)?;
     let k = inputs(KV_HEADS, 3)?;
     let v = inputs(KV_HEADS, 7)?;
+    let queries = q.to_dtype(dtype)?.to_device(device)?;
+    let keys = k.to_dtype(dtype)?.to_device(device)?;
+    let values = v.to_dtype(dtype)?.to_device(device)?;
     for window in [None, Some(3)] {
         let expected = visible_prefixes(&q, &k, &v, window)?;
         for len in [LENGTH, 3, 1] {
@@ -63,21 +68,22 @@ fn check(device: &Device) -> Result<()> {
             };
             let actual = Sdpa
                 .run_attention(
-                    &q.to_device(device)?.narrow(2, start, len)?,
-                    &k.to_device(device)?,
-                    &v.to_device(device)?,
+                    &queries.narrow(2, start, len)?,
+                    &keys,
+                    &values,
                     &mask,
                     Some(&FlashParams::empty(true)),
                     &params(GROUPS, window),
                 )?
-                .to_device(&Device::Cpu)?;
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?;
             let wanted = expected.narrow(2, start, len)?;
             assert_eq!(actual.dims(), wanted.dims());
             let errors = (actual - wanted)?.abs()?.flatten_all()?.to_vec1::<f32>()?;
             for (index, error) in errors.into_iter().enumerate() {
                 assert!(
-                    error <= TOLERANCE,
-                    "{device:?}, window={window:?}, query_len={len}, index={index}, error={error}"
+                    error <= tolerance,
+                    "{device:?}, {dtype:?}, window={window:?}, query_len={len}, index={index}, error={error}"
                 );
             }
         }
@@ -87,17 +93,19 @@ fn check(device: &Device) -> Result<()> {
 
 #[test]
 fn cpu_grouped_attention_matches_visible_prefixes() -> Result<()> {
-    check(&Device::Cpu)
+    check(&Device::Cpu, DType::F32, F32_TOLERANCE)
 }
 
 #[cfg(feature = "metal")]
 #[test]
 fn metal_grouped_attention_matches_visible_prefixes() -> Result<()> {
-    check(&Device::new_metal(0)?)
+    let device = Device::new_metal(0)?;
+    check(&device, DType::F32, F32_TOLERANCE)?;
+    check(&device, DType::F16, F16_TOLERANCE)
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_grouped_attention_matches_visible_prefixes() -> Result<()> {
-    check(&Device::new_cuda(0)?)
+    check(&Device::new_cuda(0)?, DType::F32, F32_TOLERANCE)
 }
