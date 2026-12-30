@@ -178,6 +178,10 @@ async fn ping_transport(transport: &Arc<dyn McpTransport>) -> Result<()> {
 /// - **Connection Pooling**: Maintains persistent connections for efficient tool execution
 /// - **Error Handling**: Robust error handling with proper cleanup and reconnection logic
 ///
+/// Tool callbacks share the connections of the client and keep working after it is dropped. A
+/// connection ends when the client and all callbacks that use it are gone, or on
+/// [`Self::shutdown`].
+///
 /// # Example
 ///
 /// ```rust,no_run
@@ -1156,20 +1160,6 @@ impl McpClient {
         }
 
         Ok(all_resources)
-    }
-}
-
-impl Drop for McpClient {
-    fn drop(&mut self) {
-        // Try to get the tokio runtime handle
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let servers = std::mem::take(&mut self.servers);
-            handle.spawn(async move {
-                for (_, connection) in servers {
-                    let _ = connection.close().await;
-                }
-            });
-        }
     }
 }
 
