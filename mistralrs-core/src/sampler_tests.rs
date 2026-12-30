@@ -168,6 +168,36 @@ fn test_min_p_applies_without_top_p() {
 }
 
 #[test]
+fn top_p_and_min_p_match_a_full_sort() {
+    use super::{cmp_desc_by_prob, filter_top_p_min_p};
+
+    // powers of two sum exactly, so both sides reach the same cutoff
+    let original: Vec<f32> = (0..5000u32)
+        .map(|i| 1.0 / (1u32 << (i.wrapping_mul(2654435761) % 13)) as f32)
+        .collect();
+    let mut sorted: Vec<(u32, f32)> = (0..).zip(original.iter().copied()).collect();
+    sorted.sort_unstable_by(cmp_desc_by_prob);
+    let total: f32 = original.iter().sum();
+
+    for top_p in [0.0, 0.001, 0.3, 0.9, 0.999, 1.0] {
+        for min_p in [0.0, 0.01, 0.6] {
+            let mut expected = vec![0.0; original.len()];
+            let mut cumsum = 0.0;
+            for &(index, prob) in &sorted {
+                let outside_nucleus = top_p > 0.0 && top_p < 1.0 && cumsum >= top_p * total;
+                if !outside_nucleus && (min_p == 0.0 || prob > sorted[0].1 * min_p) {
+                    expected[index as usize] = prob;
+                }
+                cumsum += prob;
+            }
+            let mut probs = original.clone();
+            filter_top_p_min_p(&mut probs, top_p, min_p);
+            assert_eq!(probs, expected, "top_p={top_p} min_p={min_p}");
+        }
+    }
+}
+
+#[test]
 fn test_top_logprobs_use_unfiltered_distribution() {
     use super::Sampler;
     use candle_core::{Device, Tensor};
