@@ -1192,6 +1192,7 @@ fn build_mixtral(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_llama(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
     let mut config = fields.rms_json();
+    config.insert("head_dim".into(), json!(fields.head_dim));
     config.remove("sliding_window");
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("rope_scaling".into(), llama_rope_scaling(metadata)?);

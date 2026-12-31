@@ -201,6 +201,9 @@ impl ToolCallingMatcher {
         if matches!(self.tool_choice, ToolChoice::None) {
             return Ok((false, false));
         }
+        if self.preferred_tool_call_format == Some(ToolCallFormat::MiniCpm5) {
+            return Ok(parsers::minicpm5::prefix_status(message_prefix));
+        }
         let raw_prefix = message_prefix;
         let message_prefix = process_model_specific_message(message_prefix)?;
         let message_prefix = fix_broken_json(&message_prefix).map_err(candle_core::Error::msg)?;
@@ -238,19 +241,30 @@ impl ToolCallingMatcher {
         if matches!(self.tool_choice, ToolChoice::None) {
             return Ok((Some(message.to_string()), Vec::new()));
         }
-        let (message, content) =
-            if let Some((message, content)) = parsers::extract_model_specific_message(message)? {
-                let content = content.trim_start().to_string();
-                let content = if content.is_empty() {
-                    None
-                } else {
-                    Some(content)
-                };
-                (message, content)
+        let is_minicpm5 = self.preferred_tool_call_format == Some(ToolCallFormat::MiniCpm5);
+        let extracted = if is_minicpm5 {
+            parsers::minicpm5::extract(message)
+        } else {
+            parsers::extract_model_specific_message(message)?
+        };
+        let (message, content) = if let Some((message, content)) = extracted {
+            let content = content.trim_start().to_string();
+            let content = if content.is_empty() {
+                None
             } else {
-                (process_model_specific_message(message)?, None)
+                Some(content)
             };
-        let message = fix_broken_json(&message)?;
+            (message, content)
+        } else if is_minicpm5 {
+            (message.to_string(), None)
+        } else {
+            (process_model_specific_message(message)?, None)
+        };
+        let message = if is_minicpm5 {
+            message
+        } else {
+            fix_broken_json(&message)?
+        };
 
         let mut calls = if let Ok(deser) =
             serde_json::from_str::<CalledFunctionParameters>(&message)
@@ -292,7 +306,11 @@ impl ToolCallingMatcher {
         if self.preferred_tool_call_format == Some(ToolCallFormat::Flint) {
             parsers::flint::coerce_arguments(self.tools.as_deref().map(Vec::as_slice), &mut calls)?;
         } else if let Some(tools) = self.tools.as_deref() {
-            coerce_arguments_by_schema(tools, &mut calls)?;
+            if is_minicpm5 {
+                parsers::minicpm5_values::coerce_arguments(tools, &mut calls)?;
+            } else {
+                coerce_arguments_by_schema(tools, &mut calls)?;
+            }
         }
 
         // Filter out hallucinated tool names.

@@ -93,6 +93,10 @@ Tool calls come back as standard `tool_calls`, streaming or not. Send the tool d
 
 The checkpoint sets its own sampling defaults: temperature 1.0, top-p 0.95, and top-k 20. For hard problems, the model authors recommend an output budget of at least 32,768 tokens, since reasoning counts toward it. A `finish_reason` of `"length"` means the model ran out of budget, possibly before it answered.
 
+## MiniCPM5
+
+`openbmb/MiniCPM5-1B` uses the Llama architecture and loads from safetensors or GGUF. mistral.rs detects its tool-call format from the chat template in the checkpoint. Constrained decoding covers tool and argument names but not argument values, even with `strict: true`, and a value that does not match its declared type arrives as the model wrote it, so validate values in your own code. See the [MiniCPM5 tool calling example](/examples/server/minicpm5-tools/).
+
 ## MoE models and MoQE
 
 MoQE quantizes only the routed experts of a mixture-of-experts (MoE) model, which hold most of its weights, and leaves the rest at its original precision:

@@ -71,6 +71,7 @@ impl Config {
             vocab_size: self.text_config.vocab_size,
             num_hidden_layers: self.text_config.num_hidden_layers,
             num_attention_heads: self.text_config.num_attention_heads,
+            head_dim: None,
             num_key_value_heads: self.text_config.num_key_value_heads,
             rms_norm_eps: self.text_config.rms_norm_eps,
             rope_theta: self.text_config.rope_theta,

@@ -109,6 +109,10 @@ fn detects_tool_call_format_from_template() {
         ("<｜tool▁call▁begin｜>function", ToolCallFormat::DeepSeek),
         ("<tool_call>{{ tool }}</tool_call>", ToolCallFormat::Qwen),
         (
+            r#"<function name="x"><param name="y">z</param></function>"#,
+            ToolCallFormat::MiniCpm5,
+        ),
+        (
             "<tool_call>name<arg_key>key</arg_key><arg_value>value</arg_value></tool_call>",
             ToolCallFormat::Flint,
         ),
@@ -537,6 +541,43 @@ fn flint_reference_template_sanitizes_non_assistant_text_and_leaves_reasoning_op
         chat_template.tool_call_format(),
         Some(ToolCallFormat::Flint)
     );
+}
+
+#[test]
+fn minicpm5_reference_template_replays_tool_history() {
+    let source = include_str!("../../../chat_templates/minicpm5.jinja");
+    assert_eq!(
+        template_tool_call_format(source),
+        Some(ToolCallFormat::MiniCpm5)
+    );
+    let mut assistant = assistant_message_with_tool_calls();
+    assistant.insert("content".to_string(), Either::Left(String::new()));
+    let tools = vec![Tool {
+        tp: ToolType::Function,
+        function: Function {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: None,
+            strict: None,
+        },
+    }];
+    let rendered = apply_chat_template_to(
+        vec![
+            user_text_message("Weather in Boston?"),
+            assistant,
+            tool_result_message("get_weather", "Sunny"),
+        ],
+        true,
+        Some(false),
+        None,
+        &ChatTemplateValue(Either::Left(source.to_string())),
+        Some("<s>".to_string()),
+        None,
+        None,
+        tools,
+    )
+    .unwrap();
+    assert!(rendered.ends_with("<|im_start|>assistant\n<function name=\"get_weather\"><param name=\"city\">Boston</param></function><|im_end|>\n<|im_start|>user\n<tool_response>\nSunny\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{rendered}");
 }
 
 #[test]

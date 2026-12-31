@@ -495,6 +495,8 @@ fn template_tool_call_format(template: &str) -> Option<ToolCallFormat> {
         Some(ToolCallFormat::Gemma4)
     } else if is_liquid_tool_template(template) {
         Some(ToolCallFormat::Liquid)
+    } else if template.contains("<function name=\"") && template.contains("<param name=\"") {
+        Some(ToolCallFormat::MiniCpm5)
     } else if template.contains("<|python_tag|>") {
         Some(ToolCallFormat::Llama)
     } else if template.contains("[TOOL_CALLS]") {

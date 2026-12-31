@@ -13,6 +13,8 @@ mod hunyuan;
 pub(crate) mod inkling;
 mod liquid;
 mod llama;
+pub(super) mod minicpm5;
+pub(super) mod minicpm5_values;
 mod mistral_nemo;
 mod qwen;
 
@@ -26,6 +28,7 @@ const TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     "</tool_call>",
     "</function>",
     "</parameter>",
+    "</param>",
     "<arg_key>",
     "</arg_key>",
     "<arg_value>",
@@ -53,6 +56,8 @@ pub enum ToolCallFormat {
     Atem,
     /// `<tool_call>{"name":"...","arguments":{...}}</tool_call>`
     Qwen,
+    /// `<function name="NAME"><param name="KEY">VALUE</param></function>`
+    MiniCpm5,
     /// `<|python_tag|>{"name":"...","parameters":{...}}`
     Llama,
     /// `<|tool_call_start|>[name(arg="value")]<|tool_call_end|>`
@@ -160,6 +165,9 @@ pub fn build_tool_call_grammar_with_format(
             .ends_with(flint::TOOL_CALL_OPEN)
             .then(|| flint::FlintParser.tool_call_grammar(tools, text));
     }
+    if format == Some(ToolCallFormat::MiniCpm5) {
+        return minicpm5::continuation_grammar(tools, text);
+    }
     build_tool_call_grammar(text, tools)
 }
 
@@ -169,6 +177,9 @@ pub fn build_required_tool_call_grammar(
 ) -> TopLevelGrammar {
     if format == Some(ToolCallFormat::Harmony) {
         return harmony::required_tool_call_grammar(tools, false);
+    }
+    if format == Some(ToolCallFormat::MiniCpm5) {
+        return minicpm5::required_grammar(tools);
     }
 
     if let Some(format) = format {
@@ -194,6 +205,12 @@ pub fn specialize_tool_call_grammar(grammar: &mut TopLevelGrammar, tok_trie: &to
     for token in TOOL_CALL_CONTROL_TOKENS {
         if tok_trie.get_special_token(token).is_some() {
             *lark = lark.replace(&format!(r#""{token}""#), token);
+        }
+    }
+    // Lark has no name syntax for a token without the closing `>`, so refer to it by id
+    for token in minicpm5::PARTIAL_TAG_TOKENS {
+        if let Some(id) = tok_trie.get_special_token(token) {
+            *lark = lark.replace(&format!(r#""{token}""#), &format!("<[{id}]>"));
         }
     }
 }
@@ -238,7 +255,7 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
             strip_delimited_segments(message, "<atem:function_calls>", "</atem:function_calls>")
         }
         ToolCallFormat::Inkling => inkling::strip_tool_calls(message),
-        ToolCallFormat::Harmony => message.to_string(),
+        ToolCallFormat::Harmony | ToolCallFormat::MiniCpm5 => message.to_string(),
     }
 }
 

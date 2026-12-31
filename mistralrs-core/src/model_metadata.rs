@@ -63,9 +63,12 @@ impl NormalLoaderType {
                 examples: &[ex!("mistralai/Mixtral-8x7B-Instruct-v0.1")],
             },
             Self::Llama => ArchMetadata {
-                families: &["Llama 2", "Llama 3.x"],
+                families: &["Llama 2", "Llama 3.x", "MiniCPM5"],
                 modalities: m,
-                examples: &[ex!("meta-llama/Llama-3.1-8B-Instruct")],
+                examples: &[
+                    ex!("meta-llama/Llama-3.1-8B-Instruct", "Llama 3.1"),
+                    ex!("openbmb/MiniCPM5-1B", "MiniCPM5"),
+                ],
             },
             Self::Phi2 => ArchMetadata {
                 families: &["Phi-2"],

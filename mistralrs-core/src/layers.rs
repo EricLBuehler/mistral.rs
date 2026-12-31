@@ -1085,7 +1085,7 @@ pub struct Llama3RopeConfig {
 }
 
 fn calculate_default_inv_freq(cfg: &llama::Config) -> Vec<f32> {
-    let head_dim = cfg.hidden_size / cfg.num_attention_heads;
+    let head_dim = cfg.head_dim();
     (0..head_dim)
         .step_by(2)
         .map(|i| 1f32 / cfg.rope_theta.powf(i as f32 / head_dim as f32))
@@ -1147,7 +1147,7 @@ impl Llama3RotaryEmbedding {
                 ..
             }) => Ok(Self(RotaryEmbedding::new(
                 cfg.rope_theta,
-                cfg.hidden_size / cfg.num_attention_heads,
+                cfg.head_dim(),
                 cfg.max_position_embeddings,
                 dev,
                 is_gpt_neox,

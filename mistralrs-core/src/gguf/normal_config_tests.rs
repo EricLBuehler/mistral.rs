@@ -745,6 +745,20 @@ fn llama_linear_rope_and_baked_factor_gate_are_explicit() {
 }
 
 #[test]
+fn llama_keeps_an_explicit_head_dimension() {
+    let loader = NormalLoaderType::Llama;
+    let (architecture, mut metadata, tensors) = default_fixture(&loader);
+    insert_u32(&mut metadata, architecture, "embedding_length", 1536);
+    insert_u32(&mut metadata, architecture, "attention.head_count", 16);
+    insert_u32(&mut metadata, architecture, "attention.key_length", 128);
+    let config = synthesize_normal_config_value(&loader, &metadata, &tensors).unwrap();
+    let mut config: models::llama::Config = serde_json::from_value(config).unwrap();
+    assert_eq!(config.head_dim(), 128);
+    config.head_dim = None;
+    assert_eq!(config.head_dim(), 96);
+}
+
+#[test]
 fn qwen_sliding_policies_preserve_layer_semantics() {
     let loader = NormalLoaderType::Qwen2;
     let (architecture, mut metadata, tensors) = default_fixture(&loader);
