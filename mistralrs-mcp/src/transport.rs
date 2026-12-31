@@ -228,10 +228,13 @@ impl HttpTransport {
 
                 match field {
                     "data" => {
-                        // Try to parse the JSON data
+                        // Try to parse the JSON data, skipping the notifications and requests
+                        // that a server can send before the response
                         if let Ok(parsed) = serde_json::from_str::<Value>(value) {
-                            json_data = Some(parsed);
-                            break;
+                            if parsed.get("method").is_none() {
+                                json_data = Some(parsed);
+                                break;
+                            }
                         }
                     }
                     "event" => {
@@ -467,8 +470,79 @@ pub struct ProcessTransport {
     child: std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
     request_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stdin: std::sync::Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
-    stdout_reader:
-        std::sync::Arc<tokio::sync::Mutex<tokio::io::BufReader<tokio::process::ChildStdout>>>,
+    pending_responses: PendingResponses,
+}
+
+/// Senders for the requests that wait for a response, by request id.
+type ResponseSenders = HashMap<u64, tokio::sync::oneshot::Sender<Value>>;
+
+/// `None` once the server has closed its output.
+type PendingResponses = std::sync::Arc<std::sync::Mutex<Option<ResponseSenders>>>;
+
+/// Take the sender for the request that `response` answers.
+fn take_sender(
+    pending: &mut ResponseSenders,
+    response: &Value,
+) -> Option<tokio::sync::oneshot::Sender<Value>> {
+    // Requests that timed out no longer wait
+    pending.retain(|_, sender| !sender.is_closed());
+    // Parse error or invalid request: the server could not read the request, so it does not
+    // know the id. Other errors without an id can answer a notification.
+    let unreadable = matches!(response["error"]["code"].as_i64(), Some(-32700 | -32600));
+    let id = if response["id"].is_null() && unreadable && pending.len() == 1 {
+        *pending.keys().next()?
+    } else {
+        response["id"].as_u64()?
+    };
+    pending.remove(&id)
+}
+
+/// Read the messages of an MCP server and hand each response to the request it answers.
+async fn dispatch_responses(
+    mut stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    pending_responses: PendingResponses,
+) {
+    use tokio::io::AsyncBufReadExt;
+
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if !matches!(stdout.read_until(b'\n', &mut line).await, Ok(1..)) {
+            break;
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+            tracing::warn!(
+                "Ignoring MCP server output that is not JSON: {}",
+                String::from_utf8_lossy(&line).trim_end()
+            );
+            continue;
+        };
+        // Skip notifications and requests from the server
+        if message.get("method").is_some() {
+            continue;
+        }
+        let sender = pending_responses
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|pending| take_sender(pending, &message));
+        if sender.is_none() || message["id"].is_null() {
+            tracing::warn!(
+                "MCP response without the id of a waiting request: id {}, error {}",
+                message["id"],
+                message["error"]
+            );
+        }
+        if let Some(sender) = sender {
+            let _ = sender.send(message);
+        }
+    }
+    // Dropping the senders fails the requests that still wait
+    *pending_responses.lock().unwrap() = None;
+}
+
+fn server_closed_error() -> anyhow::Error {
+    anyhow::anyhow!("MCP server process closed its output")
 }
 
 impl ProcessTransport {
@@ -562,13 +636,17 @@ impl ProcessTransport {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("Failed to get stdout handle"))?;
-        let stdout_reader = BufReader::new(stdout);
+        let pending_responses = std::sync::Arc::new(std::sync::Mutex::new(Some(HashMap::new())));
+        tokio::spawn(dispatch_responses(
+            BufReader::new(stdout),
+            pending_responses.clone(),
+        ));
 
         Ok(Self {
             child: std::sync::Arc::new(tokio::sync::Mutex::new(child)),
             request_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             stdin: std::sync::Arc::new(tokio::sync::Mutex::new(stdin)),
-            stdout_reader: std::sync::Arc::new(tokio::sync::Mutex::new(stdout_reader)),
+            pending_responses,
         })
     }
 }
@@ -628,9 +706,16 @@ impl McpTransport for ProcessTransport {
     /// }
     /// ```
     async fn send_request(&self, method: &str, params: Value) -> Result<Value> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
-        let (_, request_body) = build_jsonrpc_request(&self.request_id, method, params);
+        let (id, request_body) = build_jsonrpc_request(&self.request_id, method, params);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.pending_responses
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or_else(server_closed_error)?
+            .insert(id, sender);
 
         // Send request via stdin
         let request_line = serde_json::to_string(&request_body)? + "\n";
@@ -639,13 +724,7 @@ impl McpTransport for ProcessTransport {
         stdin.flush().await?;
         drop(stdin);
 
-        // Read response from stdout
-        let mut stdout_reader = self.stdout_reader.lock().await;
-        let mut response_line = String::new();
-        stdout_reader.read_line(&mut response_line).await?;
-        drop(stdout_reader);
-
-        let response_body: Value = serde_json::from_str(response_line.trim())?;
+        let response_body = receiver.await.map_err(|_| server_closed_error())?;
 
         extract_jsonrpc_result(response_body)
     }
