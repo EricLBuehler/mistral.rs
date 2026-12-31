@@ -71,13 +71,11 @@ pub fn qtensor_indexed_moe_forward(
 
     let device = x.device();
 
-    // Dequantize all weights to f32
     let weights = qtensor.dequantize(device)?;
-
-    // Create an UnquantLinear and use its gather_forward
+    let input = x.to_dtype(weights.dtype())?;
     let unquant = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(weights, None)))?;
 
-    unquant.gather_forward(x, ids)
+    unquant.gather_forward(&input, ids)?.to_dtype(x.dtype())
 }
 
 /// Perform indexed MoE forward pass on a QMatMul.
