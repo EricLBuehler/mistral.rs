@@ -172,8 +172,15 @@ impl HarmonyContext {
 
     /// Process a token and return any new delta content
     pub fn process_token(&mut self, token_id: u32) -> HarmonyDelta {
+        let completed = self.parser.messages().len();
         // process() returns Result, ignore errors for robustness
         let _ = self.parser.process(token_id);
+        // current_content() starts over for each message, even on the same channel.
+        if self.parser.messages().len() != completed {
+            self.last_analysis_len = 0;
+            self.last_commentary_len = 0;
+            self.last_final_len = 0;
+        }
         self.extract_delta()
     }
 
@@ -513,5 +520,40 @@ mod tests {
 
         let none = HarmonyDelta::default();
         assert_eq!(none.reasoning_content(), None);
+    }
+
+    #[test]
+    #[ignore = "set TIKTOKEN_ENCODINGS_BASE to a directory containing o200k_base.tiktoken"]
+    fn repeated_reasoning_messages_keep_their_full_content() {
+        std::env::var("TIKTOKEN_ENCODINGS_BASE").expect("use a local Harmony vocabulary");
+        prewarm_harmony_encoding();
+        for channel in ["analysis", "commentary"] {
+            let input = format!(
+                "<|channel|>{channel}<|message|>\u{4e2d}<|end|>\
+                 <|start|>assistant<|channel|>{channel}<|message|>\u{6587}<|end|>\
+                 <|start|>assistant<|channel|>final<|message|>ok<|return|>"
+            );
+            let tokens = get_harmony_encoding()
+                .tokenizer()
+                .encode_with_special_tokens(&input);
+            let mut parser = HarmonyContext::new().unwrap();
+            let mut streamed = String::new();
+            let mut deltas = String::new();
+            for id in tokens {
+                let delta = parser.process_token(id);
+                deltas.push_str(&delta.reasoning_content().unwrap_or_default());
+                streamed.push_str(&parser.get_reasoning_delta().unwrap_or_default());
+            }
+            parser.process_eos();
+            let expected = "\u{4e2d}\u{6587}";
+            assert_eq!(deltas, expected, "{channel}");
+            assert_eq!(streamed, expected, "{channel}");
+            assert_eq!(
+                parser.reasoning_content().as_deref(),
+                Some(expected),
+                "{channel}"
+            );
+            assert_eq!(parser.final_content().as_deref(), Some("ok"), "{channel}");
+        }
     }
 }
