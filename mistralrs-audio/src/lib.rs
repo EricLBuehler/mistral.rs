@@ -30,12 +30,15 @@ impl AudioInput {
             hound::SampleFormat::Float => reader
                 .samples::<f32>()
                 .collect::<std::result::Result<_, _>>()?,
-            hound::SampleFormat::Int => reader
-                .samples::<i16>()
-                // Match libsndfile/soundfile normalization for PCM16 by
-                // dividing by the full signed range, not by `i16::MAX`.
-                .map(|s| s.map(|v| v as f32 / 32768.0))
-                .collect::<std::result::Result<_, _>>()?,
+            hound::SampleFormat::Int => {
+                // Match libsndfile/soundfile normalization by dividing by the
+                // full signed range of the file's bit depth.
+                let full_scale = (1u64 << (spec.bits_per_sample - 1)) as f32;
+                reader
+                    .samples::<i32>()
+                    .map(|s| s.map(|v| v as f32 / full_scale))
+                    .collect::<std::result::Result<_, _>>()?
+            }
         };
         Ok(Self {
             samples,
@@ -196,6 +199,33 @@ mod tests {
         assert_eq!(input.samples, vec![-1.0, 32767.0 / 32768.0]);
 
         std::fs::remove_file("/tmp/test_full_scale.wav").unwrap();
+    }
+
+    #[test]
+    fn read_wav_scales_by_bit_depth() {
+        for bits_per_sample in [8, 16, 24, 32] {
+            let spec = WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample,
+                sample_format: SampleFormat::Int,
+            };
+            let path = std::env::temp_dir().join(format!(
+                "mistralrs_audio_{}_{bits_per_sample}.wav",
+                std::process::id()
+            ));
+            let half_scale = 1i32 << (bits_per_sample - 2);
+            let mut writer = WavWriter::create(&path, spec).unwrap();
+            writer.write_sample(half_scale).unwrap();
+            writer.write_sample(-half_scale).unwrap();
+            writer.finalize().unwrap();
+
+            let input = AudioInput::read_wav(path.to_str().unwrap()).unwrap();
+            let decoded = AudioInput::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(input.samples, vec![0.5, -0.5], "{bits_per_sample}-bit");
+            assert_eq!(input.samples, decoded.samples, "{bits_per_sample}-bit");
+        }
     }
 
     #[test]
