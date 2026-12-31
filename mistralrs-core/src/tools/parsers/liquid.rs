@@ -9,6 +9,7 @@ use serde_json::{Map, Number, Value};
 use super::ToolFormatParser;
 use crate::Tool;
 
+const UNICODE_ESCAPE_DIGITS: usize = 4;
 const START: &str = "<|tool_call_start|>";
 const END: &str = "<|tool_call_end|>";
 
@@ -250,6 +251,25 @@ fn parse_liquid_key(raw: &str) -> std::result::Result<String, String> {
     }
 }
 
+fn parse_unicode_escape(chars: &mut std::str::CharIndices<'_>) -> Option<char> {
+    fn code_unit(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
+        let mut unit = 0u16;
+        for _ in 0..UNICODE_ESCAPE_DIGITS {
+            unit = (unit << 4) | chars.next()?.1.to_digit(16)? as u16;
+        }
+        Some(unit)
+    }
+
+    let first = code_unit(chars)?;
+    if let Some(ch) = char::from_u32(u32::from(first)) {
+        return Some(ch);
+    }
+    if chars.next()?.1 != '\\' || chars.next()?.1 != 'u' {
+        return None;
+    }
+    char::decode_utf16([first, code_unit(chars)?]).next()?.ok()
+}
+
 fn parse_quoted_string(raw: &str) -> std::result::Result<String, String> {
     let mut chars = raw.char_indices();
     let Some((_, quote @ ('"' | '\''))) = chars.next() else {
@@ -258,9 +278,13 @@ fn parse_quoted_string(raw: &str) -> std::result::Result<String, String> {
 
     let mut out = String::new();
     let mut escaped = false;
-    for (idx, ch) in chars {
+    while let Some((idx, ch)) = chars.next() {
         if escaped {
             match ch {
+                'u' => out.push(
+                    parse_unicode_escape(&mut chars)
+                        .ok_or_else(|| "Invalid Unicode escape in Liquid string".to_string())?,
+                ),
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
@@ -431,6 +455,32 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "get_weather");
         assert_eq!(parsed[0].parameters["location"], "Paris");
+    }
+
+    #[test]
+    fn decodes_unicode_escapes_in_quoted_values_and_keys() {
+        let message = r#"<|tool_call_start|>[echo(v="\u00e9\ud83d\ude00", meta={'\u4e2d':'e\u0301'}, literal="\\u00e9")]<|tool_call_end|>"#;
+        let parsed = LiquidParser.parse(message).unwrap().unwrap();
+        let [call]: [CalledFunctionParameters; 1] = serde_json::from_str(&parsed).unwrap();
+        assert_eq!(
+            call.parameters,
+            serde_json::json!({"v": "\u{e9}\u{1f600}", "meta": {"\u{4e2d}": "e\u{301}"}, "literal": r"\u00e9"})
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_unicode_escapes() {
+        for escape in [
+            r"\u12",
+            r"\u00gg",
+            r"\ud800",
+            r"\udc00",
+            r"\ud800\u0041",
+            r"\udc00\ud800",
+        ] {
+            let message = format!(r#"<|tool_call_start|>[echo(v="{escape}")]<|tool_call_end|>"#);
+            assert!(LiquidParser.parse(&message).is_err(), "{message}");
+        }
     }
 
     #[test]
