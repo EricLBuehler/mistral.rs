@@ -20,10 +20,7 @@ use crate::{
     },
     utils::varbuilder_utils::DeviceForLoadTensor,
     vision_models::{
-        lfm3_d1::{
-            config::{Config, ModelConfig},
-            DecisionProcessor, Lfm3D1Model,
-        },
+        lfm3_d1::{config::Config, DecisionProcessor, Lfm3D1Model},
         lfm3_omni::memory::{ActivationMemory, AudioMemoryEstimate},
         preprocessor_config::PreProcessorConfig,
         processor_config::ProcessorConfig,
@@ -236,7 +233,9 @@ impl DeviceMappedModelLoader for Lfm3D1Loader {
         Lfm3VlLoader.num_layers(config)
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
-        Ok(Box::new(ModelConfig(Lfm3VlLoader.model_config(config)?)))
+        Ok(Box::new(crate::decision::DecisionModelConfig(
+            Lfm3VlLoader.model_config(config)?,
+        )))
     }
 
     fn supports_checkpoint_weight_inventory(&self, _config: &str) -> Result<bool> {

@@ -23,7 +23,7 @@ use self::minicpmo::{MiniCpmOConfig, MiniCpmOModel, MiniCpmOProcessor};
 
 use super::{
     ActivationModelConfig, DeviceMappedModelLoader, Lfm3AudioLoader, Lfm3D1Loader, Lfm3OmniLoader,
-    Lfm3VlLoader, NonMappedSubModel, NormalLoadingMetadata,
+    Lfm3VlLoader, NemotronDecisionLoader, NonMappedSubModel, NormalLoadingMetadata,
 };
 use crate::amoe::AnyMoeBaseModelMixin;
 use crate::attention::ATTENTION_CHUNK_SIZE;
@@ -438,6 +438,7 @@ multimodal_architectures! {
     Lfm3Vl: "lfm3vl" ["lfm3_vl"], ["Lfm3VlForConditionalGeneration"], Lfm3VlLoader;
     Lfm3Audio: "lfm3audio" ["lfm3_audio"], ["Lfm3AudioForConditionalGeneration"], Lfm3AudioLoader;
     Lfm3Omni: "lfm3omni" ["lfm3_omni"], ["Lfm3OmniForConditionalGeneration"], Lfm3OmniLoader;
+    NemotronDecision: "nemotrondecision" ["nemotron_decision"], ["NemotronForDecision"], NemotronDecisionLoader;
     Lfm3D1: "lfm3d1" ["lfm3_d1"], ["D1Model"], Lfm3D1Loader;
     VLlama: "vllama" [], ["MllamaForConditionalGeneration"], VLlamaLoader;
     Qwen2VL: "qwen2vl" [], ["Qwen2VLForConditionalGeneration"], Qwen2VLLoader;

@@ -257,7 +257,9 @@ impl MultimodalModel for Lfm3D1Model {
         self.vision.config()
     }
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
-        Arc::new(config::ModelConfig(self.vision.model_config()))
+        Arc::new(crate::decision::DecisionModelConfig(
+            self.vision.model_config(),
+        ))
     }
     fn supports_mixed_media_batches(&self) -> bool {
         true

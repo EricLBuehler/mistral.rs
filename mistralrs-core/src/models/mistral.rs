@@ -196,14 +196,11 @@ impl Attention {
         })
     }
 
-    fn forward(
+    fn project_qkv(
         &self,
         xs: &Tensor,
-        attention_mask: &AttentionMask,
-        kv_cache: &mut KvCache,
-        ctx: &mut ModelForwardContext<'_>,
-        layer_idx: usize,
-    ) -> Result<Tensor> {
+        rope_positions: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let (b_sz, q_len, _) = xs.dims3()?;
 
         let (q, k, v) =
@@ -226,9 +223,6 @@ impl Attention {
             (q, k, v)
         };
 
-        let rope_positions = ctx
-            .text_positions(q.device(), q.dim(2)?)?
-            .ok_or_else(|| candle_core::Error::msg("missing RoPE positions"))?;
         let (mut q, k) = self.rotary_emb.forward(&q, &k, rope_positions)?;
         if let Some((scale, floor_scale)) = self.attention_temperature {
             let floor = (rope_positions.to_dtype(DType::F32)? / floor_scale as f64)?.floor()?;
@@ -239,6 +233,21 @@ impl Attention {
                 .broadcast_mul(&scales)?
                 .to_dtype(q.dtype())?;
         }
+        Ok((q, k, v))
+    }
+
+    fn forward(
+        &self,
+        xs: &Tensor,
+        attention_mask: &AttentionMask,
+        kv_cache: &mut KvCache,
+        ctx: &mut ModelForwardContext<'_>,
+        layer_idx: usize,
+    ) -> Result<Tensor> {
+        let positions = ctx
+            .text_positions(xs.device(), xs.dim(1)?)?
+            .ok_or_else(|| candle_core::Error::msg("missing RoPE positions"))?;
+        let (q, k, v) = self.project_qkv(xs, positions)?;
         let metadata = ctx.paged_layer(layer_idx);
 
         let attn_output = LayerAttention {
@@ -320,9 +329,13 @@ impl DecoderLayer {
         let xs = self
             .self_attn
             .forward(&xs, attention_mask, kv_cache, ctx, layer_idx)?;
+        self.finish(residual, &xs)
+    }
+
+    fn finish(&self, residual: &Tensor, xs: &Tensor) -> Result<Tensor> {
         let (residual, xs) = self
             .post_attention_layernorm
-            .forward_add_rms_norm(&xs, residual)?;
+            .forward_add_rms_norm(xs, residual)?;
         let xs = self.mlp.forward(&xs)?;
         residual + xs
     }
@@ -520,6 +533,36 @@ impl Model {
             },
             mapper,
         })
+    }
+
+    pub(crate) fn decision_logits(
+        &self,
+        ids: &[u32],
+        positions: &[u32],
+        marks: &[u32],
+        attention: impl Fn(&Tensor, &Tensor, &Tensor, &SdpaParams) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let input = Tensor::from_slice(ids, (1, ids.len()), &self.device)?;
+        let mut xs = self.get_input_embeddings(&input)?;
+        let positions = Tensor::from_slice(positions, positions.len(), &self.device)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = self.mapper.map(xs, i)?;
+            let attn = &layer.self_attn;
+            let norm = layer.input_layernorm.forward(&xs)?;
+            let (q, k, v) = attn.project_qkv(&norm, &positions.to_device(xs.device())?)?;
+            let y = attention(&q, &k, &v, &attn.sdpa_params)?
+                .transpose(1, 2)?
+                .reshape((1, ids.len(), ()))?;
+            xs = layer.finish(&xs, &attn.o_proj.forward(&y)?)?;
+        }
+        let indices = Tensor::from_slice(marks, marks.len(), xs.device())?;
+        let selected = xs
+            .squeeze(0)?
+            .index_select(&indices, 0)?
+            .to_device(&self.device)?;
+        self.lm_head
+            .forward(&selected.apply(&self.norm)?)?
+            .to_dtype(DType::F32)
     }
 
     pub fn get_input_embeddings(&self, input_ids: &Tensor) -> Result<Tensor> {
