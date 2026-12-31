@@ -235,6 +235,7 @@ impl ToolCallingMatcher {
         &self,
         message: &str,
     ) -> anyhow::Result<(Option<String>, Vec<ToolCallResponse>)> {
+        let original = message;
         if matches!(self.tool_choice, ToolChoice::None) {
             return Ok((Some(message.to_string()), Vec::new()));
         }
@@ -285,6 +286,12 @@ impl ToolCallingMatcher {
         } else {
             if self.tool_choice.requires_tool_call() {
                 anyhow::bail!("Tool choice was required but no tools were called.")
+            }
+            // Llama extracts the suffix even when it is still an incomplete call.
+            if let Some((prefix, tail)) = original.split_once(parsers::LLAMA_TOOL_TAG) {
+                if prefix.trim_start() == content.as_deref().unwrap_or_default() {
+                    return Ok((Some(format!("{prefix}{tail}")), Vec::new()));
+                }
             }
             return Ok((Some(message), Vec::new()));
         };
