@@ -444,6 +444,54 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "set TIKTOKEN_ENCODINGS_BASE to a directory containing o200k_base.tiktoken"]
+    fn unicode_harmony_messages() {
+        std::env::var("TIKTOKEN_ENCODINGS_BASE").expect("use a local Harmony vocabulary");
+        prewarm_harmony_encoding();
+        let analysis = "e\u{301}\u{4e2d}";
+        let commentary = "\u{639}\u{1f680}";
+        let visible = "caf\u{e9}\u{1f469}\u{200d}\u{1f4bb}";
+        let input = format!(
+            "<|channel|>analysis<|message|>{analysis}<|end|>\
+             <|start|>assistant<|channel|>commentary<|message|>{commentary}<|end|>\
+             <|start|>assistant<|channel|>final<|message|>{visible}<|return|>"
+        );
+        let tokens = get_harmony_encoding()
+            .tokenizer()
+            .encode_with_special_tokens(&input);
+        crate::test_chunks::for_each_chunking(
+            &tokens,
+            |_| true,
+            |chunks, schedule| {
+                let context = format!("Harmony tokens {schedule}");
+                let mut parser = HarmonyContext::new().unwrap();
+                let mut content = String::new();
+                let mut reasoning = String::new();
+                for chunk in chunks.iter().copied().map(Some).chain([None]) {
+                    if let Some(ids) = chunk {
+                        for &id in ids {
+                            parser.process_token(id);
+                        }
+                    } else {
+                        parser.process_eos();
+                    }
+                    content.push_str(&parser.get_final_delta().unwrap_or_default());
+                    reasoning.push_str(&parser.get_reasoning_delta().unwrap_or_default());
+                }
+                assert_eq!(parser.accumulated().analysis, analysis, "{context}");
+                assert_eq!(parser.accumulated().commentary, commentary, "{context}");
+                assert_eq!(reasoning, format!("{analysis}{commentary}"), "{context}");
+                assert_eq!(content, visible, "{context}");
+                assert_eq!(
+                    parser.final_content().as_deref(),
+                    Some(visible),
+                    "{context}"
+                );
+            },
+        );
+    }
+
+    #[test]
     fn test_is_harmony_template() {
         // Should detect Harmony templates
         assert!(is_harmony_template(

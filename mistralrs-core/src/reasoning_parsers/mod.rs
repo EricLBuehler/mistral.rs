@@ -8,6 +8,8 @@ pub(crate) mod budget;
 pub(crate) mod format;
 pub mod harmony;
 pub mod tag_based;
+#[cfg(test)]
+mod unicode;
 
 pub use harmony::{HarmonyContext, HarmonyToolCall};
 pub use tag_based::TagReasoningContext;
