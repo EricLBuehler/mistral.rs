@@ -12,6 +12,6 @@ mistralrs_metal_compile::metal_source_set! {
         "kv_scale_update",
         "gather_kv_cache",
     ],
-    header_sources: ["utils", "float8"],
+    header_sources: ["utils", "float8", "cache_constants", "paged_decode_common"],
     include_only_sources: [],
 }

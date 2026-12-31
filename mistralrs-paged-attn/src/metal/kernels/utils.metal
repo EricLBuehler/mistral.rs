@@ -3,6 +3,8 @@
 // Licensed under the Apache License 2.0
 // Copyright © 2023 Apple Inc.
 
+#pragma once
+
 #include "float8.metal"
 #include <metal_stdlib>
 

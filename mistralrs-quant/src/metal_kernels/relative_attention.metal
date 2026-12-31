@@ -118,7 +118,8 @@ template <typename T>
     threadgroup float *weights [[threadgroup(1)]],
     threadgroup float *q [[threadgroup(2)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]]) {
+    uint3 tpitg3 [[thread_position_in_threadgroup]]) {
+  const uint tid = tpitg3.x;
   const uint row = tgpig.x;
   const uint tile = tgpig.y;
   const uint seq = row / heads;
@@ -253,7 +254,7 @@ template <typename T>
       threadgroup float *weights [[threadgroup(1)]],                           \
       threadgroup float *q [[threadgroup(2)]],                                 \
       uint3 tgpig [[threadgroup_position_in_grid]],                            \
-      uint tid [[thread_position_in_threadgroup]]);                            \
+      uint3 tpitg3 [[thread_position_in_threadgroup]]);                        \
   template [[host_name("paged_relative_sink_combine_" #type)]] [[kernel]] void \
   paged_relative_sink_combine<type>(                                           \
       const device float *partials [[buffer(0)]],                              \

@@ -1297,6 +1297,9 @@ fn afq_qmm_dispatch(
     })
 }
 
+/// The offset is in bytes.
+pub type BufferWithOffset<'a> = (&'a Buffer, usize);
+
 #[allow(clippy::too_many_arguments)]
 pub fn call_afq_qmm(
     device: &Device,
@@ -1316,7 +1319,7 @@ pub fn call_afq_qmm(
     b_stride: &[usize],
     out: &Buffer,
     out_shape: &[usize],
-    gather_lhs_rhs_indices: Option<(&Buffer, &Buffer)>,
+    gather_lhs_rhs_indices: Option<(BufferWithOffset, BufferWithOffset)>,
     gather_lhs_shape: Option<&[usize]>,
     gather_lhs_rhs_strides: Option<(&[usize], &[usize])>,
     transpose: bool,
@@ -1421,7 +1424,8 @@ pub fn call_afq_qmm(
         );
     }
     if gather {
-        let (lhs_indices, rhs_indices) = gather_lhs_rhs_indices.unwrap();
+        let ((lhs_indices, lhs_offset), (rhs_indices, rhs_offset)) =
+            gather_lhs_rhs_indices.unwrap();
         let batch_shape = gather_lhs_shape.unwrap();
         let batch_ndims = batch_shape.len();
         let (lhs_strides, rhs_strides) = gather_lhs_rhs_strides.unwrap();
@@ -1432,8 +1436,8 @@ pub fn call_afq_qmm(
             offset + 9,
             &batch_shape.iter().map(|x| *x as i32).collect::<Vec<_>>(),
         );
-        encoder.set_input_buffer(offset + 10, Some(lhs_indices), 0);
-        encoder.set_input_buffer(offset + 11, Some(rhs_indices), 0);
+        encoder.set_input_buffer(offset + 10, Some(lhs_indices), lhs_offset);
+        encoder.set_input_buffer(offset + 11, Some(rhs_indices), rhs_offset);
         <&[i64] as EncoderParam>::set_param(
             encoder,
             offset + 12,
@@ -3732,7 +3736,8 @@ pub fn call_sdpa_vector_with_sinks(
     k_stride: usize,
     v_stride: usize,
     scale: f32,
-    b: usize, // batch * num_heads
+    batch_size: usize,
+    num_heads: usize,
 ) -> Result<(), MetalKernelError> {
     let type_name = sdpa_with_sinks_dtype_name(ty)?;
     let name = format!("sdpa_vector_with_sinks_{type_name}_{head_dim}");
@@ -3764,8 +3769,8 @@ pub fn call_sdpa_vector_with_sinks(
 
     let grid_dims = MTLSize {
         width: 1,
-        height: b,
-        depth: 1,
+        height: num_heads,
+        depth: batch_size,
     };
     let group_dims = MTLSize {
         width: 1024, // 32 simdgroups * 32 threads
@@ -3801,7 +3806,8 @@ pub fn call_sdpa_vector_with_sinks_2pass(
     k_stride: usize,
     v_stride: usize,
     scale: f32,
-    b: usize, // batch * num_heads
+    batch_size: usize,
+    num_heads: usize,
 ) -> Result<(), MetalKernelError> {
     let type_name = sdpa_with_sinks_dtype_name(ty)?;
     let blocks: u64 = 32;
@@ -3837,7 +3843,7 @@ pub fn call_sdpa_vector_with_sinks_2pass(
 
         let grid_dims = MTLSize {
             width: 1,
-            height: b,
+            height: batch_size * num_heads,
             depth: blocks as usize,
         };
         let group_dims = MTLSize {
@@ -3870,8 +3876,8 @@ pub fn call_sdpa_vector_with_sinks_2pass(
 
         let grid_dims = MTLSize {
             width: 1,
-            height: b,
-            depth: 1,
+            height: num_heads,
+            depth: batch_size,
         };
         let group_dims = MTLSize {
             width: 1024, // 32 * 32
@@ -5580,4 +5586,32 @@ pub fn call_softcap_swiglu(
     let (groups, group_size) = linear_split(&pipeline, call.elems);
     encoder.dispatch_thread_groups(groups, group_size);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REQUIRED_FUNCTIONS: [&str; 4] = [
+        "message_gate_down_float",
+        "paged_relative_sink_tile_float",
+        "paged_relative_sink_tile_half",
+        "paged_relative_sink_tile_bfloat",
+    ];
+
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn runtime_quant_library_exports_required_functions() -> candle_core::Result<()> {
+        let device = candle_core::Device::new_metal(0)?;
+        let raw = device.as_metal_device()?.device();
+        let library =
+            mistralrs_metal_compile::compile_runtime_library(raw, &QUANT_METAL_SOURCE_SET)
+                .map_err(candle_core::Error::msg)?;
+        for name in REQUIRED_FUNCTIONS {
+            library.get_function(name, None).map_err(|e| {
+                candle_core::Error::msg(format!("Missing quant Metal function {name}: {e}"))
+            })?;
+        }
+        Ok(())
+    }
 }

@@ -29,6 +29,7 @@ template <typename T, int D>
     const constant int &N, // k_len
     const constant size_t &k_stride, const constant size_t &v_stride,
     const constant float &scale, uint3 tid [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
 
@@ -48,7 +49,7 @@ template <typename T, int D>
   threadgroup U sum_exp_scores[BN];
 
   // Adjust positions
-  const int head_idx = tid.y;
+  const int head_idx = tid.z * grid.y + tid.y;
   const int kv_head_idx = head_idx / gqa_factor;
   queries += head_idx * D + simd_lid * elem_per_thread;
   keys += kv_head_idx * k_stride + simd_gid * D + simd_lid * elem_per_thread;
@@ -101,7 +102,7 @@ template <typename T, int D>
   // Integrate sink into the online softmax for this simdgroup.
   // The sink contributes to the denominator but NOT to the output.
   {
-    U sink_val = sinks[head_idx];
+    U sink_val = sinks[tid.y];
     U new_max = max(max_score, sink_val);
     U factor = fast::exp(max_score - new_max);
     U exp_sink = fast::exp(sink_val - new_max);
@@ -285,6 +286,7 @@ template <typename T, int D>
     const device float *maxs [[buffer(2)]],
     const device float *sinks [[buffer(3)]], // [num_heads]
     device T *out [[buffer(4)]], uint3 tid [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
 
@@ -299,7 +301,7 @@ template <typename T, int D>
   threadgroup U outputs[BN * BD];
 
   // Adjust positions
-  const int head_idx = tid.y;
+  const int head_idx = tid.z * grid.y + tid.y;
   partials += head_idx * blocks * D + simd_gid * D + simd_lid * elem_per_thread;
   sums += head_idx * blocks;
   maxs += head_idx * blocks;
@@ -311,7 +313,7 @@ template <typename T, int D>
 
   // Integrate sink: treat it as an additional "block" with max=sink,
   // sum=exp(sink-sink)=1
-  U sink_val = sinks[head_idx];
+  U sink_val = sinks[tid.y];
   new_max = max(new_max, sink_val);
 
   U factor = fast::exp(max_score - new_max);
@@ -753,6 +755,7 @@ template <typename T, int HEAD_DIM, int BR, int BC>
       const constant int &gqa_factor, const constant int &N,                   \
       const constant size_t &k_stride, const constant size_t &v_stride,        \
       const constant float &scale, uint3 tid [[threadgroup_position_in_grid]], \
+      uint3 grid [[threadgroups_per_grid]],                                    \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                        \
       uint simd_lid [[thread_index_in_simdgroup]]);                            \
   template [[host_name("sdpa_vector_with_sinks_2pass_1_" #type                 \
@@ -776,6 +779,7 @@ template <typename T, int HEAD_DIM, int BR, int BC>
       const device float *maxs [[buffer(2)]],                                  \
       const device float *sinks [[buffer(3)]], device type *out [[buffer(4)]], \
       uint3 tid [[threadgroup_position_in_grid]],                              \
+      uint3 grid [[threadgroups_per_grid]],                                    \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                        \
       uint simd_lid [[thread_index_in_simdgroup]]);
 
