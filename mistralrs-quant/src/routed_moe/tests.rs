@@ -709,6 +709,22 @@ mod packed_lora {
     }
 
     #[test]
+    fn gguf_gather_preserves_bf16_on_strided_input() -> Result<()> {
+        let fixture = fixture(Storage::Quantized, true)?;
+        let gate_up = fixture.storage.linear(fixture.gate_up)?;
+        // Strided rows bypass the packed ARM kernel.
+        let rows = fixture.xs.t()?.contiguous()?;
+        let xs = rows.t()?.unsqueeze(1)?;
+        assert!(!xs.is_contiguous());
+        let output = gate_up.gather_forward(&xs, &fixture.indices)?;
+        assert_eq!(output.dtype(), DType::BF16);
+        let reference = rows.to_dtype(DType::F32)?.t()?.unsqueeze(1)?;
+        let expected = gate_up.gather_forward(&reference, &fixture.indices)?;
+        assert!(relative_error(&output.to_dtype(DType::F32)?, &expected)? < NARROW_TOLERANCE);
+        Ok(())
+    }
+
+    #[test]
     fn widened_projections_answer_past_the_activation_dtype() -> Result<()> {
         let fixture = fixture(Storage::Widened, true)?;
         let gate_up = Storage::Widened.linear(fixture.gate_up.clone())?;
