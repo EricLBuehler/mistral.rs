@@ -2181,7 +2181,8 @@ impl CustomOp1 for FlashAttnSinksMetal {
                     k_stride,
                     v_stride,
                     self.softmax_scale,
-                    b,
+                    batch_size,
+                    num_heads,
                 )
                 .map_err(candle_core::Error::wrap)?;
             } else {
@@ -2206,7 +2207,8 @@ impl CustomOp1 for FlashAttnSinksMetal {
                     k_stride,
                     v_stride,
                     self.softmax_scale,
-                    b,
+                    batch_size,
+                    num_heads,
                 )
                 .map_err(candle_core::Error::wrap)?;
             }

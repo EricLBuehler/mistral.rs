@@ -385,6 +385,52 @@ mod tests {
         check_masked_token_major_qkv(&Device::new_cuda(0)?, DType::BF16)
     }
 
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_sink_decode_reuses_per_head_logits_across_batch_rows() -> Result<()> {
+        const HEAD_DIM: usize = 64;
+        const BATCH: usize = 2;
+        const HEADS: usize = 2;
+        const SHORT: usize = 5;
+        const LONG: usize = 1024;
+        const TOLERANCE: f32 = 1e-5;
+        let device = Device::new_metal(0)?;
+        let q = Tensor::zeros((BATCH, HEADS, 1, HEAD_DIM), DType::F32, &device)?;
+        for keys in [SHORT, LONG] {
+            let k = Tensor::zeros((BATCH, 1, keys, HEAD_DIM), DType::F32, &device)?;
+            let v = Tensor::new(&[1f32, -1.], &device)?
+                .reshape((BATCH, 1, 1, 1))?
+                .broadcast_as(k.shape())?
+                .contiguous()?;
+            let sinks = Tensor::new(&[(keys as f32).ln(), (3. * keys as f32).ln()], &device)?;
+            let params = SdpaParams {
+                n_kv_groups: HEADS,
+                softcap: None,
+                softmax_scale: (HEAD_DIM as f32).sqrt().recip(),
+                sliding_window: None,
+                sinks: Some(sinks.clone()),
+            };
+            let out = sinks_attn_regular(&q, &k, &v, &sinks, None, &params, 0)?;
+            assert_eq!(out.dims(), q.dims());
+            let values = out.flatten_all()?.to_vec1::<f32>()?;
+            // With zero QK scores, the sink consumes either half or three quarters of the mass.
+            for (head, expected) in values
+                .as_chunks::<HEAD_DIM>()
+                .0
+                .iter()
+                .zip([0.5, 0.25, -0.5, -0.25])
+            {
+                for value in head {
+                    assert!(
+                        (value - expected).abs() < TOLERANCE,
+                        "keys={keys}, expected={expected}, value={value}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn packed_kv_layout_rejects_regular_batched_tensors() {
         assert!(kv_layout_is_packed(&[17, 4, 64]));

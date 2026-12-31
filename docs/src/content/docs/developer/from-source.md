@@ -62,6 +62,16 @@ Separately, when a model loads on Metal, mistral.rs compiles the paged-attention
 
 The in-place build leaves the binary at `target/release/mistralrs`. The install variant copies it to `~/.cargo/bin/mistralrs`, which is on `PATH` after a rustup install.
 
+### Checking Metal attention sinks
+
+Run the single-token decode checks on a Metal-capable Mac with
+
+```bash
+MISTRALRS_METAL_PLATFORMS=macos cargo test -p mistralrs-core --features metal --lib metal_sink_decode
+```
+
+Low-level Rust callers of `call_sdpa_vector_with_sinks` and `call_sdpa_vector_with_sinks_2pass` must pass `batch_size, num_heads` as the final two arguments in place of their product. For example, pass `3, 8` for three sequences with eight query heads each. The sink tensor still has eight entries shared by all three sequences.
+
 ## Feature flag combinations
 
 Common per-platform flag strings:

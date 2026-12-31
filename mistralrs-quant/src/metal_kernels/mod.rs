@@ -3736,7 +3736,8 @@ pub fn call_sdpa_vector_with_sinks(
     k_stride: usize,
     v_stride: usize,
     scale: f32,
-    b: usize, // batch * num_heads
+    batch_size: usize,
+    num_heads: usize,
 ) -> Result<(), MetalKernelError> {
     let type_name = sdpa_with_sinks_dtype_name(ty)?;
     let name = format!("sdpa_vector_with_sinks_{type_name}_{head_dim}");
@@ -3768,8 +3769,8 @@ pub fn call_sdpa_vector_with_sinks(
 
     let grid_dims = MTLSize {
         width: 1,
-        height: b,
-        depth: 1,
+        height: num_heads,
+        depth: batch_size,
     };
     let group_dims = MTLSize {
         width: 1024, // 32 simdgroups * 32 threads
@@ -3805,7 +3806,8 @@ pub fn call_sdpa_vector_with_sinks_2pass(
     k_stride: usize,
     v_stride: usize,
     scale: f32,
-    b: usize, // batch * num_heads
+    batch_size: usize,
+    num_heads: usize,
 ) -> Result<(), MetalKernelError> {
     let type_name = sdpa_with_sinks_dtype_name(ty)?;
     let blocks: u64 = 32;
@@ -3841,7 +3843,7 @@ pub fn call_sdpa_vector_with_sinks_2pass(
 
         let grid_dims = MTLSize {
             width: 1,
-            height: b,
+            height: batch_size * num_heads,
             depth: blocks as usize,
         };
         let group_dims = MTLSize {
@@ -3874,8 +3876,8 @@ pub fn call_sdpa_vector_with_sinks_2pass(
 
         let grid_dims = MTLSize {
             width: 1,
-            height: b,
-            depth: 1,
+            height: num_heads,
+            depth: batch_size,
         };
         let group_dims = MTLSize {
             width: 1024, // 32 * 32
