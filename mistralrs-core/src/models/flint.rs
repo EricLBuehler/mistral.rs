@@ -1084,6 +1084,7 @@ mod tests {
     const LOGIT_TOLERANCE: f32 = 1e-4;
     // CPU Q4_1 dot products require pairs of 32-value blocks.
     const GGUF_HIDDEN_SIZE: usize = 64;
+    const METAL_SINK_HEAD_DIM: usize = 64;
 
     fn tiny_config() -> Config {
         Config {
@@ -1217,19 +1218,27 @@ mod tests {
     }
 
     fn tiny_model() -> Result<Model> {
-        let cfg = tiny_config();
+        tiny_model_on(&Device::Cpu)
+    }
+
+    fn tiny_model_on(device: &Device) -> Result<Model> {
+        let mut cfg = tiny_config();
+        // The smallest Metal attention sink kernel has 64 channels per head.
+        if device.is_metal() {
+            cfg.head_dim = Some(METAL_SINK_HEAD_DIM);
+        }
         let weights = tiny_weights(&cfg)?;
-        let vb = mistralrs_quant::ShardedSafeTensors::wrap(weights, DType::F32, Device::Cpu);
+        let vb = mistralrs_quant::ShardedSafeTensors::wrap(weights, DType::F32, device.clone());
         tiny_model_from_builder(&cfg, vb)
     }
 
     fn tiny_model_from_builder(cfg: &Config, vb: ShardedVarBuilder) -> Result<Model> {
         let metadata = NormalLoadingMetadata {
             mapper: Box::new(crate::device_map::DummyDeviceMapper {
-                nm_device: Device::Cpu,
+                nm_device: vb.device().clone(),
             }),
             loading_isq: false,
-            real_device: Device::Cpu,
+            real_device: vb.device().clone(),
             multi_progress: Arc::new(indicatif::MultiProgress::new()),
             matformer_slicing_config: None,
             rope_pairing: None,
@@ -1519,6 +1528,51 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_invariance_across_prefill_and_decode() -> Result<()> {
+        check_batch_orders(&Device::Cpu)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_batch_invariance_across_prefill_and_decode() -> Result<()> {
+        check_batch_orders(&Device::new_metal(0)?)
+    }
+
+    fn check_batch_orders(device: &Device) -> Result<()> {
+        const PROMPT_LEN: usize = 4;
+        crate::models::batch_invariance::check(
+            || tiny_model_on(device),
+            [&TOKENS, &[7, 3, 0, 2, 4, 1, 5], &[1, 4, 2, 6, 3, 0, 7]],
+            PROMPT_LEN,
+            LOGIT_TOLERANCE,
+        )
+    }
+
+    #[test]
+    fn batch_invariance_under_right_padding() -> Result<()> {
+        check_padded_batch(&Device::Cpu)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_batch_invariance_under_right_padding() -> Result<()> {
+        check_padded_batch(&Device::new_metal(0)?)
+    }
+
+    fn check_padded_batch(device: &Device) -> Result<()> {
+        let rows = [&TOKENS[..1], &TOKENS[2..], &TOKENS[..]];
+        for pad in [0, 7] {
+            crate::models::batch_invariance::check_padded(
+                || tiny_model_on(device),
+                &rows,
+                pad,
+                LOGIT_TOLERANCE,
+            )?;
+        }
         Ok(())
     }
 
