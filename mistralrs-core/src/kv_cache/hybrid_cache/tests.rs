@@ -1496,3 +1496,56 @@ fn failed_growth_does_not_partially_replace_recurrent_storage() -> Result<()> {
     pool.conv_state = original_second;
     Ok(())
 }
+
+#[test]
+fn state_conformance_recurrent_fork_survives_source_reuse() -> Result<()> {
+    check_recurrent_fork(&Device::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_state_conformance_recurrent_fork_survives_source_reuse() -> Result<()> {
+    check_recurrent_fork(&Device::new_metal(0)?)
+}
+
+fn check_recurrent_fork(device: &Device) -> Result<()> {
+    const SOURCE: usize = 10;
+    const FORK: usize = 20;
+    const NEXT: usize = 30;
+    let layers = vec![
+        HybridLayerType::Recurrent,
+        HybridLayerType::Attention,
+        HybridLayerType::Recurrent,
+    ];
+    let devices = vec![device.clone(); layers.len()];
+    for cfg in [config(layers.clone()), gdn_config(layers)] {
+        let mut cache = HybridCache::new(cfg, DType::F32, &devices)?;
+        let source = cache.allocate_seq(SOURCE)?;
+        let fork = cache.allocate_seq(FORK)?;
+        let mut initial = cache.snapshot_recurrent_state(SOURCE, source)?;
+        assert_eq!(initial.len(), 2);
+        for (layer, value) in initial.iter_mut().zip([1., 2.]) {
+            layer.conv_state = layer.conv_state.affine(0., value)?;
+            layer.recurrent_state = layer.recurrent_state.affine(0., -value)?;
+        }
+        cache.restore_recurrent_state(SOURCE, source, &initial)?;
+        let snapshot = cache.snapshot_recurrent_state(SOURCE, source)?;
+        cache.restore_recurrent_state(FORK, fork, &snapshot)?;
+        assert!(cache.release_seq(SOURCE, source)?);
+        let reused = cache.allocate_seq(NEXT)?;
+        assert_eq!(reused, source);
+        for (id, slot, values) in [(NEXT, reused, [0., 0.]), (FORK, fork, [1., 2.])] {
+            let states = cache.snapshot_recurrent_state(id, slot)?;
+            assert_eq!(states.len(), values.len());
+            for (layer, value) in states.iter().zip(values) {
+                for (tensor, expected) in
+                    [(&layer.conv_state, value), (&layer.recurrent_state, -value)]
+                {
+                    let actual = tensor.flatten_all()?.to_vec1::<f32>()?;
+                    assert_eq!(actual, vec![expected; tensor.elem_count()], "sequence {id}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
