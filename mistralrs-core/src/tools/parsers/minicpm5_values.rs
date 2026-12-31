@@ -5,6 +5,8 @@ use serde_json::{Map, Number, Value};
 
 use crate::{tools::ToolCallResponse, Tool};
 
+const SHORT_UNICODE_DIGITS: usize = 4;
+const LONG_UNICODE_DIGITS: usize = 8;
 const XML_ENTITIES: [(&str, char); 5] = [
     ("amp", '&'),
     ("lt", '<'),
@@ -247,7 +249,7 @@ fn python_word(word: &str) -> Option<String> {
     Some(text.to_string())
 }
 
-/// Returns the text and the length of the quoted literal, or `None` for escapes that are not common to JSON and Python.
+/// Returns the decoded string and the byte length of the quoted literal.
 fn python_string(literal: &str, quote: char) -> Option<(String, usize)> {
     let mut text = String::new();
     let mut chars = literal.char_indices().skip(1);
@@ -259,6 +261,18 @@ fn python_string(literal: &str, quote: char) -> Option<(String, usize)> {
                 'n' => text.push('\n'),
                 't' => text.push('\t'),
                 'r' => text.push('\r'),
+                kind @ ('u' | 'U') => {
+                    let width = if kind == 'u' {
+                        SHORT_UNICODE_DIGITS
+                    } else {
+                        LONG_UNICODE_DIGITS
+                    };
+                    let mut code = 0;
+                    for _ in 0..width {
+                        code = (code << 4) | chars.next()?.1.to_digit(16)?;
+                    }
+                    text.push(char::from_u32(code)?);
+                }
                 escaped @ ('\\' | '\'' | '"') => text.push(escaped),
                 _ => return None,
             },
@@ -329,6 +343,8 @@ mod tests {
                 "7",
                 json!("7"),
             ),
+            (json!({}), "null", json!(null)),
+            (json!({"type": ["string", "null"]}), "null", json!(null)),
             (json!({}), "[1, 2]", json!([1, 2])),
             (json!({}), "plain text", json!("plain text")),
         ] {
@@ -340,6 +356,29 @@ mod tests {
     fn integers_too_large_for_json_numbers_stay_text() {
         for raw in ["123456789012345678901234", "-123456789012345678901234"] {
             assert_eq!(argument(json!({"type": "integer"}), raw), json!(raw));
+        }
+    }
+
+    #[test]
+    fn unicode_escapes_in_array_arguments() {
+        let array = json!({"type": "array"});
+        let raw = r"['caf\u00e9', '\U0001F680', 'e\u0301', '\\u5317']";
+        assert_eq!(argument(json!({"type": "string"}), raw), json!(raw));
+        assert_eq!(
+            argument(array.clone(), raw),
+            json!(["caf\u{e9}", "\u{1f680}", "e\u{301}", r"\u5317"])
+        );
+        assert_eq!(
+            argument(array.clone(), r#"["\ud83d\ude80"]"#),
+            json!(["\u{1f680}"])
+        );
+        for invalid in [
+            r"['\u123']",
+            r"['\u12zz']",
+            r"['\ud800']",
+            r"['\U00110000']",
+        ] {
+            assert_eq!(argument(array.clone(), invalid), json!(invalid));
         }
     }
 

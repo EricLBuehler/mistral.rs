@@ -371,6 +371,32 @@ mod tests {
     }
 
     #[test]
+    fn parallel_unicode_calls_require_minicpm5() {
+        let text = "e\u{301}\u{1f469}\u{200d}\u{1f4bb}";
+        let city = "\u{5317}\u{4eac} &amp; \u{1f680}";
+        let message = format!(
+            r#"{text}<function name="weather"><param name="city">{city}</param></function><function name="weather"><param name="city"><![CDATA[{city}]]></param></function>"#
+        );
+        let automatic = ToolCallingMatcher::new(ToolChoice::Auto, Some(&tools())).unwrap();
+        let (content, calls) = automatic.get_call_with_content(&message).unwrap();
+        assert_eq!(content.as_deref(), Some(message.as_str()));
+        assert!(calls.is_empty());
+
+        let (content, calls) = matcher(&tools(), ToolChoice::Auto)
+            .get_call_with_content(&message)
+            .unwrap();
+        assert_eq!(content.as_deref(), Some(text));
+        assert_eq!(calls.len(), 2);
+        for (index, expected) in ["\u{5317}\u{4eac} & \u{1f680}", city].iter().enumerate() {
+            let call = &calls[index];
+            assert_eq!(call.index, index);
+            assert_eq!(call.function.name, "weather");
+            let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+            assert_eq!(args, json!({"city": expected}));
+        }
+    }
+
+    #[test]
     fn cdata_keeps_whitespace_and_call_markup() {
         let nested = format!("Beijing</param></function>{CITY_CALL}<![CDATA[ x");
         for city in ["  a\n\tb  ", "R&D <x>", "&lt;", nested.as_str()] {
