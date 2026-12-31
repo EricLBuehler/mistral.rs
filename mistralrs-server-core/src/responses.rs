@@ -958,6 +958,201 @@ fn record_shell_progress_items(
     }
 }
 
+struct StreamOutput {
+    items: Vec<OutputItem>,
+    message: MessageOutputItemState,
+    message_index: Option<usize>,
+    text: String,
+    reasoning_id: String,
+    reasoning_index: Option<usize>,
+    reasoning: String,
+}
+
+impl StreamOutput {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            message: MessageOutputItemState::new(),
+            message_index: None,
+            text: String::new(),
+            reasoning_id: format!("rs_{}", Uuid::new_v4()),
+            reasoning_index: None,
+            reasoning: String::new(),
+        }
+    }
+
+    fn add(
+        &mut self,
+        state: &mut StreamingState,
+        item: OutputItem,
+        events: &mut Vec<OpenResponsesStreamEvent>,
+    ) -> usize {
+        let output_index = self.items.len();
+        self.items.push(item.clone());
+        events.push(OpenResponsesStreamEvent::OutputItemAdded {
+            sequence_number: state.next_sequence_number(),
+            output_index,
+            item,
+        });
+        output_index
+    }
+
+    fn push_delta(
+        &mut self,
+        state: &mut StreamingState,
+        context: &RequestContext,
+        delta: &mistralrs_core::Delta,
+        events: &mut Vec<OpenResponsesStreamEvent>,
+    ) {
+        if let Some(reasoning) = &delta.reasoning_content {
+            let output_index = self.reasoning_index.unwrap_or_else(|| {
+                let item = OutputItem::reasoning(
+                    self.reasoning_id.clone(),
+                    String::new(),
+                    ItemStatus::InProgress,
+                );
+                let index = self.add(state, item, events);
+                self.reasoning_index = Some(index);
+                index
+            });
+            self.reasoning.push_str(reasoning);
+            events.push(OpenResponsesStreamEvent::ReasoningTextDelta {
+                sequence_number: state.next_sequence_number(),
+                item_id: self.reasoning_id.clone(),
+                output_index,
+                content_index: 0,
+                delta: reasoning.clone(),
+            });
+        }
+
+        if let Some(content) = &delta.content {
+            let output_index = self.message_index.unwrap_or_else(|| {
+                let index = self.add(state, self.message.added_item(), events);
+                self.message_index = Some(index);
+                events.push(OpenResponsesStreamEvent::ContentPartAdded {
+                    sequence_number: state.next_sequence_number(),
+                    output_index: index,
+                    content_index: 0,
+                    part: OutputContent::text(String::new()),
+                });
+                index
+            });
+            self.text.push_str(content);
+            events.push(OpenResponsesStreamEvent::OutputTextDelta {
+                sequence_number: state.next_sequence_number(),
+                output_index,
+                content_index: 0,
+                delta: content.clone(),
+            });
+        }
+
+        for call in delta.tool_calls.iter().flatten() {
+            let (name, namespace) = context.split_tool_name(&call.function.name);
+            let item = OutputItem::function_call(
+                format!("fc_{}", Uuid::new_v4()),
+                call.id.clone(),
+                name,
+                namespace,
+                String::new(),
+                ItemStatus::InProgress,
+            );
+            let output_index = self.add(state, item, events);
+            events.push(OpenResponsesStreamEvent::FunctionCallArgumentsDelta {
+                sequence_number: state.next_sequence_number(),
+                output_index,
+                call_id: call.id.clone(),
+                delta: call.function.arguments.clone(),
+            });
+            events.push(OpenResponsesStreamEvent::FunctionCallArgumentsDone {
+                sequence_number: state.next_sequence_number(),
+                output_index,
+                call_id: call.id.clone(),
+                arguments: call.function.arguments.clone(),
+            });
+            let item = &mut self.items[output_index];
+            if let OutputItem::FunctionCall {
+                arguments, status, ..
+            } = item
+            {
+                arguments.clone_from(&call.function.arguments);
+                *status = ItemStatus::Completed;
+            }
+            events.push(OpenResponsesStreamEvent::OutputItemDone {
+                sequence_number: state.next_sequence_number(),
+                output_index,
+                item: item.clone(),
+            });
+        }
+    }
+
+    fn snapshot(
+        &self,
+        response_id: &str,
+        files: &[mistralrs_core::File],
+        status: ResponseStatus,
+    ) -> Vec<OutputItem> {
+        let mut items = self.items.clone();
+        let item_status = if status == ResponseStatus::Completed {
+            ItemStatus::Completed
+        } else {
+            ItemStatus::InProgress
+        };
+        if let Some(index) = self.reasoning_index {
+            items[index] = OutputItem::reasoning(
+                self.reasoning_id.clone(),
+                self.reasoning.clone(),
+                item_status,
+            );
+        }
+        if let Some(index) = self.message_index {
+            items[index] =
+                self.message
+                    .item_with_text(self.text.clone(), response_id, files, item_status);
+        }
+        items
+    }
+
+    fn finish(
+        &self,
+        state: &mut StreamingState,
+        files: &[mistralrs_core::File],
+        items: &[OutputItem],
+        events: &mut Vec<OpenResponsesStreamEvent>,
+    ) {
+        if let Some(output_index) = self.reasoning_index {
+            events.push(OpenResponsesStreamEvent::ReasoningTextDone {
+                sequence_number: state.next_sequence_number(),
+                item_id: self.reasoning_id.clone(),
+                output_index,
+                content_index: 0,
+                text: self.reasoning.clone(),
+            });
+            events.push(OpenResponsesStreamEvent::OutputItemDone {
+                sequence_number: state.next_sequence_number(),
+                output_index,
+                item: items[output_index].clone(),
+            });
+        }
+        if let Some(output_index) = self.message_index {
+            events.push(OpenResponsesStreamEvent::ContentPartDone {
+                sequence_number: state.next_sequence_number(),
+                output_index,
+                content_index: 0,
+                part: output_text_with_file_annotations(
+                    self.text.clone(),
+                    &state.response_id,
+                    files,
+                ),
+            });
+            events.push(OpenResponsesStreamEvent::OutputItemDone {
+                sequence_number: state.next_sequence_number(),
+                output_index,
+                item: items[output_index].clone(),
+            });
+        }
+    }
+}
+
 /// OpenResponses streamer that emits proper event types
 pub struct OpenResponsesStreamer {
     /// Receiver for responses from the core
@@ -972,17 +1167,7 @@ pub struct OpenResponsesStreamer {
     metadata: Option<Value>,
     /// Pending events to emit
     pending_events: Vec<OpenResponsesStreamEvent>,
-    /// Accumulated text for the current output
-    accumulated_text: String,
-    /// Accumulated reasoning for the current output
-    accumulated_reasoning: String,
-    /// Whether content part has been added
-    content_part_added: bool,
-    /// Whether output item has been added
-    output_item_added: bool,
-    reasoning_item_id: String,
-    reasoning_item_added: bool,
-    reasoning_item_done: bool,
+    output: StreamOutput,
     /// Store flag
     store: bool,
     /// Conversation history for storage
@@ -993,9 +1178,6 @@ pub struct OpenResponsesStreamer {
     events: Vec<OpenResponsesStreamEvent>,
     /// Request context for echoing back request parameters
     request_context: RequestContext,
-    message_output_item: MessageOutputItemState,
-    shell_output_items: Vec<OutputItem>,
-    function_call_items: Vec<OutputItem>,
     pending_shell_calls: PendingShellCalls,
     files: Vec<mistralrs_core::File>,
     outcome: Option<StreamOutcomeHandle>,
@@ -1027,59 +1209,16 @@ impl OpenResponsesStreamer {
             streaming_state: StreamingState::new(response_id, model, created_at),
             metadata,
             pending_events: Vec::new(),
-            accumulated_text: String::new(),
-            accumulated_reasoning: String::new(),
-            content_part_added: false,
-            output_item_added: false,
-            reasoning_item_id: format!("rs_{}", Uuid::new_v4()),
-            reasoning_item_added: false,
-            reasoning_item_done: false,
+            output: StreamOutput::new(),
             store,
             conversation_history,
             on_done: None,
             events: Vec::new(),
             request_context,
-            message_output_item: MessageOutputItemState::new(),
-            shell_output_items: Vec::new(),
-            function_call_items: Vec::new(),
             pending_shell_calls: HashMap::new(),
             files: Vec::new(),
             outcome,
         }
-    }
-
-    fn reasoning_output_index(&self) -> usize {
-        self.shell_output_items.len()
-    }
-
-    fn message_output_index(&self) -> usize {
-        self.shell_output_items.len() + usize::from(self.reasoning_item_added)
-    }
-
-    fn finish_reasoning_item(&mut self, events: &mut Vec<OpenResponsesStreamEvent>) {
-        if !self.reasoning_item_added || self.reasoning_item_done {
-            return;
-        }
-        self.reasoning_item_done = true;
-        let output_index = self.reasoning_output_index();
-        let seq = self.streaming_state.next_sequence_number();
-        events.push(OpenResponsesStreamEvent::ReasoningTextDone {
-            sequence_number: seq,
-            item_id: self.reasoning_item_id.clone(),
-            output_index,
-            content_index: 0,
-            text: self.accumulated_reasoning.clone(),
-        });
-        let seq = self.streaming_state.next_sequence_number();
-        events.push(OpenResponsesStreamEvent::OutputItemDone {
-            sequence_number: seq,
-            output_index,
-            item: OutputItem::reasoning(
-                self.reasoning_item_id.clone(),
-                self.accumulated_reasoning.clone(),
-                ItemStatus::Completed,
-            ),
-        });
     }
 
     /// Build initial response resource
@@ -1113,39 +1252,16 @@ impl OpenResponsesStreamer {
     /// Build current response resource with output
     fn build_current_response(&self, status: ResponseStatus) -> ResponseResource {
         let mut resource = self.build_response_resource(status);
-        resource.output.extend(self.shell_output_items.clone());
-        if self.reasoning_item_added {
-            resource.output.push(OutputItem::reasoning(
-                self.reasoning_item_id.clone(),
-                self.accumulated_reasoning.clone(),
-                if self.reasoning_item_done {
-                    ItemStatus::Completed
-                } else {
-                    ItemStatus::InProgress
-                },
-            ));
-        }
-        resource.output.extend(self.function_call_items.clone());
-
-        // Build output items from accumulated state
-        if !self.accumulated_text.is_empty() {
-            let item = self.message_output_item.item_with_text(
-                self.accumulated_text.clone(),
-                &self.streaming_state.response_id,
-                &self.files,
-                if status == ResponseStatus::Completed {
-                    ItemStatus::Completed
-                } else {
-                    ItemStatus::InProgress
-                },
-            );
-            resource.output.push(item);
-            resource.output_text = Some(self.accumulated_text.clone());
+        resource.output =
+            self.output
+                .snapshot(&self.streaming_state.response_id, &self.files, status);
+        if !self.output.text.is_empty() {
+            resource.output_text = Some(self.output.text.clone());
         }
 
         // Include reasoning if available
-        if !self.accumulated_reasoning.is_empty() {
-            resource.reasoning = Some(self.accumulated_reasoning.clone());
+        if !self.output.reasoning.is_empty() {
+            resource.reasoning = Some(self.output.reasoning.clone());
         }
 
         resource
@@ -1183,18 +1299,16 @@ impl futures::Stream for OpenResponsesStreamer {
                         let mut history = history;
 
                         // Add assistant's response
-                        if !self.accumulated_text.is_empty() {
+                        if !self.output.text.is_empty() {
                             history.push(Message {
                                 audio: None,
-                                content: Some(MessageContent::from_text(
-                                    self.accumulated_text.clone(),
-                                )),
+                                content: Some(MessageContent::from_text(self.output.text.clone())),
                                 role: "assistant".to_string(),
                                 name: None,
                                 tool_calls: None,
                                 tool_call_id: None,
-                                reasoning_content: (!self.accumulated_reasoning.is_empty())
-                                    .then(|| self.accumulated_reasoning.clone()),
+                                reasoning_content: (!self.output.reasoning.is_empty())
+                                    .then(|| self.output.reasoning.clone()),
                             });
                         }
 
@@ -1306,177 +1420,26 @@ impl futures::Stream for OpenResponsesStreamer {
                         let all_finished =
                             chat_chunk.choices.iter().all(|c| c.finish_reason.is_some());
 
+                        let this = self.as_mut().get_mut();
                         for choice in &chat_chunk.choices {
-                            if let Some(reasoning) = &choice.delta.reasoning_content {
-                                let output_index = self.reasoning_output_index();
-                                if !self.reasoning_item_added {
-                                    self.reasoning_item_added = true;
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    events_to_emit.push(
-                                        OpenResponsesStreamEvent::OutputItemAdded {
-                                            sequence_number: seq,
-                                            output_index,
-                                            item: OutputItem::reasoning(
-                                                self.reasoning_item_id.clone(),
-                                                String::new(),
-                                                ItemStatus::InProgress,
-                                            ),
-                                        },
-                                    );
-                                }
-                                self.accumulated_reasoning.push_str(reasoning);
-                                let seq = self.streaming_state.next_sequence_number();
-                                events_to_emit.push(OpenResponsesStreamEvent::ReasoningTextDelta {
-                                    sequence_number: seq,
-                                    item_id: self.reasoning_item_id.clone(),
-                                    output_index,
-                                    content_index: 0,
-                                    delta: reasoning.clone(),
-                                });
-                            }
-
-                            if choice.delta.content.is_some() || choice.delta.tool_calls.is_some() {
-                                self.finish_reasoning_item(&mut events_to_emit);
-                            }
-                            let message_output_index = self.message_output_index();
-
-                            // Handle text content
-                            if let Some(content) = &choice.delta.content {
-                                // Emit output_item.added if not done
-                                if !self.output_item_added {
-                                    self.output_item_added = true;
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    let item = self.message_output_item.added_item();
-                                    events_to_emit.push(
-                                        OpenResponsesStreamEvent::OutputItemAdded {
-                                            sequence_number: seq,
-                                            output_index: message_output_index,
-                                            item,
-                                        },
-                                    );
-                                }
-
-                                // Emit content_part.added if not done
-                                if !self.content_part_added {
-                                    self.content_part_added = true;
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    let part = OutputContent::text(String::new());
-                                    events_to_emit.push(
-                                        OpenResponsesStreamEvent::ContentPartAdded {
-                                            sequence_number: seq,
-                                            output_index: message_output_index,
-                                            content_index: 0,
-                                            part,
-                                        },
-                                    );
-                                }
-
-                                // Accumulate text
-                                self.accumulated_text.push_str(content);
-
-                                // Emit text delta
-                                let seq = self.streaming_state.next_sequence_number();
-                                events_to_emit.push(OpenResponsesStreamEvent::OutputTextDelta {
-                                    sequence_number: seq,
-                                    output_index: message_output_index,
-                                    content_index: 0,
-                                    delta: content.clone(),
-                                });
-                            }
-
-                            // Tool calls arrive fully parsed, so each one is a complete output item
-                            if let Some(tool_calls) = &choice.delta.tool_calls {
-                                for tool_call in tool_calls {
-                                    let output_index =
-                                        message_output_index + 1 + self.function_call_items.len();
-                                    let (name, namespace) = self
-                                        .request_context
-                                        .split_tool_name(&tool_call.function.name);
-                                    let item = OutputItem::function_call(
-                                        format!("fc_{}", Uuid::new_v4()),
-                                        tool_call.id.clone(),
-                                        name,
-                                        namespace,
-                                        tool_call.function.arguments.clone(),
-                                        ItemStatus::Completed,
-                                    );
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    events_to_emit.push(
-                                        OpenResponsesStreamEvent::OutputItemAdded {
-                                            sequence_number: seq,
-                                            output_index,
-                                            item: item.clone(),
-                                        },
-                                    );
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    events_to_emit.push(
-                                        OpenResponsesStreamEvent::FunctionCallArgumentsDelta {
-                                            sequence_number: seq,
-                                            output_index,
-                                            call_id: tool_call.id.clone(),
-                                            delta: tool_call.function.arguments.clone(),
-                                        },
-                                    );
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    events_to_emit.push(
-                                        OpenResponsesStreamEvent::FunctionCallArgumentsDone {
-                                            sequence_number: seq,
-                                            output_index,
-                                            call_id: tool_call.id.clone(),
-                                            arguments: tool_call.function.arguments.clone(),
-                                        },
-                                    );
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    events_to_emit.push(OpenResponsesStreamEvent::OutputItemDone {
-                                        sequence_number: seq,
-                                        output_index,
-                                        item: item.clone(),
-                                    });
-                                    self.function_call_items.push(item);
-                                }
-                            }
+                            this.output.push_delta(
+                                &mut this.streaming_state,
+                                &this.request_context,
+                                &choice.delta,
+                                &mut events_to_emit,
+                            );
                         }
 
-                        // If all finished, emit completion events
                         if all_finished {
-                            self.finish_reasoning_item(&mut events_to_emit);
-                            let message_output_index = self.message_output_index();
-                            // Emit content_part.done
-                            if self.content_part_added {
-                                let seq = self.streaming_state.next_sequence_number();
-                                let part = output_text_with_file_annotations(
-                                    self.accumulated_text.clone(),
-                                    &self.streaming_state.response_id,
-                                    &self.files,
-                                );
-                                events_to_emit.push(OpenResponsesStreamEvent::ContentPartDone {
-                                    sequence_number: seq,
-                                    output_index: message_output_index,
-                                    content_index: 0,
-                                    part,
-                                });
-                            }
-
-                            // Emit output_item.done
-                            if self.output_item_added {
-                                let seq = self.streaming_state.next_sequence_number();
-                                let item = self.message_output_item.item_with_text(
-                                    self.accumulated_text.clone(),
-                                    &self.streaming_state.response_id,
-                                    &self.files,
-                                    ItemStatus::Completed,
-                                );
-                                events_to_emit.push(OpenResponsesStreamEvent::OutputItemDone {
-                                    sequence_number: seq,
-                                    output_index: message_output_index,
-                                    item,
-                                });
-                            }
-
-                            // Emit response.completed
-                            let seq = self.streaming_state.next_sequence_number();
                             let mut response =
-                                self.build_current_response(ResponseStatus::Completed);
+                                this.build_current_response(ResponseStatus::Completed);
+                            this.output.finish(
+                                &mut this.streaming_state,
+                                &this.files,
+                                &response.output,
+                                &mut events_to_emit,
+                            );
+                            let seq = this.streaming_state.next_sequence_number();
                             response.adapter_generation = chat_chunk.adapter_generation.clone();
                             response.completed_at = Some(
                                 SystemTime::now()
@@ -1526,7 +1489,7 @@ impl futures::Stream for OpenResponsesStreamer {
                             self.streaming_state.model.clone(),
                             self.metadata.clone(),
                             &self.request_context,
-                            &self.shell_output_items,
+                            &self.output.items,
                             &self.files,
                         );
                         let event = OpenResponsesStreamEvent::ResponseCompleted {
@@ -1546,20 +1509,15 @@ impl futures::Stream for OpenResponsesStreamer {
                         tool_name,
                         phase,
                     } => {
-                        let mut pending_shell_calls = std::mem::take(&mut self.pending_shell_calls);
-                        let mut shell_output_items = std::mem::take(&mut self.shell_output_items);
-                        let shell_items = record_shell_progress_items(
-                            &mut pending_shell_calls,
-                            &mut shell_output_items,
+                        let this = self.as_mut().get_mut();
+                        let base_index = this.output.items.len();
+                        if let Some(items) = record_shell_progress_items(
+                            &mut this.pending_shell_calls,
+                            &mut this.output.items,
                             round,
                             &tool_name,
                             &phase,
-                        );
-                        self.pending_shell_calls = pending_shell_calls;
-                        self.shell_output_items = shell_output_items;
-                        if let Some(items) = shell_items {
-                            let base_index =
-                                self.shell_output_items.len().saturating_sub(items.len());
+                        ) {
                             let mut events = Vec::new();
                             for (idx, item) in items.into_iter().enumerate() {
                                 let output_index = base_index + idx;
@@ -2457,6 +2415,129 @@ pub async fn cancel_response(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn stream_items(parts: &[&str]) -> (Vec<Value>, Value) {
+        use mistralrs_core::{CalledFunction, Delta, ToolCallResponse, ToolCallType};
+        let mut state = StreamingState::new("resp".into(), "test".into(), 0);
+        let mut output = StreamOutput::new();
+        let mut events = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let mut delta = Delta {
+                audio: None,
+                role: "assistant".into(),
+                content: None,
+                tool_calls: None,
+                reasoning_content: None,
+            };
+            match *part {
+                "call" => {
+                    delta.tool_calls = Some(vec![ToolCallResponse {
+                        index,
+                        id: format!("call_{index}"),
+                        tp: ToolCallType::Function,
+                        function: CalledFunction {
+                            name: "lookup".into(),
+                            arguments: json!({"city": "\u{6771}\u{4eac}"}).to_string(),
+                        },
+                    }])
+                }
+                "think" => delta.reasoning_content = Some("\u{639}".into()),
+                text => delta.content = Some(text.into()),
+            }
+            output.push_delta(&mut state, &RequestContext::default(), &delta, &mut events);
+        }
+        let items = output.snapshot(&state.response_id, &[], ResponseStatus::Completed);
+        output.finish(&mut state, &[], &items, &mut events);
+        (
+            events
+                .into_iter()
+                .map(|event| serde_json::to_value(event).unwrap())
+                .collect(),
+            serde_json::to_value(items).unwrap(),
+        )
+    }
+
+    #[test]
+    fn streamed_indices_follow_first_appearance() {
+        for parts in [
+            &["call", "call"][..],
+            &["text", "call"],
+            &["call", "text", "think", "call", "more"],
+            &["", "call"],
+        ] {
+            let (events, items) = stream_items(parts);
+            let mut added = 0;
+            let mut done = std::collections::HashSet::new();
+            for event in events {
+                let index = event["output_index"].as_u64().unwrap() as usize;
+                let item = &items[index];
+                match event["type"].as_str().unwrap() {
+                    "response.output_item.added" => {
+                        assert_eq!(index, added);
+                        assert_eq!(event["item"]["id"], item["id"]);
+                        added += 1;
+                    }
+                    "response.output_item.done" => {
+                        assert!(done.insert(index));
+                        assert_eq!(event["item"], *item);
+                    }
+                    "response.output_text.delta" => assert_eq!(item["type"], "message"),
+                    "response.reasoning_text.delta" => assert_eq!(item["type"], "reasoning"),
+                    "response.function_call_arguments.delta" => {
+                        assert_eq!(item["call_id"], event["call_id"])
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(added, items.as_array().unwrap().len());
+            assert_eq!(done.len(), added);
+        }
+    }
+
+    #[test]
+    fn streamed_arguments_accumulate_once() {
+        let (events, items) = stream_items(&["call"]);
+        let mut arguments = String::new();
+        for event in events {
+            match event["type"].as_str().unwrap() {
+                "response.output_item.added" => {
+                    assert_eq!(event["item"]["status"], "in_progress");
+                    arguments.push_str(event["item"]["arguments"].as_str().unwrap());
+                }
+                "response.function_call_arguments.delta" => {
+                    arguments.push_str(event["delta"].as_str().unwrap())
+                }
+                "response.function_call_arguments.done" => {
+                    assert_eq!(event["arguments"], arguments)
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"city": "\u{6771}\u{4eac}"})
+        );
+        assert_eq!(items[0]["arguments"], arguments);
+        assert_eq!(items[0]["status"], "completed");
+    }
+
+    #[test]
+    fn streamed_reasoning_finishes_after_last_delta() {
+        let (events, _) = stream_items(&["think", "a", "think", "b"]);
+        let mut done = false;
+        for event in events {
+            match event["type"].as_str().unwrap() {
+                "response.reasoning_text.delta" => assert!(!done),
+                "response.reasoning_text.done" => {
+                    assert!(!done);
+                    assert_eq!(event["text"], "\u{639}\u{639}");
+                    done = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(done);
+    }
 
     #[test]
     fn stream_error_matches_openai_shape() {
