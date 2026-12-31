@@ -1,9 +1,9 @@
 ---
 title: Decision requests
-description: Typed d1 inference through SystemOne and the native Rust and Python SDKs.
+description: Typed decision inference through SystemOne and the native Rust and Python SDKs.
 ---
 
-Decision models answer named questions about an input, such as a message, an image, or an audio clip, without generating text. Each answer is a typed value, such as a probability, a chosen option, a score, extracted text, or a bounding box. mistral.rs supports the d1 models `LiquidAI/d1-2B` and `LiquidAI/d1-Omni-2B`, and serves them at `POST /v1/systemone`. For a walkthrough, see [Use decision models](/guides/models/use-decision-models/).
+Decision models answer named questions about an input, such as a message, an image, or an audio clip, without generating text. Each answer is a typed value, such as a probability, a chosen option, a score, extracted text, or a bounding box. mistral.rs supports Nemotron 3.5 Decision 8B and the d1 models `LiquidAI/d1-2B` and `LiquidAI/d1-Omni-2B`, and serves them at `POST /v1/systemone`. For a walkthrough, see [Use decision models](/guides/models/use-decision-models/).
 
 ```bash
 mistralrs serve -p 1234 -m LiquidAI/d1-Omni-2B
@@ -22,6 +22,26 @@ curl http://localhost:1234/v1/systemone \
     }
   }'
 ```
+
+## Nemotron 3.5 Decision 8B
+
+Use the BF16 checkpoint with a Metal build. The example loads the weights as FP16 and caps each read at 4096 tokens.
+
+```bash
+mistralrs serve --host 127.0.0.1 -p 1234 -m nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --dtype f16 --max-model-len 4096
+```
+
+Run `python3 examples/server/nemotron_decision.py` from the repository in another terminal. It sends the same three questions twice to compare independent and packed reads.
+
+Nemotron accepts text instructions and JSON state. It supports `noul`, single `choice` with 2 to 256 options, and `score` with 2 to 10 ordered levels. Keep `decision.json` and `decision_template.jinja` alongside the weights when loading a local directory. The mixed NVFP4 checkpoint is unsupported.
+
+By default each question and the state attend to each other. With `set_size` greater than 1, each group shares the state. The state cannot see the questions, and each question sees only itself and the state. This changes the model's predictions, including for a final group of one. A read must fit the context window and the checkpoint limit of 1024 candidate options. A request can contain up to 512 questions.
+
+Start with a small context cap and measure latency on your workload. Each group runs sequentially and recomputes the state. Full attention over the state takes quadratic work as its length grows. The checkpoint permits up to 131,072 tokens per read, but long reads can be slow and retrieval accuracy can vary with input length. Check both accuracy and latency before increasing the cap or packing more questions.
+
+Confidence follows the Transformers decision processor. For choices, it measures the winning probability above uniform chance, scaled to the range 0 to 1. For scores, it measures how concentrated the probabilities are around the most likely level. The score itself is the expected zero-based level.
+
+The remaining sections describe d1 unless otherwise indicated.
 
 ## Request fields
 

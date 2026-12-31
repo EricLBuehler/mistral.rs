@@ -125,6 +125,14 @@ pub(crate) fn load_model_config(
 
 fn inject_auxiliary_model_configs(config: &str, config_path: &std::path::Path) -> Result<String> {
     let mut value: serde_json::Value = serde_json::from_str(config)?;
+    if value["architectures"][0] == "NemotronForDecision" {
+        value["decision"] = serde_json::from_str(&std::fs::read_to_string(
+            config_path.with_file_name("decision.json"),
+        )?)?;
+        value["decision_template"] =
+            std::fs::read_to_string(config_path.with_file_name("decision_template.jinja"))?.into();
+        return Ok(serde_json::to_string(&value)?);
+    }
     if value
         .get("architectures")
         .and_then(serde_json::Value::as_array)
@@ -1939,6 +1947,8 @@ mod auto_device_map_quantization_tests {
 mod lfm3;
 mod lfm3_audio;
 mod lfm3_d1;
+mod nemotron_decision;
+use nemotron_decision::NemotronDecisionLoader;
 mod lfm3_omni;
 mod lfm3_vl;
 pub use lfm3::Lfm3Loader;

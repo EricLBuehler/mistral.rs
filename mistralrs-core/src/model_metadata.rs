@@ -252,6 +252,11 @@ impl MultimodalLoaderType {
                 modalities: &[Text, Vision, Video, Audio],
                 examples: &[ex!("LiquidAI/LFM3-Omni-2B")],
             },
+            Self::NemotronDecision => ArchMetadata {
+                families: &["Nemotron 3.5 Decision"],
+                modalities: &[Text, Decision],
+                examples: &[ex!("nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16")],
+            },
             Self::Lfm3D1 => ArchMetadata {
                 families: &["d1", "d1-Omni"],
                 modalities: &[Text, Vision, Video, Audio, Decision],
@@ -466,6 +471,7 @@ impl MultimodalLoaderType {
             Self::Lfm3Vl => "Lfm3VlForConditionalGeneration",
             Self::Lfm3Audio => "Lfm3AudioForConditionalGeneration",
             Self::Lfm3Omni => "Lfm3OmniForConditionalGeneration",
+            Self::NemotronDecision => "NemotronForDecision",
             Self::Lfm3D1 => "D1Model",
             Self::VLlama => "MllamaForConditionalGeneration",
             Self::Qwen2VL => "Qwen2VLForConditionalGeneration",

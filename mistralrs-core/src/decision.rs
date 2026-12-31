@@ -5,7 +5,7 @@ use mistralrs_audio::AudioInput;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::VideoInput;
+use crate::{paged_attention::ModelConfigLike, VideoInput};
 
 const MAX_BOX_COUNT: usize = 64;
 const GRID_STEP_RELATIVE_TOLERANCE: f64 = 1e-9;
@@ -319,4 +319,36 @@ pub struct DecisionUsage {
 pub struct DecisionResponse {
     pub answers: IndexMap<String, DecisionAnswer>,
     pub usage: DecisionUsage,
+}
+
+pub(crate) struct DecisionModelConfig<T>(pub T);
+
+impl<T: std::ops::Deref> ModelConfigLike for DecisionModelConfig<T>
+where
+    T::Target: ModelConfigLike,
+{
+    fn max_seq_len(&self) -> usize {
+        self.0.max_seq_len()
+    }
+    fn num_layers(&self) -> usize {
+        self.0.num_layers()
+    }
+    fn hidden_size(&self) -> usize {
+        self.0.hidden_size()
+    }
+    fn num_kv_heads(&self) -> usize {
+        self.0.num_kv_heads()
+    }
+    fn num_attn_heads(&self) -> usize {
+        self.0.num_attn_heads()
+    }
+    fn k_head_dim(&self) -> usize {
+        self.0.k_head_dim()
+    }
+    fn v_head_dim(&self) -> usize {
+        self.0.v_head_dim()
+    }
+    fn layer_has_paged_kv_cache(&self, _layer: usize) -> bool {
+        false
+    }
 }

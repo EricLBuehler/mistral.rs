@@ -85,6 +85,7 @@ Use the [decision API](/guides/models/use-decision-models/) to classify, score, 
 | Model families | Example | Architecture |
 |---|---|---|
 | d1, d1-Omni | <details><summary><code>LiquidAI/d1-2B</code>, <code>LiquidAI/d1-Omni-2B</code></summary><code>mistralrs serve -m LiquidAI/d1-2B</code><br><code>mistralrs serve -m LiquidAI/d1-Omni-2B</code></details> | `D1Model` |
+| Nemotron 3.5 Decision | <details><summary><code>nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16</code></summary><code>mistralrs serve -m nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16</code></details> | `NemotronForDecision` |
 
 ## Image generation
 
