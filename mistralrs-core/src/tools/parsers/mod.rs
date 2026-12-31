@@ -279,3 +279,6 @@ fn strip_delimited_segments(message: &str, start: &str, end: &str) -> String {
     out.push_str(rest);
     out
 }
+
+#[cfg(test)]
+mod unicode;
