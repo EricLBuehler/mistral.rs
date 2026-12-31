@@ -107,7 +107,7 @@ fn sinks_attn_regular(
     window_size: usize,
 ) -> Result<Tensor> {
     if mask.is_some() {
-        return sinks_attn_cpu(q, k, v, sinks, mask, sdpa_params);
+        return sinks_attn_unfused(q, k, v, sinks, mask, sdpa_params);
     }
 
     #[cfg(cuda_unix)]
@@ -124,6 +124,14 @@ fn sinks_attn_regular(
 
     #[cfg(feature = "metal")]
     if q.device().is_metal() {
+        // The vector kernels in sdpa_with_sinks.metal split each head evenly across 32 lanes.
+        if q.dim(2)? == 1 && !matches!(q.dim(3)?, 64 | 96 | 128 | 256) {
+            let keys = k.dim(2)?;
+            let start = keys.saturating_sub(sdpa_params.sliding_window.unwrap_or(keys));
+            let k = k.narrow(2, start, keys - start)?;
+            let v = v.narrow(2, start, keys - start)?;
+            return sinks_attn_unfused(q, &k, &v, sinks, None, sdpa_params);
+        }
         return mistralrs_quant::flash_attn_sinks_metal(
             q,
             k,
@@ -135,7 +143,7 @@ fn sinks_attn_regular(
     }
 
     // CPU fallback: unfused matmul + softmax_with_sinks
-    sinks_attn_cpu(q, k, v, sinks, mask, sdpa_params)
+    sinks_attn_unfused(q, k, v, sinks, mask, sdpa_params)
 }
 
 /// Sink attention with packed K/V and either padded or packed queries.
@@ -238,8 +246,7 @@ fn sinks_attn_varlen(
     )
 }
 
-/// CPU fallback: unfused matmul + softmax_with_sinks
-fn sinks_attn_cpu(
+fn sinks_attn_unfused(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
@@ -289,7 +296,7 @@ fn sinks_attn_cpu_varlen(
             .transpose(0, 1)?
             .unsqueeze(0)?;
 
-        let oi = sinks_attn_cpu(&qi, &ki, &vi, sinks, None, sdpa_params)?;
+        let oi = sinks_attn_unfused(&qi, &ki, &vi, sinks, None, sdpa_params)?;
 
         // Pad back to max_q
         if q_len < max_q {
@@ -424,6 +431,45 @@ mod tests {
                     assert!(
                         (value - expected).abs() < TOLERANCE,
                         "keys={keys}, expected={expected}, value={value}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_sink_decode_handles_heads_without_vector_kernels() -> Result<()> {
+        const HEADS: usize = 2;
+        const KEYS: usize = 5;
+        const WINDOW: usize = 3;
+        const TOLERANCE: f32 = 1e-6;
+        let device = Device::new_metal(0)?;
+        let sinks = Tensor::zeros(HEADS, DType::F32, &device)?;
+        for dim in [4, 80, 112, 192] {
+            let q = Tensor::zeros((1, HEADS, 1, dim), DType::F32, &device)?;
+            let k = Tensor::zeros((1, 1, KEYS, dim), DType::F32, &device)?;
+            let v = k.ones_like()?;
+            for window in [None, Some(WINDOW)] {
+                let params = SdpaParams {
+                    n_kv_groups: HEADS,
+                    softcap: None,
+                    softmax_scale: (dim as f32).sqrt().recip(),
+                    sliding_window: window,
+                    sinks: Some(sinks.clone()),
+                };
+                let out =
+                    sinks_attn_regular(&q, &k, &v, &sinks, None, &params, window.unwrap_or(0))?;
+                assert!(out.device().is_metal());
+                assert_eq!(out.dims(), q.dims());
+                // Equal logits give each visible value and the zero-valued sink one share.
+                let count = window.unwrap_or(KEYS) as f32;
+                let expected = count / (count + 1.);
+                for value in out.flatten_all()?.to_vec1::<f32>()? {
+                    assert!(
+                        (value - expected).abs() < TOLERANCE,
+                        "dim={dim}, window={window:?}, value={value}"
                     );
                 }
             }
