@@ -117,6 +117,8 @@ mod sequence;
 mod special_text;
 pub mod speculative;
 mod speech_models;
+#[cfg(test)]
+mod test_chunks;
 mod toml_selector;
 mod tools;
 mod topology;
