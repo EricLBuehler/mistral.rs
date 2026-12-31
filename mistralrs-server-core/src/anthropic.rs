@@ -39,7 +39,7 @@ use crate::{
     chat_completion::{parse_request, ChatCompletionParseContext},
     handler_core::{
         create_response_channel, find_error, send_request_with_model, ApiError, ApiErrorKind,
-        ResponseErrorMessage, INTERNAL_ERROR_MESSAGE,
+        ResponseErrorMessage,
     },
     mistralrs_server_router_builder::AgenticDefaults,
     openai::{
@@ -50,7 +50,9 @@ use crate::{
         ResponseFormat, StopTokens, ToolCall,
     },
     skills::SkillStore,
-    streaming::{get_keep_alive_interval, observe_response, StreamOutcomeHandle},
+    streaming::{
+        channel_closed_error, get_keep_alive_interval, observe_response, StreamOutcomeHandle,
+    },
     types::{ExtractedMistralRsState, SharedMistralRsState},
 };
 
@@ -1632,12 +1634,8 @@ impl futures::Stream for AnthropicStreamer {
                     }
                 }
                 Poll::Ready(None) => {
-                    self.stream.handle_error_event(ApiError::new(
-                        ApiErrorKind::Internal,
-                        INTERNAL_ERROR_MESSAGE,
-                        Some("internal_error"),
-                        None,
-                    ));
+                    let error = channel_closed_error(self.outcome.as_ref());
+                    self.stream.handle_error_event(error);
                 }
                 Poll::Pending => {
                     if Pin::new(&mut self.ping).poll_tick(cx).is_ready() {
@@ -2050,6 +2048,7 @@ pub async fn anthropic_count_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler_core::INTERNAL_ERROR_MESSAGE;
     use axum::{
         body::{to_bytes, Body},
         extract::FromRequest,

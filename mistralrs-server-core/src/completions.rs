@@ -20,8 +20,8 @@ use crate::{
     lora_adapters::resolve_lora_adapter_model,
     openai::{CompletionChunkResponseBody, CompletionRequest, CompletionResponseBody, Grammar},
     streaming::{
-        base_create_streamer, get_keep_alive_interval, observe_response, openai_error_event,
-        BaseStreamer, DoneState, StreamOutcomeHandle,
+        base_create_streamer, channel_closed_error, get_keep_alive_interval, observe_response,
+        openai_error_event, BaseStreamer, DoneState, StreamOutcomeHandle,
     },
     types::{ExtractedMistralRsState, OnChunkCallback, OnDoneCallback, SharedMistralRsState},
     util::validate_model_name,
@@ -175,7 +175,9 @@ impl futures::Stream for CompletionStreamer {
             }
             Poll::Ready(None) => {
                 self.done_state = DoneState::SendingDone;
-                Poll::Ready(Some(Ok(openai_error_event(ApiError::internal()))))
+                Poll::Ready(Some(Ok(openai_error_event(channel_closed_error(
+                    self.outcome.as_ref(),
+                )))))
             }
             Poll::Pending => Poll::Pending,
         }

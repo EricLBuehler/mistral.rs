@@ -107,6 +107,16 @@ pub(crate) fn observe_response(handle: &Option<StreamOutcomeHandle>, response: &
     }
 }
 
+// A closed producer has no final Response for observe_response to record.
+pub(crate) fn channel_closed_error(outcome: Option<&StreamOutcomeHandle>) -> ApiError {
+    let error = ApiError::internal();
+    if let Some(handle) = outcome {
+        let mut state = handle.0.lock().expect("stream outcome poisoned");
+        state.error = Some(error.message.clone());
+    }
+    error
+}
+
 /// OpenAI-style streaming error event; clients parse `data:` lines as JSON, so a raw text line is invisible to them.
 pub(crate) fn openai_error_event(error: ApiError) -> axum::response::sse::Event {
     let error_type = match error.kind {
@@ -195,4 +205,25 @@ pub fn get_keep_alive_interval() -> u64 {
             })
         })
         .unwrap_or(DEFAULT_KEEP_ALIVE_INTERVAL_MS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_closed_error_matches_stream_outcome() {
+        let outcome = StreamOutcomeHandle::default();
+        assert!(outcome.snapshot().error.is_none());
+        let error = channel_closed_error(Some(&outcome));
+        assert_eq!(error.kind, ApiErrorKind::Internal);
+        assert_eq!(
+            outcome.snapshot().error.as_deref(),
+            Some(error.message.as_str())
+        );
+
+        let unobserved = channel_closed_error(None);
+        assert_eq!(unobserved.message, error.message);
+        assert_eq!(unobserved.code, error.code);
+    }
 }
