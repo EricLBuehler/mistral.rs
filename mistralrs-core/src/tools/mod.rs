@@ -96,14 +96,10 @@ const OBJECT_ARGS_OPEN: &str = r#""arguments":{"#;
 /// Fixup potentially broken JSON
 /// 1) allow/handle arguments as maps in quotations
 fn fix_broken_json(raw: &str) -> anyhow::Result<String> {
-    let Some(pos) = raw.find(QUOTED_ARGS_OPEN) else {
-        return Ok(raw.to_string());
-    };
-    // A backslash next means a properly escaped JSON string, which `flexible_args` already accepts
-    if raw[pos + QUOTED_ARGS_OPEN.len()..]
-        .trim_start()
-        .starts_with('\\')
-    {
+    // Valid JSON and unfinished streaming prefixes must reach `flexible_args` unchanged
+    let is_broken = raw.contains(QUOTED_ARGS_OPEN)
+        && serde_json::from_str::<de::IgnoredAny>(raw).is_err_and(|err| err.is_syntax());
+    if !is_broken {
         return Ok(raw.to_string());
     }
     // 1) Delete the opening quote that shouldn't be there
@@ -624,5 +620,14 @@ mod tests {
             .unwrap();
         let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
         assert_eq!(args, json!({"city": "Paris"}));
+    }
+
+    #[test]
+    fn preserves_braced_text_in_a_parameter_named_arguments() {
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+        let message = r#"{"name":"echo","arguments":{"arguments":"{literal}"}}"#;
+        let calls = matcher.get_call(message).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.arguments, r#"{"arguments":"{literal}"}"#);
     }
 }
