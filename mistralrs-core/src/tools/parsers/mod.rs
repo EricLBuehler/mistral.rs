@@ -21,6 +21,8 @@ use llguidance::api::TopLevelGrammar;
 
 use crate::Tool;
 
+pub(super) const LLAMA_TOOL_TAG: &str = "<|python_tag|>";
+
 const TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     "<tool_call>",
     "</tool_call>",
@@ -30,7 +32,7 @@ const TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     "</arg_key>",
     "<arg_value>",
     "</arg_value>",
-    "<|python_tag|>",
+    LLAMA_TOOL_TAG,
     "[TOOL_CALLS]",
     "<tool_calls>",
     "</tool_calls>",
@@ -230,7 +232,7 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
         }
         ToolCallFormat::MistralNemo => strip_from_first(message, "[TOOL_CALLS]"),
         ToolCallFormat::Hunyuan => strip_hunyuan_segments(message),
-        ToolCallFormat::Llama => strip_from_first(message, "<|python_tag|>"),
+        ToolCallFormat::Llama => strip_from_first(message, LLAMA_TOOL_TAG),
         ToolCallFormat::Liquid => {
             strip_delimited_segments(message, "<|tool_call_start|>", "<|tool_call_end|>")
         }
