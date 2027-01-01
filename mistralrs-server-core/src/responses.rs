@@ -59,7 +59,10 @@ use crate::{
         resource::{ResponseError, ResponseResource, ResponseUsage},
     },
     skills::SkillStore,
-    streaming::{get_keep_alive_interval, observe_response, DoneState, StreamOutcomeHandle},
+    streaming::{
+        channel_closed_error, get_keep_alive_interval, observe_response, DoneState,
+        StreamOutcomeHandle,
+    },
     types::{ExtractedMistralRsState, OnDoneCallback, SharedMistralRsState},
 };
 
@@ -1608,8 +1611,8 @@ impl futures::Stream for OpenResponsesStreamer {
             }
             Poll::Ready(None) => {
                 let channel_error = anyhow::anyhow!("Response channel closed before completion.");
-                let api_error =
-                    classify_api_error(&self.state, channel_error.as_ref(), ApiErrorKind::Internal);
+                MistralRs::maybe_log_error(self.state.clone(), channel_error.as_ref());
+                let api_error = channel_closed_error(self.outcome.as_ref());
                 let seq = self.streaming_state.next_sequence_number();
                 let event = stream_error_from_api_error(seq, api_error);
                 self.done_state = DoneState::SendingDone;
